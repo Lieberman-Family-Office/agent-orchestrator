@@ -45,6 +45,9 @@ func TestInputAcceptanceReplayDoesNotWaitForHostRPC(t *testing.T) {
 	if err := json.NewDecoder(clientR).Decode(&command); err != nil {
 		t.Fatal(err)
 	}
+	// Stop may reach an open form after its answer was submitted to the host.
+	// The recorded answer, not the scan of pending questions, owns the callback.
+	conv.cancelTurnInputs(conv.activeTurn)
 	params, _ := json.Marshal(persistentInteractionCommand{RequestID: "question", EventID: "accepted-replay", Kind: persistentInteractionInput, ProviderPending: true, Input: &answer})
 	replay, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": persistenthost.ACPInteractionCommandMethod, "params": json.RawMessage(params)})
 	if _, err := agentW.Write(append(replay, '\n')); err != nil {

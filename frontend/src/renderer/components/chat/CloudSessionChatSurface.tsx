@@ -34,7 +34,7 @@ import { cloudSessionScriptsEnded, groupScriptRuns, parseScriptStepPayload, SCRI
 import { cloudChatHistoryKey, loadCloudChatHistory, loadOlderCloudChatEvents, mergeCloudEvents, streamedCloudChatEvents, type CloudChatHistory } from "../../lib/cloud-chat-history";
 import { useSessionLinkNavigation } from "../../lib/use-session-link-navigation";
 import type { ChatDraftExcerptReference } from "../../lib/chat-drafts";
-import type { ActivityKind, ApprovalMode, ChatConfigOption, ConversationActivity, ConversationContentSummary, ConversationItem, ConversationMessage, ConversationPlan, ConversationSnapshot, ConversationTurn, ConversationUsage, DiffFile, FileChangeFile, PlanStep, SystemEventDetail, TurnSettings } from "../../types/conversation";
+import type { ActivityKind, ApprovalMode, ChatConfigOption, ConversationActivity, ConversationContentSummary, ConversationItem, ConversationMessage, ConversationPlan, ConversationSnapshot, ConversationTurn, ConversationUsage, DiffFile, FileChangeFile, PlanStep, SessionEndedBy, SystemEventDetail, TurnStoppedBy, TurnSettings } from "../../types/conversation";
 import type { TerminalTarget } from "../../types/terminal";
 import type { SessionProvisionStep, WorkspaceSession } from "../../types/workspace";
 import { requestWorkspaceRetry } from "../CloudSessionStartupError";
@@ -56,6 +56,7 @@ import type { ApprovalModeLimits } from "./TurnSettingsBar";
 import { SharedComposerNotice } from "./SharedComposerNotice";
 import { Button } from "../ui/button";
 import { artifactAtPath } from "../../../../../packages/shared/artifacts/deliverables";
+import { sameSentence, usageLimitSentence } from "../../../../../packages/shared/chat/usage-limit";
 
 type EventPayload = {
 	attempt?: unknown;
@@ -65,10 +66,15 @@ type EventPayload = {
 	epoch?: unknown;
 	/**
 	 * chat.turn_interrupted: why a turn ended before it started (deleted,
-	 * interface_switch, steered); chat.turn_aborted: author_cannot_write for a message
-	 * the control plane did not run.
+	 * interface_switch, steered), or session_ended for a turn its session's end cut
+	 * off; chat.turn_aborted: author_cannot_write for a message the control plane
+	 * did not run.
 	 */
 	reason?: unknown;
+	/** chat.turn_interrupted of reason session_ended: who ended the session, when known. */
+	endedBy?: unknown;
+	/** chat.turn_interrupted without a reason: the person whose Stop ended the turn, when known. */
+	stoppedBy?: unknown;
 	/** chat.user_message: the files the message carries. */
 	attachments?: unknown;
 	/** workspace.setup */
@@ -891,6 +897,39 @@ export function withoutFailedSetupAttempts(items: ConversationItem[], startFaile
 }
 
 /**
+ * Who ended the session, from a chat.turn_interrupted's endedBy: the orchestrator,
+ * the viewer, another person, or nobody known (absent, or a kind this desktop does
+ * not know).
+ */
+export function sessionEndedBy(endedBy: unknown, viewerUserId: string | undefined): SessionEndedBy {
+	if (!endedBy || typeof endedBy !== "object") return { kind: "unknown" };
+	const { kind, userId, name } = endedBy as { kind?: unknown; userId?: unknown; name?: unknown };
+	if (kind === "orchestrator") return { kind: "orchestrator" };
+	if (kind === "automation") return { kind: "automation" };
+	if (kind !== "user") return { kind: "unknown" };
+	return personActor(userId, name, viewerUserId);
+}
+
+/**
+ * Who stopped the turn, from a chat.turn_interrupted's stoppedBy: the viewer or
+ * another person, or undefined when it names nobody this desktop can read (absent,
+ * malformed, or a kind it does not know), which keeps the plain Stop line.
+ */
+export function turnStoppedBy(stoppedBy: unknown, viewerUserId: string | undefined): TurnStoppedBy | undefined {
+	if (!stoppedBy || typeof stoppedBy !== "object") return undefined;
+	const { kind, userId, name } = stoppedBy as { kind?: unknown; userId?: unknown; name?: unknown };
+	if (kind !== "user" || typeof userId !== "string" || userId === "") return undefined;
+	return personActor(userId, name, viewerUserId);
+}
+
+/** A person an event names: the viewer, or someone else with their trimmed name when given. */
+function personActor(userId: unknown, name: unknown, viewerUserId: string | undefined): { kind: "you" } | { kind: "user"; name?: string } {
+	if (viewerUserId && userId === viewerUserId) return { kind: "you" };
+	const trimmed = typeof name === "string" ? name.trim() : "";
+	return trimmed ? { kind: "user", name: trimmed } : { kind: "user" };
+}
+
+/**
  * The name to show on a prompt in a shared session: another participant's,
  * never the viewer's own, and nothing for a message no person sent.
  */
@@ -1103,6 +1142,7 @@ export function toSnapshot(session: WorkspaceSession, events: CloudCpClientEvent
 			const turn = turns.get(turnID)!;
 			turn.state = "running";
 			turn.startedAt = event.createdAt;
+			delete turn.usageLimit;
 			startedTurns.add(turnID);
 			// A new attempt (a retry, a new worker) waits for its own agent.
 			agentTurns.delete(turnID);
@@ -1131,8 +1171,29 @@ export function toSnapshot(session: WorkspaceSession, events: CloudCpClientEvent
 			const turn = turns.get(turnID)!;
 			turn.state = event.type === "chat.turn_completed" ? "completed" : event.type === "chat.turn_interrupted" ? "interrupted" : "failed";
 			turn.completedAt = event.createdAt;
+			// The session ended under the turn: nobody stopped it. A control plane
+			// that predates reasons sends none, which keeps reading as a Stop.
+			if (event.type === "chat.turn_interrupted" && eventPayload(event).reason === "session_ended") {
+				turn.sessionEnded = sessionEndedBy(eventPayload(event).endedBy, viewerUserId);
+			} else {
+				delete turn.sessionEnded;
+			}
+			// A person's Stop carries no reason; the control plane names who stopped
+			// it, so a teammate's Stop does not read as the viewer's own.
+			const stoppedBy = event.type === "chat.turn_interrupted" && eventPayload(event).reason === undefined
+				? turnStoppedBy(eventPayload(event).stoppedBy, viewerUserId) : undefined;
+			if (stoppedBy) turn.stoppedBy = stoppedBy;
+			else delete turn.stoppedBy;
 			const error = eventPayload(event).error;
 			turn.errorMessage = typeof error === "string" ? error : undefined;
+			// The cloud sends a quota refusal as its raw failure and never marks it,
+			// so the turn is marked here: it then reads as a usage limit, with the
+			// provider's sentence instead of the transport dump.
+			const limit = turn.state === "failed" && turn.errorMessage ? usageLimitSentence(turn.errorMessage) : undefined;
+			if (limit) {
+				turn.errorMessage = limit;
+				turn.usageLimit = { autoResume: false };
+			}
 			// No agent started on it: its prompt is loaded with no start after it
 			// (a turn starts after its prompt), or it ended at attempt 0, never
 			// claimed, which holds on a page without its prompt too.
@@ -1458,9 +1519,17 @@ export function toSnapshot(session: WorkspaceSession, events: CloudCpClientEvent
 	}
 	const hasRunningTurn = orderedTurns.some((turn) => turn.state === "running");
 	const activeTurn = orderedTurns.find((turn) => turn.state === "running");
+	// A cloud Claude worker also sends its quota refusal as the turn's reply. A
+	// local turn has no reply there, only the usage-limit outcome carrying the
+	// sentence, so the echo is dropped and the two read the same.
+	const echoesLimit = (item: ConversationItem) => {
+		if (item.kind !== "message" || item.role !== "assistant" || !item.turnId) return false;
+		const turn = turns.get(item.turnId);
+		return Boolean(turn?.usageLimit && turn.errorMessage && sameSentence(item.text, turn.errorMessage));
+	};
 	return {
 		conversationId: `cloud:${session.id}`, sessionId: session.id, harness: session.provider, mode: "chat",
-		controller: { state: hasRunningTurn ? "busy" : "ready" }, turns: orderedTurns, items: shownItems,
+		controller: { state: hasRunningTurn ? "busy" : "ready" }, turns: orderedTurns, items: shownItems.filter((item) => !echoesLimit(item)),
 		latestSequence: events.at(-1)?.sequence ?? 0, oldestSequence: events[0]?.sequence ?? 1,
 		hasMoreBefore: partial, settings: {}, capabilities: activeTurn && steerableTurns.has(activeTurn.id) ? ["steer"] : [],
 		...(usage ? { usage } : {}),

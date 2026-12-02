@@ -140,6 +140,7 @@ type Service struct {
 	prewarming         sync.Map // domain.AgentHarness -> struct{}
 	providerSwitches   sync.Map // domain.SessionID -> chan struct{}, one switch at a time
 	terminalSwitcher   TerminalProviderSwitcher
+	agentChoices       AgentChoiceRecorder
 }
 
 // controllerGate serializes start/stop for one session without making provider
@@ -2893,14 +2894,12 @@ func (s *Service) SetConfigOption(
 	options = permissionConfigOptions(record.Harness, options)
 	settings, _ := settingsFromConfigOptions(previous, options)
 	if record.Harness == domain.HarnessClaudeCode {
-		// Only an explicit model reset may clear the durable model pin.
-		if settings.Model == "default" {
-			settings.Model = ""
-			if !slices.ContainsFunc(options, func(option ports.ChatConfigOption) bool {
-				return option.ID == configID && (option.ID == "model" || option.Category == "model")
-			}) {
-				settings.Model = previous.Model
-			}
+		// Persist an explicit "default" so relaunch passes --model default.
+		// A default reported during an unrelated change must not replace a saved pin.
+		if settings.Model == "default" && !slices.ContainsFunc(options, func(option ports.ChatConfigOption) bool {
+			return option.ID == configID && (option.ID == "model" || option.Category == "model")
+		}) {
+			settings.Model = previous.Model
 		}
 		if settings.ReasoningEffort == "default" {
 			settings.ReasoningEffort = ""

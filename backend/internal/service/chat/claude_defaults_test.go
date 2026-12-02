@@ -159,11 +159,26 @@ func TestClaudeImplicitDefaultsRemainProviderOwnedAcrossStartSwitchAndResume(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.Settings.Model != "" || stored.Settings.ReasoningEffort != "" {
-		t.Fatalf("restored provider defaults = %+v", stored.Settings)
+	if stored.Settings.Model != "default" || stored.Settings.ReasoningEffort != "" {
+		t.Fatalf("picked default durable settings = %+v", stored.Settings)
 	}
 	if !reflect.DeepEqual(second.calls, []string{"effort:high", "model:default"}) {
-		t.Fatalf("restored default provider calls = %v", second.calls)
+		t.Fatalf("picked default provider calls = %v", second.calls)
+	}
+	if _, err := svc.SetConfigOption(ctx, id, "effort", ports.ChatConfigOptionValue{Select: "low"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Stop(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	third := newConversation()
+	resumed = ports.ChatResumeConfig{}
+	svc = newService(third, &resumed)
+	if _, err := svc.Start(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Model != "default" || resumed.Effort != "low" {
+		t.Fatalf("resume after picked default: model=%q effort=%q", resumed.Model, resumed.Effort)
 	}
 }
 
@@ -204,7 +219,7 @@ func TestClaudeUnrelatedConfigChangePreservesExplicitModelPin(t *testing.T) {
 			for _, configID := range []string{"effort", "mode", modelID} {
 				value, wantModel := "high", pinnedModel
 				if configID == modelID {
-					value, wantModel = "default", ""
+					value, wantModel = "default", "default"
 				}
 				if _, err := svc.SetConfigOption(ctx, created.ID, configID, ports.ChatConfigOptionValue{Select: value}); err != nil {
 					t.Fatal(err)
@@ -224,8 +239,8 @@ func TestClaudeUnrelatedConfigChangePreservesExplicitModelPin(t *testing.T) {
 					t.Fatalf("%s settings=%+v model writes=%v", configID, stored.Settings, modelWrites)
 				}
 			}
-			if !reflect.DeepEqual(modelWrites, []string{""}) {
-				t.Fatalf("explicit model reset writes=%v, want one clearing write", modelWrites)
+			if !reflect.DeepEqual(modelWrites, []string{"default"}) {
+				t.Fatalf("explicit model selection writes=%v, want one write of default", modelWrites)
 			}
 		})
 	}

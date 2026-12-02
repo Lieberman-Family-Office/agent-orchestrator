@@ -344,10 +344,69 @@ func DiscoverConfigOptionsForHarness(
 		Harness: harness,
 		Launch:  func(context.Context, LaunchConfig) (Launch, error) { return launch, nil },
 	}, log)
-	return driver.discoverConfigOptions(ctx, workingDir)
+	return driver.discoverConfigOptions(ctx, workingDir, nil)
 }
 
-func (d *Driver) discoverConfigOptions(ctx context.Context, workingDir string) ([]ports.ChatConfigOption, error) {
+// ProbeSessionCleanup removes a discovery probe session that the agent could
+// not delete over ACP. It runs after the agent process has stopped.
+type ProbeSessionCleanup func(ctx context.Context, sessionID string) error
+
+// DiscoverConfigOptionsWithoutHistory is DiscoverConfigOptions for agents that
+// keep every session/new in the user's history. It deletes the probe session
+// over ACP when the agent advertises session/delete, and otherwise hands its
+// id to fallback, when non-nil, once the agent has stopped. A failed cleanup is
+// logged and never fails discovery.
+func DiscoverConfigOptionsWithoutHistory(
+	ctx context.Context,
+	launch Launch,
+	workingDir string,
+	fallback ProbeSessionCleanup,
+	log *slog.Logger,
+) ([]ports.ChatConfigOption, error) {
+	driver := New(Config{
+		Launch: func(context.Context, LaunchConfig) (Launch, error) { return launch, nil },
+	}, log)
+	return driver.discoverConfigOptions(ctx, workingDir, &probeCleanup{fallback: fallback})
+}
+
+// probeDeleteTimeout bounds the ACP session/delete of a discovery probe.
+const probeDeleteTimeout = 5 * time.Second
+
+// probeCleanup asks discoverConfigOptions to remove its probe session.
+type probeCleanup struct {
+	fallback ProbeSessionCleanup
+}
+
+func (c *probeCleanup) remove(
+	ctx context.Context,
+	conv *conversation,
+	init acpsdk.InitializeResponse,
+	sessionID string,
+	log *slog.Logger,
+) {
+	if sessionID == "" {
+		return
+	}
+	if init.AgentCapabilities.SessionCapabilities.Delete != nil {
+		deleteCtx, cancel := context.WithTimeout(ctx, probeDeleteTimeout)
+		_, err := conv.conn.UnstableDeleteSession(deleteCtx, acpsdk.UnstableDeleteSessionRequest{SessionId: acpsdk.SessionId(sessionID)})
+		cancel()
+		if err == nil {
+			return
+		}
+		log.Warn("failed to delete ACP discovery session", "error", err)
+	}
+	if c.fallback == nil {
+		return
+	}
+	// The agent may hold its session store open, so stop it first.
+	_ = conv.Close()
+	if err := c.fallback(ctx, sessionID); err != nil {
+		log.Warn("failed to remove ACP discovery session", "error", err)
+	}
+}
+
+func (d *Driver) discoverConfigOptions(ctx context.Context, workingDir string, cleanup *probeCleanup) ([]ports.ChatConfigOption, error) {
 	if !filepath.IsAbs(workingDir) {
 		return nil, fmt.Errorf("workspace path must be absolute, got %q", workingDir)
 	}
@@ -360,7 +419,7 @@ func (d *Driver) discoverConfigOptions(ctx context.Context, workingDir string) (
 	if err != nil {
 		return nil, err
 	}
-	conv, _, _, err := d.initialize(ctx, cfg, proc)
+	conv, init, _, err := d.initialize(ctx, cfg, proc)
 	if err != nil {
 		return nil, err
 	}
@@ -375,11 +434,17 @@ func (d *Driver) discoverConfigOptions(ctx context.Context, workingDir string) (
 	if err != nil {
 		return nil, normalizeACPError("ACP session/new", err)
 	}
+	var options []ports.ChatConfigOption
 	if d.cfg.Harness != domain.HarnessHermes {
-		return normalizeConfigOptions(resp.ConfigOptions), nil
+		options = normalizeConfigOptions(resp.ConfigOptions)
+	} else {
+		// Hermes lists its model catalog only in the legacy response field.
+		options = normalizeSessionOptions(d.suppressedModeOptions(resp.ConfigOptions), conv.legacyWire.modelState(), d.sessionModes(resp.Modes))
 	}
-	// Hermes lists its model catalog only in the legacy response field.
-	return normalizeSessionOptions(d.suppressedModeOptions(resp.ConfigOptions), conv.legacyWire.modelState(), d.sessionModes(resp.Modes)), nil
+	if cleanup != nil {
+		cleanup.remove(ctx, conv, init, string(resp.SessionId), d.log)
+	}
+	return options, nil
 }
 
 // sessionModes drops a legacy session-mode list whose catalog the binding
@@ -541,7 +606,7 @@ func (d *Driver) Start(ctx context.Context, cfg ports.ChatStartConfig) (ports.Ch
 	settings := ports.ChatTurnSettings{Model: cfg.Model, Effort: cfg.Effort, Approval: cfg.Permissions}
 	if err := d.openNewSession(ctx, conv, init, launchCfg, settings, additional, mcpServers); err != nil {
 		conv.discard()
-		return nil, err
+		return nil, markAgentAnswered(err)
 	}
 	d.logStartStage(cfg.SessionID, "total", totalStarted, nil)
 	return conv, nil
@@ -1076,7 +1141,7 @@ func (d *Driver) initialize(
 		if isACPAuthRequired(err) {
 			return nil, acpsdk.InitializeResponse{}, nil, normalizeACPError("ACP initialize", err)
 		}
-		return nil, acpsdk.InitializeResponse{}, nil, fmt.Errorf("%w: ACP initialize: %w", ports.ErrChatDriverIncompatible, err)
+		return nil, acpsdk.InitializeResponse{}, nil, markAgentAnswered(fmt.Errorf("%w: ACP initialize: %w", ports.ErrChatDriverIncompatible, err))
 	}
 	if d.cfg.ValidateInitialize != nil {
 		if err := d.cfg.ValidateInitialize(init); err != nil {
@@ -1338,6 +1403,48 @@ func isACPSessionMissing(err error) bool {
 	}
 	details, _ := data["details"].(string)
 	return strings.EqualFold(strings.TrimSpace(details), acpSessionNotFoundDetail)
+}
+
+// agentAnsweredError marks a start the agent itself refused with a JSON-RPC
+// error, as opposed to a process that exited or never answered. Spawn
+// telemetry reads FailureCause; the error reads and unwraps like err.
+type agentAnsweredError struct{ err error }
+
+func (e agentAnsweredError) Error() string        { return e.err.Error() }
+func (e agentAnsweredError) Unwrap() error        { return e.err }
+func (e agentAnsweredError) FailureCause() string { return "agent_error" }
+
+// markAgentAnswered wraps err as agentAnsweredError when the agent answered a
+// request with an error; any other failure is returned unchanged.
+func markAgentAnswered(err error) error {
+	var requestErr *acpsdk.RequestError
+	if !errors.As(err, &requestErr) || sdkMadeRequestError(requestErr) {
+		return err
+	}
+	return agentAnsweredError{err: err}
+}
+
+// sdkMadeRequestError reports a RequestError the ACP SDK built locally (peer
+// disconnected, write failed, request context ended): an internal or
+// cancelled error whose data holds only the SDK's "error" string.
+func sdkMadeRequestError(err *acpsdk.RequestError) bool {
+	if err.Code != -32603 && err.Code != -32800 {
+		return false
+	}
+	data, ok := err.Data.(map[string]any)
+	if !ok || len(data) != 1 {
+		return false
+	}
+	_, ok = data["error"].(string)
+	return ok
+}
+
+// isACPRequestCancelled reports a JSON-RPC "Request cancelled" (-32800)
+// answer: the peer (the agent or the persistent host) stopped the request on
+// purpose, so the turn it ends was interrupted, not failed.
+func isACPRequestCancelled(err error) bool {
+	var requestErr *acpsdk.RequestError
+	return errors.As(err, &requestErr) && requestErr.Code == -32800
 }
 
 func normalizeACPError(operation string, err error) error {

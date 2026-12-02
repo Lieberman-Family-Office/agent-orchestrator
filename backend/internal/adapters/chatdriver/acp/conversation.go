@@ -26,7 +26,9 @@ import (
 )
 
 const (
-	eventBuffer  = 4096
+	eventBuffer = 4096
+	// approvalWait bounds an unanswered permission request. Questions have no
+	// such bound (see requestInput).
 	approvalWait = 30 * time.Minute
 	// sessionCloseWait bounds the session/close sent before a provider is
 	// terminated (quickSessionCloseWait for a QuickStop provider).
@@ -81,6 +83,7 @@ type parkedInput struct {
 	request       ports.ChatInputRequest
 	result        chan ports.ChatInputResponse
 	ready         chan struct{}
+	turnID        string
 }
 
 type toolState struct {
@@ -198,6 +201,14 @@ type conversation struct {
 	// streams without a message id after one goes to a new message, so it
 	// renders after the steer instead of growing the reply above it.
 	steerSegment int
+	// messageSegment and thoughtSegment count unnamed assistant messages and
+	// thoughts sealed mid-turn by an intervening tool call or other item, so
+	// subsequent id-less chunks start a new timeline entry instead of appending
+	// to an earlier message above the tool calls.
+	messageSegment     int
+	thoughtSegment     int
+	openUnnamedMessage string
+	openUnnamedThought string
 	// turnCtx is the running turn's context. A SteerPrompt steer runs its prompt
 	// under it, so cancelling the turn reaches every prompt in it.
 	turnCtx context.Context
@@ -615,11 +626,7 @@ func (c *conversation) ActivateLiveReconnect(ctx context.Context, providerTurnID
 			c.compactingTurnID = providerTurnID
 			c.compactionBefore = c.contextTokens
 		}
-		c.messages = make(map[string]string)
-		c.steerSegment = 0
-		c.thoughts = make(map[string]string)
-		c.nestedMessages = make(map[string]nestedMessageState)
-		c.tools = make(map[string]*toolState)
+		c.resetTurnItemsLocked()
 	}
 	c.mu.Unlock()
 	c.proc.gate.Open()
@@ -1107,11 +1114,7 @@ func (c *conversation) StartDeferredTurn(providerTurnID string) error {
 	c.resetPromptSteeringLocked()
 	c.outstanding = map[int]bool{0: true}
 	sessionID := c.sessionID
-	c.messages = make(map[string]string)
-	c.steerSegment = 0
-	c.thoughts = make(map[string]string)
-	c.nestedMessages = make(map[string]nestedMessageState)
-	c.tools = make(map[string]*toolState)
+	c.resetTurnItemsLocked()
 	c.turnDiffs = nil
 	c.turnDiffTurnID = ""
 	c.providerFailure = nil
@@ -1205,7 +1208,7 @@ func (c *conversation) finishPrompt(
 	interrupt := c.interrupt
 	isCompaction := c.compactingTurnID != "" && c.compactingTurnID == turnID
 	compactionFailure := c.compactionFailure
-	answered := len(c.messages) > 0 || len(c.tools) > 0
+	answered := len(c.messages) > 0 || c.messageSegment > 0 || len(c.tools) > 0
 	// "" when the turn started before this controller (a reattached durable
 	// turn): its model is unknown, and the current selection may not be it.
 	turnModel := ""
@@ -1237,7 +1240,7 @@ func (c *conversation) finishPrompt(
 			state = domain.TurnStateFailed
 			turnErr = c.markSessionLost(fmt.Errorf("ACP session/prompt: %w", err))
 			sessionLost = true
-		} else if interruptedLocally || errors.Is(err, context.Canceled) {
+		} else if interruptedLocally || errors.Is(err, context.Canceled) || isACPRequestCancelled(err) {
 			state = domain.TurnStateInterrupted
 		} else {
 			state = domain.TurnStateFailed
@@ -1412,11 +1415,7 @@ func (c *conversation) Compact(ctx context.Context) (ports.ChatCompactionResult,
 	c.settlingTurn = ""
 	turnCtx, cancel := context.WithCancel(context.Background())
 	c.turnCancel = cancel
-	c.messages = make(map[string]string)
-	c.steerSegment = 0
-	c.thoughts = make(map[string]string)
-	c.nestedMessages = make(map[string]nestedMessageState)
-	c.tools = make(map[string]*toolState)
+	c.resetTurnItemsLocked()
 	c.turnDiffs = nil
 	c.turnDiffTurnID = ""
 	c.providerFailure = nil
@@ -1579,10 +1578,29 @@ func (c *conversation) Interrupt(ctx context.Context, providerTurnID string) err
 	if err != nil {
 		return fmt.Errorf("ACP session/cancel: %w", err)
 	}
+	// Not every provider withdraws its open questions on session/cancel (ACP
+	// leaves answering them to the client), so close them here: otherwise
+	// Stop leaves the turn waiting on a question nobody can answer.
+	c.cancelTurnInputs(active)
 	// The provider owns the root Prompt until it returns a terminal result. Keep
 	// AO busy after accepting session/cancel so a restart cannot start a second
 	// root prompt while the first one is still executing downstream.
 	return nil
+}
+
+// turnInterruptedLocked reports whether session/cancel was sent for turnID.
+// The caller must hold c.mu.
+func (c *conversation) turnInterruptedLocked(turnID string) bool {
+	attempt := c.interrupt
+	if attempt == nil || attempt.turnID != turnID {
+		return false
+	}
+	select {
+	case <-attempt.done:
+		return attempt.err == nil
+	default:
+		return false
+	}
 }
 
 func (c *conversation) ResolveRequest(
@@ -1971,6 +1989,35 @@ func (c *conversation) failPendingPermissions() {
 		default:
 		}
 	}
+}
+
+// cancelTurnInputs answers the turn's open questions with Cancel.
+func (c *conversation) cancelTurnInputs(turnID string) {
+	c.mu.Lock()
+	pending := maps.Clone(c.pendingInputs)
+	c.mu.Unlock()
+	for id, input := range pending {
+		if input.turnID != turnID {
+			continue
+		}
+		input.mu.Lock()
+		if input.resolved || input.resolving {
+			// An answer being recorded owns the result. ResolveInput closes
+			// this stopped question if the host refuses the answer.
+			input.mu.Unlock()
+			continue
+		}
+		input.resolved = true
+		input.mu.Unlock()
+		c.finishCancelledInput(id, input)
+	}
+}
+
+func (c *conversation) finishCancelledInput(id string, input *parkedInput) {
+	<-input.ready // Publish the resolution only after InputRequested.
+	c.discardInput(id)
+	c.emit(ports.ChatEvent{Kind: ports.ChatEventInputResolved, RequestID: id})
+	input.result <- ports.ChatInputResponse{Action: ports.ChatInputActionCancel}
 }
 
 func (c *conversation) failPendingInputs() {
