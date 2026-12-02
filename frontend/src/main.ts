@@ -68,6 +68,7 @@ import { discoverMacTerminalApps } from "./main/mac-terminal-apps";
 import { registerCliLinkIpc } from "./main/cli-link-ipc";
 import { registerCliShadowIpc } from "./main/cli-shadow-ipc";
 import { createCliShadowShellPath } from "./main/cli-shadow-shell-path";
+import { createLoginShellRunner } from "./main/login-shell-runner";
 import { cliShadowEnabled } from "./shared/cli-shadow";
 import { registerDictationIpc } from "./main/dictation";
 import { launchCommand } from "./main/launch-command";
@@ -100,7 +101,10 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { type DaemonLaunchSpec, bundledDaemonIdentityError, resolveDaemonLaunch } from "./shared/daemon-launch";
+import { type DaemonLaunchSpec, bundledDaemonIdentityError, bundledDaemonMissingMessage, resolveDaemonLaunch } from "./shared/daemon-launch";
+import { daemonExitReason } from "./shared/daemon-exit-reason";
+import { waitForFile } from "./main/wait-for-file";
+import { childStdioDrained } from "./main/child-stdio-drained";
 import { createListenPortScanner, defaultRunFilePath, parseRunFile } from "./shared/daemon-discovery";
 import type { DaemonStatus } from "./shared/daemon-status";
 import { canonicalPathInside, sameCanonicalPath } from "./shared/path-identity";
@@ -137,7 +141,7 @@ import {
 import { OPEN_SESSION_DEEP_LINK_CHANNEL, normalizeSessionDeepLink } from "./shared/deep-links";
 import { createTrayController, type TrayController } from "./main/tray";
 import { createTrayLifecycle, isTrayEnabled } from "./main/tray-lifecycle";
-import { createDesktopQuitController } from "./main/desktop-quit";
+import { createDesktopQuitController, hideWindowsForQuit } from "./main/desktop-quit";
 import { requestDesktopShutdown } from "./main/desktop-shutdown";
 import { createQuitConfirmController } from "./main/quit-confirm";
 import {
@@ -157,6 +161,7 @@ import {
 } from "./main/chat-draft-unload";
 import {
 	type DaemonProbe,
+	type DaemonProber,
 	expectedDaemonPort,
 	parseDaemonProbe,
 	resolveDaemonFromPort,
@@ -241,7 +246,6 @@ import {
 	type BrowserProfileIpc,
 	type BrowserProfileMenuItem,
 } from "./main/browser-profile-ipc";
-import type { BrowserProfileMenuInput } from "./shared/browser-profiles";
 import { createWindowComposition, type WindowComposition } from "./main/window-composition";
 import { AgentBrowserRuntime } from "./main/agent-browser-runtime";
 import { sameBrowserRuntimeIdentity, type BrowserRuntimeIdentity } from "./main/browser-runtime-identity";
@@ -831,7 +835,7 @@ function showWhenRendererLoaded(window: BaseWindow, contents: WebContents): void
 		shown = true;
 		windowsAwaitingFirstShow.delete(window);
 		clearTimeout(fallback);
-		if (window.isDestroyed() || window.isVisible()) return;
+		if (window.isDestroyed() || window.isVisible() || browserQuitRequested || agentQuitCleanupPromise || agentQuitCleanupComplete) return;
 		window.show();
 	};
 	const fallback = setTimeout(show, WINDOW_SHOW_FALLBACK_MS);
@@ -1372,26 +1376,6 @@ async function createWindowInternal(): Promise<void> {
 			const menu = Menu.buildFromTemplate(items as Electron.MenuItemConstructorOptions[]);
 			return { popup: (options) => menu.popup(options as Electron.PopupOptions) };
 		},
-		confirmSwitch: async (labels: BrowserProfileMenuInput["labels"]) => {
-			const result = await dialog.showMessageBox({
-				type: "warning",
-				title: labels.switchTitle,
-				message: labels.switchMessage,
-				detail: labels.switchDetail,
-				buttons: [labels.cancel, labels.confirm],
-				defaultId: 0,
-				cancelId: 0,
-			});
-			return result.response === 1;
-		},
-		reportSwitchFailure: (message, labels) => {
-			if (!mainWindow || mainWindow.isDestroyed()) return;
-			void dialog.showMessageBox(mainWindow, {
-				type: "error",
-				title: labels.switchTitle,
-				message,
-			}).catch((error) => console.error("browser profile error dialog failed:", error));
-		},
 	});
 	if (daemonStatus.state === "ready") {
 		establishBrowserRuntimeLink();
@@ -1695,43 +1679,9 @@ function telemetryOverrides(): Record<string, string> {
 	};
 }
 
-// Run the user's login shell to dump its env. stdin is ignored so an rc that
-// reads input hits EOF instead of hanging; stderr is ignored to drop banner
-// noise. Never rejects: resolves null on spawn error, non-zero exit, or timeout
-// (SIGKILLed), so the caller degrades to the static PATH floor.
-const loginShellRunner = (timeoutMs: number): ShellRunner => (shellPath, args) =>
-	new Promise((resolve) => {
-		let settled = false;
-		const finish = (value: string | null) => {
-			if (settled) return;
-			settled = true;
-			resolve(value);
-		};
-		let child: ReturnType<typeof spawn>;
-		try {
-			child = spawn(shellPath, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
-		} catch {
-			finish(null);
-			return;
-		}
-		const timer = setTimeout(() => {
-			child.kill("SIGKILL");
-			finish(null);
-		}, timeoutMs);
-		let stdout = "";
-		// stdout may be typed Readable | null under this stdio config; guard it.
-		child.stdout?.on("data", (chunk: Buffer) => {
-			stdout += chunk.toString("utf8");
-		});
-		child.once("error", () => {
-			clearTimeout(timer);
-			finish(null);
-		});
-		child.once("exit", (code) => {
-			clearTimeout(timer);
-			finish(code === 0 ? stdout : null);
-		});
-	});
+// The login-shell env probe; see main/login-shell-runner.ts for why it runs
+// in its own process group.
+const loginShellRunner = (timeoutMs: number): ShellRunner => createLoginShellRunner(timeoutMs);
 
 const runLoginShell = loginShellRunner(SHELL_ENV_TIMEOUT_MS);
 
@@ -1824,6 +1774,13 @@ const browserRuntimeToken = (() => {
 	}
 })();
 let stagedBundledTmuxBinary: string | null = null;
+
+// How long a launch waits for a bundled daemon executable that is not on disk
+// yet before reporting it missing.
+const BUNDLED_DAEMON_WAIT_MS = 10_000;
+// How long an exit waits for the daemon's pipes to deliver its last lines,
+// which name the fatal error, before it is classified.
+const DAEMON_EXIT_DRAIN_MS = 250;
 
 async function ensureBundledTmuxStaged(): Promise<void> {
 	const source = bundledTmuxBinaryPath(app.isPackaged, process.resourcesPath, process.platform);
@@ -1935,9 +1892,12 @@ function processAlive(pid: number): boolean {
 	}
 }
 
-async function readDaemonProbe(port: number, endpoint: "healthz" | "readyz"): Promise<DaemonProbe | null> {
+async function readDaemonProbe(port: number, endpoint: "healthz" | "readyz", onTimeout?: () => void): Promise<DaemonProbe | null> {
 	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), DAEMON_PROBE_TIMEOUT_MS);
+	const timer = setTimeout(() => {
+		onTimeout?.();
+		controller.abort();
+	}, DAEMON_PROBE_TIMEOUT_MS);
 	try {
 		// Electron net.fetch adds browser metadata without Origin, which the daemon rejects.
 		const response = await fetch(`http://127.0.0.1:${port}/${endpoint}`, { signal: controller.signal });
@@ -2184,6 +2144,7 @@ function establishSupervisorLink(): void {
 
 async function inspectExistingDaemon(
 	launch: DaemonLaunchSpec,
+	probe: DaemonProber = readDaemonProbe,
 ): Promise<{ status: DaemonStatus; owner: string | undefined; appRunId: string | undefined } | null> {
 	const handshakePath = runFilePath();
 	let runFileContents: string | null = null;
@@ -2197,7 +2158,7 @@ async function inspectExistingDaemon(
 	const status = await resolveDaemonFromRunFile({
 		runFileContents,
 		isProcessAlive: processAlive,
-		probe: readDaemonProbe,
+		probe,
 		identityError: (probe) => daemonIdentityError(launch, probe),
 	});
 	if (!status) return null;
@@ -2390,12 +2351,42 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 	}
 
 	let replacementKeepAlive: boolean | undefined;
-	const existing = await inspectExistingDaemon(launch);
+	// On Windows a listener that accepts but never answers must not cost three
+	// serial 2s timeouts and then be mistaken for an absent daemon. Keep the
+	// timeout fact separate from a refused connection or invalid response. Only
+	// the port the new daemon would bind can block spawning; a stale run-file
+	// port may time out while the configured port is free.
+	let timedOutProbe: { port: number; endpoint: "healthz" | "readyz" } | null = null;
+	const timedOutEndpoints = new Set<string>();
+	const startupProbe: DaemonProber = process.platform === "win32"
+		? (port, endpoint) => {
+			const key = `${port}/${endpoint}`;
+			if (timedOutEndpoints.has(key)) return Promise.resolve(null);
+			return readDaemonProbe(port, endpoint, () => {
+				if (port === resolvedDaemonPort()) timedOutProbe ??= { port, endpoint };
+				timedOutEndpoints.add(key);
+			});
+		}
+		: readDaemonProbe;
+	const reportTimedOutProbe = (): boolean => {
+		if (!timedOutProbe) return false;
+		setDaemonStatus({
+			state: "error",
+			code: "not_ready",
+			message: `A process on port ${timedOutProbe.port} did not answer /${timedOutProbe.endpoint} within ${DAEMON_PROBE_TIMEOUT_MS / 1_000} seconds. Orchestrator cannot safely start another daemon until that port responds or is freed.`,
+		});
+		return true;
+	};
+	const existing = await inspectExistingDaemon(launch, startupProbe);
 	if (startCancelled()) {
 		return daemonStatus;
 	}
 	if (existing) {
 		if (autoRestartIntent) return daemonStatus;
+		if (timedOutProbe && existing.status.state === "error") {
+			setDaemonStatus(existing.status);
+			return daemonStatus;
+		}
 		const ownership = browserDaemonOwnershipDecision(appRunId, existing);
 		if (shouldReplaceDaemonForStartup({ ownership, forceRequested: forceReplaceAdoptedRequested })) {
 			lifecycleLog("daemon_replace", {
@@ -2442,7 +2433,7 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 	// miss an AO_PORT override.
 	const directDaemon = await resolveDaemonFromPort({
 		expectedPort: resolvedDaemonPort(),
-		probe: readDaemonProbe,
+		probe: startupProbe,
 		identityError: (probe) => daemonIdentityError(launch, probe),
 	});
 	if (startCancelled()) {
@@ -2450,6 +2441,10 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 	}
 	if (directDaemon) {
 		if (autoRestartIntent) return daemonStatus;
+		if (timedOutProbe && directDaemon.state === "error") {
+			setDaemonStatus(directDaemon);
+			return daemonStatus;
+		}
 		let portAttachOwner: string | undefined;
 		let portAttachAppRunId: string | undefined;
 		// Re-link iff the daemon is app-owned. Read the run-file for the owner tag;
@@ -2484,6 +2479,10 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 			});
 			try {
 				await gracefullyReplaceDaemonForBrowser(directDaemon);
+				// The confirmed port holder has been retired. A timeout on a stale
+				// run-file port must not abort this already-authorized replacement.
+				timedOutProbe = null;
+				timedOutEndpoints.clear();
 				replacementKeepAlive = keepAliveForReplacement({
 					ownership,
 					forceRequested: forceReplaceAdoptedRequested,
@@ -2502,6 +2501,7 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 			return daemonStatus;
 		}
 	}
+	if (reportTimedOutProbe()) return daemonStatus;
 
 	// Every path from here spawns a daemon, which needs the login-shell env.
 	await shellEnvReady;
@@ -2525,7 +2525,10 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 	// the port is not replaced (out of scope). When no holder is identified, skip
 	// straight to spawn (the new daemon overwrites a stale run-file itself); a live
 	// process that is left alone is logged below.
-	const orphanProbe = await readDaemonProbe(resolvedDaemonPort(), "healthz");
+	const configuredPort = resolvedDaemonPort();
+	const orphanProbe = await startupProbe(configuredPort, "healthz");
+	if (startCancelled()) return daemonStatus;
+	if (!orphanProbe && reportTimedOutProbe()) return daemonStatus;
 	const runFilePath_ = runFilePath();
 	let runFile: ReturnType<typeof parseRunFile> = null;
 	if (runFilePath_) {
@@ -2536,11 +2539,15 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 		}
 	}
 	if (startCancelled() || (autoRestartIntent && orphanProbe)) return daemonStatus;
-	const holder = autoRestartIntent ? { pid: null, reason: "automatic recovery never signals a port holder" } : await portHolderPidToReplace({
-		probe: orphanProbe,
-		runFile,
-		processStartMs: readProcessStartMs,
-	});
+	const holder = autoRestartIntent
+		? { pid: null, reason: "automatic recovery never signals a port holder" }
+		: process.platform === "win32" && !orphanProbe && runFile && runFile.port !== configuredPort
+			? { pid: null, reason: `running.json names port ${runFile.port}, not configured port ${configuredPort}` }
+			: await portHolderPidToReplace({
+				probe: orphanProbe,
+				runFile,
+				processStartMs: readProcessStartMs,
+			});
 	// Declining to signal is otherwise silent, so say why a live process named by
 	// running.json is left alone (a hung daemon that is not replaced shows up here).
 	if (holder.pid === null && runFile && processAlive(runFile.pid)) {
@@ -2580,10 +2587,15 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 		}
 	}
 
-	if (launch.source === "bundled" && !existsSync(launch.command)) {
+	// An installer still copying files, or an antivirus scan holding the fresh
+	// executable, can hide the bundled binary for a few seconds after launch.
+	if (launch.source === "bundled" && !(await waitForFile(launch.command, { timeoutMs: BUNDLED_DAEMON_WAIT_MS }))) {
+		// The wait is long enough for a stop or a newer start to land; never
+		// overwrite their status.
+		if (startCancelled()) return daemonStatus;
 		setDaemonStatus({
 			state: "error",
-			message: `Bundled Orchestrator daemon binary was not found at ${launch.command}. Rebuild the desktop package.`,
+			message: bundledDaemonMissingMessage(launch.command, process.platform),
 			code: "binary_missing",
 		});
 		return daemonStatus;
@@ -2599,7 +2611,7 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 		});
 		return daemonStatus;
 	}
-	if (autoRestartIntent && startCancelled()) return daemonStatus;
+	if (startCancelled()) return daemonStatus;
 
 	daemonOutput = "";
 	setDaemonStatus({ state: "starting" });
@@ -2734,6 +2746,9 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 	// streams are scanned) and the running.json handshake — first one wins.
 	const spawnedAtMs = Date.now();
 	let portConfirmed = false;
+	// Set as soon as the child exits: its pipes can still deliver a listen line
+	// while the exit waits for them to drain, and a dead child is never ready.
+	let childExited = false;
 	let runFileTimer: ReturnType<typeof setInterval> | undefined;
 	let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -2745,7 +2760,7 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 	};
 
 	const reportBoundPort = (port: number) => {
-		if (portConfirmed || daemonProcess !== child || daemonStoppingProcess === child) return;
+		if (portConfirmed || childExited || daemonProcess !== child || daemonStoppingProcess === child) return;
 		portConfirmed = true;
 		stopDiscovery();
 		lifecycleLog("daemon_ready", { daemonPid: child.pid ?? null, port, startupMs: Date.now() - spawnedAtMs });
@@ -2854,6 +2869,7 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 
 	child.once("exit", (code, signal) => {
 		stopDiscovery();
+		childExited = true;
 		lifecycleLog("daemon_exit", {
 			daemonPid: child.pid ?? null,
 			code,
@@ -2865,6 +2881,15 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 			restartAfterStop: daemonRestartAfterExitProcess === child,
 			quitting: browserQuitRequested,
 		});
+		if (daemonProcess !== child) return;
+		// The daemon's last stderr line names its fatal error, and Node can
+		// report the exit before the pipes deliver it.
+		const drained = childStdioDrained(child, DAEMON_EXIT_DRAIN_MS);
+		if (drained) void drained.then(() => handleDaemonExit(code, signal));
+		else handleDaemonExit(code, signal);
+	});
+
+	function handleDaemonExit(code: number | null, signal: NodeJS.Signals | null): void {
 		if (daemonProcess !== child) return;
 		daemonProcess = null;
 		// An explicit stopDaemon() already set a clean `{ state: "stopped" }`.
@@ -2911,6 +2936,7 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 			code: "exited",
 			exitCode: code,
 			signal,
+			exitReason: daemonExitReason(daemonOutput, code),
 		});
 		const exitedPid = child.pid ?? null;
 		const generation = daemonAutoRestartGeneration;
@@ -2946,7 +2972,7 @@ async function startDaemonInner(startEpoch: number, autoRestartIntent: DaemonAut
 				});
 			}
 		});
-	});
+	}
 
 	return daemonStatus;
 }
@@ -4344,18 +4370,24 @@ ipcMain.handle("notifications:setBadge", (_event, count: number) => {
 
 ipcMain.on(TRAY_SET_ATTENTION_STATE_CHANNEL, (event, state) => trayLifecycle.handleSetAttentionState(event, state));
 
+// The React shell has rendered its first frame (the startup loader counts), so
+// the user can see Orchestrator again and the macOS update helper may exit.
+// Loading the HTML or merely observing a new PID is not success.
+ipcMain.on("updates:shellShown", (event) => {
+	if (!app.isPackaged || process.platform !== "darwin" || event.sender !== getShellWebContents()) return;
+	const runFile = runFilePath();
+	if (!runFile) return;
+	void acknowledgeMacUpdateRestart({
+		stateDir: path.dirname(runFile),
+		appPath: resolveBundlePath(),
+		version: app.getVersion(),
+	}).then((acknowledged) => {
+		if (acknowledged) lifecycleLog("update_restart_acknowledged");
+	});
+});
+
 ipcMain.on(TRAY_RENDERER_READY_CHANNEL, (event) => {
 	trayLifecycle.handleRendererReady(event);
-	// This existing handshake comes from TrayRuntime after the React shell has
-	// mounted. Loading the HTML or merely observing a new PID is not success.
-	if (app.isPackaged && process.platform === "darwin" && event.sender === getShellWebContents()) {
-		const runFile = runFilePath();
-		if (runFile) void acknowledgeMacUpdateRestart({
-			stateDir: path.dirname(runFile),
-			appPath: resolveBundlePath(),
-			version: app.getVersion(),
-		});
-	}
 
 	if (pendingFolderPath && event.sender === getShellWebContents()) {
 		event.sender.send(OPEN_FOLDER_PATH_CHANNEL, pendingFolderPath);
@@ -4996,7 +5028,7 @@ app.whenReady().then(async () => {
 // Full exit drops the supervisor socket, stopping the app-owned daemon after
 // its grace period and stopping agents. Planned updates explicitly detach.
 setUpdateRestartFailureHandler(() => {
-	if (!browserQuitRequested) focusMainWindow();
+	if (!browserQuitRequested && !agentQuitCleanupPromise && !agentQuitCleanupComplete) focusMainWindow();
 });
 
 let updateQuitDeadlineArmed = false;
@@ -5018,6 +5050,10 @@ app.on("before-quit", (event) => {
 		}
 		return;
 	}
+	// Every cancellable prompt (exit feedback, tray hide, unsafe chat draft) has
+	// passed; hide visible windows now so quitting feels immediate while async
+	// daemon, browser, and side-chat teardown runs in the background.
+	hideWindowsForQuit(BaseWindow.getAllWindows());
 	if (!agentQuitCleanupComplete) {
 		event.preventDefault();
 		// Quit has started: a pending crash respawn must not race the agent

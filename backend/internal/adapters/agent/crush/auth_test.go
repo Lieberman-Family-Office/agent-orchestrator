@@ -2,6 +2,8 @@ package crush
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -19,16 +21,28 @@ func TestCrushLocalAuthStatusAuthorizedWithDocumentedEnv(t *testing.T) {
 }
 
 func TestCrushLocalAuthStatusDoesNotUseProviderCatalog(t *testing.T) {
+	for _, name := range crushAPIKeyEnvVars {
+		t.Setenv(name, "")
+	}
 	for _, name := range []string{
-		"HYPER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "VERCEL_API_KEY",
-		"GEMINI_API_KEY", "ZAI_API_KEY", "MINIMAX_API_KEY", "SYNTHETIC_API_KEY",
-		"HF_TOKEN", "CEREBRAS_API_KEY", "OPENROUTER_API_KEY", "IONET_API_KEY",
-		"ALIBABA_SINGAPORE_API_KEY", "ALIBABA_US_API_KEY", "GROQ_API_KEY",
-		"AVIAN_API_KEY", "OPENCODE_API_KEY", "AZURE_OPENAI_API_KEY", "MOONSHOT_API_KEY",
-		"AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
-		"AWS_PROFILE", "VERTEXAI_PROJECT", "VERTEXAI_LOCATION",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE",
+		"VERTEXAI_PROJECT", "VERTEXAI_LOCATION",
+		"GOOGLE_APPLICATION_CREDENTIALS", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA",
+		"CRUSH_GLOBAL_CONFIG", "CRUSH_GLOBAL_DATA",
 	} {
 		t.Setenv(name, "")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	// A downloaded provider catalog, including api_key templates, is metadata
+	// and must not count as evidence that the user is authenticated.
+	catalog := filepath.Join(home, ".local", "share", "crush", "providers.json")
+	if err := os.MkdirAll(filepath.Dir(catalog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(catalog, []byte(`[{"id":"openai","type":"openai","api_key":"$OPENAI_API_KEY"},{"id":"anthropic","type":"anthropic","api_key":"$ANTHROPIC_API_KEY"}]`), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	status, ok, err := crushLocalAuthStatus(context.Background())
 	if err != nil {

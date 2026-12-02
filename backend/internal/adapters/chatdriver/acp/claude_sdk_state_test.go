@@ -153,10 +153,35 @@ func TestBackgroundReplyRetainsReceiptIdentityAcrossAttachments(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
+				thought := nextEvent(t, conv.Events())
+				if thought.Kind != ports.ChatEventActivityCompleted || thought.ActivityKind != domain.ActivityKindReasoning || thought.Text != "checking" {
+					t.Fatalf("thought not sealed before prose: %+v", thought)
+				}
 				delta := nextEvent(t, conv.Events())
 				if delta.Kind != ports.ChatEventMessageDelta || delta.ProviderItemID != conv.providerItemID("background-message-receipt") ||
 					delta.ProviderEventID != "message-receipt:0" || delta.ProviderTurnID != "" {
 					t.Fatalf("host replay identity changed: %+v", delta)
+				}
+				if err := conv.processUpdate(acpsdk.SessionNotification{
+					SessionId: "review-session", Meta: map[string]any{persistenthost.ACPEventIDMetaKey: "tool-receipt"},
+					Update: acpsdk.StartToolCall("lookup", "lookup", acpsdk.WithStartStatus(acpsdk.ToolCallStatusCompleted)),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				sealed, tool := nextEvent(t, conv.Events()), nextEvent(t, conv.Events())
+				if sealed.Kind != ports.ChatEventMessageCompleted || sealed.Text != "" || sealed.ProviderItemID != delta.ProviderItemID ||
+					sealed.ProviderEventID == tool.ProviderEventID || tool.ProviderEventID != "tool-receipt:0" {
+					t.Fatalf("tool boundary replaced durable text or changed its receipt: seal=%+v tool=%+v", sealed, tool)
+				}
+				if err := conv.processUpdate(acpsdk.SessionNotification{
+					SessionId: "review-session", Meta: map[string]any{persistenthost.ACPEventIDMetaKey: "second-receipt"},
+					Update: acpsdk.UpdateAgentMessageText("second segment"),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				delta = nextEvent(t, conv.Events())
+				if delta.Kind != ports.ChatEventMessageDelta || delta.ProviderItemID != conv.providerItemID("background-second-receipt") {
+					t.Fatalf("second segment did not take its own receipt: %+v", delta)
 				}
 				if err := conv.handleClaudeSDKMessage([]byte(`{"sessionId":"review-session","message":{"type":"system","subtype":"session_state_changed","state":"idle"}}`)); err != nil {
 					t.Fatal(err)

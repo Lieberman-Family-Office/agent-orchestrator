@@ -742,6 +742,10 @@ func TestPersistentACPReconnectRefusesActiveHostWithoutDurableRunningTurn(t *tes
 }
 
 func TestPersistentACPReconnectBackpressuresBurstWithoutLosingEvents(t *testing.T) {
+	synctest.Test(t, testReconnectBackpressuresBurst)
+}
+
+func testReconnectBackpressuresBurst(t *testing.T) {
 	initialize, err := json.Marshal(acpsdk.InitializeResponse{ProtocolVersion: acpsdk.ProtocolVersionNumber})
 	if err != nil {
 		t.Fatal(err)
@@ -778,22 +782,18 @@ func TestPersistentACPReconnectBackpressuresBurstWithoutLosingEvents(t *testing.
 	if err := conv.ActivateLiveReconnect(context.Background(), "durable-burst-turn"); err != nil {
 		t.Fatal(err)
 	}
-	// No projector can drain before activation returns. A full output buffer must
-	// backpressure the journal, not overflow the SDK notification queue.
-	deadline := time.After(3 * time.Second)
-	for len(conv.events) < cap(conv.events) {
-		select {
-		case <-conv.conn.Done():
-			t.Fatal("burst closed before projector started")
-		case <-deadline:
-			t.Fatal("burst never filled event buffer")
-		case <-time.After(time.Millisecond):
-		}
+	// With no projector draining events, the full buffer must block the host
+	// writer without closing the SDK connection, regardless of replay speed.
+	synctest.Wait()
+	if got, want := len(conv.events), cap(conv.events); got != want {
+		t.Fatalf("replay blocked with %d/%d events buffered", got, want)
 	}
 	select {
+	case err := <-written:
+		t.Fatalf("host writer returned before the projector drained events: %v", err)
 	case <-conv.conn.Done():
-		t.Fatal("burst overflowed SDK queue")
-	case <-time.After(100 * time.Millisecond):
+		t.Fatal("burst closed before projector started")
+	default:
 	}
 	for i := 0; i < count; {
 		event := nextEvent(t, conv.Events())
@@ -3636,6 +3636,271 @@ func TestACPDriverParksAndResolvesStructuredElicitation(t *testing.T) {
 	}
 }
 
+// Stop closes an open question even when the provider ignores session/cancel
+// (ACP leaves answering it to the client), so the turn can end.
+func TestACPInterruptCancelsQuestionTheProviderKeepsOpen(t *testing.T) {
+	request := acpsdk.NewUnstableCreateElicitationRequestForm(acpsdk.UnstableElicitationSchema{
+		Type:       acpsdk.UnstableElicitationSchemaTypeObject,
+		Properties: map[string]any{"choice": map[string]any{"type": "string"}},
+	})
+	request.Form.Message = "Which approach?"
+	agent := &fakeAgent{elicitation: &request}
+	driver := New(Config{
+		Harness: domain.HarnessQwen,
+		Capabilities: ports.ChatCapabilities{
+			ports.ChatCapabilityStreaming: true, ports.ChatCapabilityInterrupt: true,
+		},
+		Probe:  func(context.Context) error { return nil },
+		Launch: func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	driver.useTestProcess(fakeSpawn(agent))
+
+	conv, err := driver.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer conv.Close()
+	_ = nextEvent(t, conv.Events())
+	ref, err := conv.SendTurn(context.Background(), ports.ChatUserMessage{Text: "ask me"})
+	if err != nil {
+		t.Fatalf("SendTurn: %v", err)
+	}
+	if err := conv.(ports.ChatDeferredTurnStarter).StartDeferredTurn(ref.ProviderTurnID); err != nil {
+		t.Fatalf("StartDeferredTurn: %v", err)
+	}
+	var requestID string
+	for requestID == "" {
+		if event := nextEvent(t, conv.Events()); event.Kind == ports.ChatEventInputRequested {
+			requestID = event.RequestID
+		}
+	}
+	if err := conv.Interrupt(context.Background(), ref.ProviderTurnID); err != nil {
+		t.Fatalf("Interrupt: %v", err)
+	}
+	resolved := false
+	for {
+		event := nextEvent(t, conv.Events())
+		if event.Kind == ports.ChatEventInputResolved && event.RequestID == requestID {
+			resolved = true
+		}
+		if event.Kind == ports.ChatEventTurnCompleted {
+			break
+		}
+	}
+	if !resolved {
+		t.Fatal("question was not marked resolved after Stop")
+	}
+	agent.mu.Lock()
+	response := agent.elicitationResponse
+	agent.mu.Unlock()
+	if response.Accept != nil || response.Decline != nil {
+		t.Fatalf("elicitation response = %#v, want cancel", response)
+	}
+	if err := conv.(ports.ChatInputResponder).ResolveInput(context.Background(), requestID,
+		ports.ChatInputResponse{Action: "accept", Content: map[string]any{"choice": "late"}}); !errors.Is(err, ports.ErrChatRequestNotPending) {
+		t.Fatalf("late answer error = %v, want ErrChatRequestNotPending", err)
+	}
+}
+
+// A question that reaches AO after Stop already closed the turn's questions is
+// cancelled at once instead of waiting with no deadline.
+func TestACPQuestionAfterStopIsCancelled(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cancelErr error
+		wantPark  bool
+	}{
+		{name: "cancel sent", wantPark: false},
+		{name: "cancel failed", cancelErr: errors.New("closed pipe"), wantPark: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan struct{})
+			close(done)
+			c := &conversation{
+				log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+				pendingInputs: make(map[string]*parkedInput),
+				events:        make(chan ports.ChatEvent, 16),
+				activeTurn:    "turn-1",
+				interrupt:     &interruptAttempt{turnID: "turn-1", done: done, err: tc.cancelErr},
+			}
+			result := make(chan ports.ChatInputResponse, 1)
+			go func() {
+				response, _ := c.RequestInput(context.Background(), ports.ChatInputRequest{
+					Mode: ports.ChatInputModeForm, Message: "Which approach?",
+				})
+				result <- response
+			}()
+			if !tc.wantPark {
+				select {
+				case response := <-result:
+					if response.Action != ports.ChatInputActionCancel {
+						t.Fatalf("response = %#v, want cancel", response)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("question after Stop is still waiting")
+				}
+				select {
+				case event := <-c.Events():
+					t.Fatalf("unexpected event %s for a question Stop already closed", event.Kind)
+				default:
+				}
+				return
+			}
+			if event := nextEvent(t, c.Events()); event.Kind != ports.ChatEventInputRequested {
+				t.Fatalf("event = %s, want the question", event.Kind)
+			}
+			c.failPendingInputs()
+			<-result
+		})
+	}
+}
+
+// Stop never reports a question resolved before it was reported requested.
+func TestACPStopResolvesQuestionAfterItIsRequested(t *testing.T) {
+	c := &conversation{
+		log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		pendingInputs: make(map[string]*parkedInput),
+		events:        make(chan ports.ChatEvent, 16),
+	}
+	parked := &parkedInput{
+		turnID: "turn-1", result: make(chan ports.ChatInputResponse, 1), ready: make(chan struct{}),
+	}
+	c.pendingInputs["q1"] = parked
+	finished := make(chan struct{})
+	go func() {
+		c.cancelTurnInputs("turn-1")
+		close(finished)
+	}()
+	select {
+	case event := <-c.Events():
+		t.Fatalf("%s emitted before the question was requested", event.Kind)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(parked.ready)
+	if event := nextEvent(t, c.Events()); event.Kind != ports.ChatEventInputResolved || event.RequestID != "q1" {
+		t.Fatalf("event = %#v, want q1 resolved", event)
+	}
+	<-finished
+	if response := <-parked.result; response.Action != ports.ChatInputActionCancel {
+		t.Fatalf("response = %#v, want cancel", response)
+	}
+}
+
+// An answer that could not be recorded puts its question back only while the
+// question's turn is still running; otherwise nothing would ever close it.
+func TestACPUnrecordedAnswerRestoresOnlyALiveTurnsQuestion(t *testing.T) {
+	interrupted := make(chan struct{})
+	close(interrupted)
+	for _, tc := range []struct {
+		name       string
+		activeTurn string
+		interrupt  *interruptAttempt
+		restored   bool
+	}{
+		{name: "turn still running", activeTurn: "turn-1", restored: true},
+		{name: "turn stopped", activeTurn: "turn-1",
+			interrupt: &interruptAttempt{turnID: "turn-1", done: interrupted}},
+		{name: "turn ended", activeTurn: ""},
+		{name: "next turn running", activeTurn: "turn-2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The host cannot be written to, so recording the answer fails, but the
+			// connection stays open and events still flow.
+			hostIn, toHost := io.Pipe()
+			_ = hostIn.CloseWithError(errors.New("host gone"))
+			fromHost, hostOut := io.Pipe()
+			t.Cleanup(func() { _ = hostOut.Close() })
+			conn := acpsdk.NewClientSideConnection(nil, toHost, fromHost)
+			parked := &parkedInput{
+				request: ports.ChatInputRequest{Mode: ports.ChatInputModeURL},
+				turnID:  "turn-1", result: make(chan ports.ChatInputResponse, 1), ready: make(chan struct{}),
+			}
+			close(parked.ready)
+			c := &conversation{
+				conn: conn, proc: &process{terminate: func() error { return nil }},
+				log:           slog.New(slog.DiscardHandler),
+				pendingInputs: map[string]*parkedInput{"q1": parked},
+				events:        make(chan ports.ChatEvent, 16),
+				activeTurn:    tc.activeTurn, interrupt: tc.interrupt,
+			}
+			if err := c.ResolveInput(context.Background(), "q1",
+				ports.ChatInputResponse{Action: ports.ChatInputActionAccept}); err == nil {
+				t.Fatal("ResolveInput succeeded without recording the answer")
+			}
+			if tc.restored {
+				if c.pendingInputs["q1"] != parked {
+					t.Fatal("question of a running turn was not put back")
+				}
+				select {
+				case event := <-c.Events():
+					t.Fatalf("unexpected event %s for a question still open", event.Kind)
+				case response := <-parked.result:
+					t.Fatalf("question still open was answered: %#v", response)
+				default:
+				}
+				return
+			}
+			if _, pending := c.pendingInputs["q1"]; pending {
+				t.Fatal("question of a stopped or ended turn was put back")
+			}
+			if event := nextEvent(t, c.Events()); event.Kind != ports.ChatEventInputResolved || event.RequestID != "q1" {
+				t.Fatalf("event = %#v, want q1 resolved", event)
+			}
+			if response := <-parked.result; response.Action != ports.ChatInputActionCancel {
+				t.Fatalf("response = %#v, want cancel", response)
+			}
+		})
+	}
+}
+
+// A question has no deadline: answers given after the approval deadline still
+// reach the agent, instead of an empty form that reads as "no answers".
+func TestACPQuestionWaitsPastTheApprovalDeadline(t *testing.T) {
+	expired := make(chan time.Time)
+	close(expired)
+	restore := timeAfter
+	timeAfter = func(time.Duration) <-chan time.Time { return expired }
+	t.Cleanup(func() { timeAfter = restore })
+
+	c := &conversation{
+		log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		pendingInputs: make(map[string]*parkedInput),
+		events:        make(chan ports.ChatEvent, 16),
+	}
+	result := make(chan ports.ChatInputResponse, 1)
+	go func() {
+		response, _ := c.RequestInput(context.Background(), ports.ChatInputRequest{
+			Mode: ports.ChatInputModeForm, Message: "Which approach?",
+			Schema: map[string]any{"type": "object", "properties": map[string]any{"choice": map[string]any{"type": "string"}}},
+		})
+		result <- response
+	}()
+	requested := nextEvent(t, c.Events())
+	if requested.Kind != ports.ChatEventInputRequested {
+		t.Fatalf("first event = %#v, want the question", requested)
+	}
+	select {
+	case response := <-result:
+		t.Fatalf("question closed before it was answered: %#v", response)
+	case event := <-c.Events():
+		t.Fatalf("question closed before it was answered: %s", event.Kind)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	answer := ports.ChatInputResponse{Action: ports.ChatInputActionAccept, Content: map[string]any{"choice": "native"}}
+	if err := c.ResolveInput(context.Background(), requested.RequestID, answer); err != nil {
+		t.Fatalf("ResolveInput: %v", err)
+	}
+	select {
+	case response := <-result:
+		if !reflect.DeepEqual(response, answer) {
+			t.Fatalf("agent got %#v, want %#v", response, answer)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("answer never reached the agent")
+	}
+}
+
 func TestValidateInputResponseRejectsValuesOutsideTheProviderSchema(t *testing.T) {
 	request := ports.ChatInputRequest{Mode: "form", Schema: map[string]any{
 		"required": []any{"choice", "fast"},
@@ -5639,7 +5904,7 @@ func TestDiscoverConfigOptionsReadsSessionCatalogWithoutPrompt(t *testing.T) {
 	}, slog.New(slog.DiscardHandler))
 	driver.useTestProcess(fakeSpawn(agent))
 
-	got, err := driver.discoverConfigOptions(context.Background(), t.TempDir())
+	got, err := driver.discoverConfigOptions(context.Background(), t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5648,6 +5913,79 @@ func TestDiscoverConfigOptionsReadsSessionCatalogWithoutPrompt(t *testing.T) {
 	}
 	if agent.promptParams.Prompt != nil {
 		t.Fatalf("discovery sent a prompt: %#v", agent.promptParams)
+	}
+}
+
+// OpenCode keeps every session/new in the user's history, so a discovery probe
+// must not leave one behind (review comment on PR #9193).
+func TestDiscoverConfigOptionsDeletesProbeSessionOverACP(t *testing.T) {
+	agent := &fakeAgent{
+		capabilities: &acpsdk.AgentCapabilities{SessionCapabilities: acpsdk.SessionCapabilities{
+			Delete: &acpsdk.SessionDeleteCapabilities{},
+		}},
+		newConfig: []acpsdk.SessionConfigOption{
+			selectConfigOption("model", "Model", "model", "sonnet", "sonnet", "opus"),
+		},
+	}
+	driver := New(Config{
+		Launch: func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "opencode"}, nil },
+	}, slog.New(slog.DiscardHandler))
+	driver.useTestProcess(fakeSpawn(agent))
+
+	var fallback []string
+	got, err := driver.discoverConfigOptions(context.Background(), t.TempDir(), &probeCleanup{
+		fallback: func(_ context.Context, sessionID string) error {
+			fallback = append(fallback, sessionID)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Current.Select != "sonnet" {
+		t.Fatalf("options = %#v", got)
+	}
+	agent.mu.Lock()
+	deleted := append([]string(nil), agent.deletedForks...)
+	agent.mu.Unlock()
+	if len(deleted) != 1 || deleted[0] != "claude-session-1" {
+		t.Fatalf("deleted sessions = %v, want the probe session", deleted)
+	}
+	if len(fallback) != 0 {
+		t.Fatalf("fallback ran for %v after an ACP delete", fallback)
+	}
+}
+
+func TestDiscoverConfigOptionsFallsBackWithoutACPDelete(t *testing.T) {
+	agent := &fakeAgent{newConfig: []acpsdk.SessionConfigOption{
+		selectConfigOption("model", "Model", "model", "sonnet", "sonnet", "opus"),
+	}}
+	driver := New(Config{
+		Launch: func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "opencode"}, nil },
+	}, slog.New(slog.DiscardHandler))
+	driver.useTestProcess(fakeSpawn(agent))
+
+	var fallback []string
+	got, err := driver.discoverConfigOptions(context.Background(), t.TempDir(), &probeCleanup{
+		fallback: func(_ context.Context, sessionID string) error {
+			fallback = append(fallback, sessionID)
+			return errors.New("cleanup failed")
+		},
+	})
+	if err != nil {
+		t.Fatalf("a failed cleanup must not fail discovery: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("options = %#v", got)
+	}
+	agent.mu.Lock()
+	deleted := append([]string(nil), agent.deletedForks...)
+	agent.mu.Unlock()
+	if len(deleted) != 0 {
+		t.Fatalf("deleted %v over ACP without the delete capability", deleted)
+	}
+	if len(fallback) != 1 || fallback[0] != "claude-session-1" {
+		t.Fatalf("fallback sessions = %v, want the probe session", fallback)
 	}
 }
 
@@ -5671,7 +6009,7 @@ func TestDiscoverConfigOptionsReadsLegacyModels(t *testing.T) {
 	}, slog.New(slog.DiscardHandler))
 	driver.useTestProcess(fakeLegacyKimiSpawn(agent))
 
-	got, err := driver.discoverConfigOptions(context.Background(), t.TempDir())
+	got, err := driver.discoverConfigOptions(context.Background(), t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -7078,7 +7416,7 @@ func TestLegacyModelDiscoveryStaysHermesOnly(t *testing.T) {
 				},
 			}, slog.New(slog.DiscardHandler))
 			driver.useTestProcess(fakeLegacyKimiSpawn(agent))
-			options, err := driver.discoverConfigOptions(context.Background(), t.TempDir())
+			options, err := driver.discoverConfigOptions(context.Background(), t.TempDir(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

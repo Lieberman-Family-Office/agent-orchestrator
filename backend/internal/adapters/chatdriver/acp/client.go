@@ -305,17 +305,23 @@ func (c *conversation) requestInput(
 		return ports.ChatInputResponse{Action: ports.ChatInputActionCancel}, nil
 	}
 	accepted, hasAccepted := c.accepted[requestID]
+	turnID := c.activeTurn
+	parked.turnID = turnID
 	if hasAccepted && (accepted.Kind == persistentInteractionInput || accepted.Kind == persistentInteractionQuestionDeferred) {
 		delete(c.accepted, requestID)
 	}
-	if hasAccepted && accepted.Kind == persistentInteractionQuestionDeferred && parked.workerYield != nil && !parked.workerYielded {
+	replayDeferred := hasAccepted && accepted.Kind == persistentInteractionQuestionDeferred && parked.workerYield != nil
+	if replayDeferred && !parked.workerYielded {
 		parked.workerYielded = true
 		close(parked.workerYield)
 	}
-	if !hasAccepted || accepted.Kind != persistentInteractionInput {
+	if (!hasAccepted || accepted.Kind != persistentInteractionInput) && !replayDeferred {
+		if c.turnInterruptedLocked(turnID) {
+			c.mu.Unlock()
+			return ports.ChatInputResponse{Action: ports.ChatInputActionCancel}, nil
+		}
 		c.pendingInputs[requestID] = parked
 	}
-	turnID := c.activeTurn
 	c.mu.Unlock()
 
 	requestedEventID := ""
@@ -333,13 +339,13 @@ func (c *conversation) requestInput(
 		parked.result <- *accepted.Input
 	}
 
-	timer := timeAfter(approvalWait)
+	// Questions have no approval deadline. A negotiated worker deferral is
+	// distinct from returning an empty form or timing out a human answer.
 	yielded := false
 	select {
 	case response := <-parked.result:
 		return response, nil
 	case <-ctx.Done():
-	case <-timer:
 	case <-parked.workerYield:
 		yielded = true
 	}
@@ -371,9 +377,9 @@ func (c *conversation) requestInput(
 			return <-parked.result, nil
 		}
 		parked.mu.Lock()
-		answered := parked.resolved && parked.accepted != nil
+		resolved := parked.resolved // A retained answer or Stop already owns the callback.
 		parked.mu.Unlock()
-		if answered {
+		if resolved {
 			return <-parked.result, nil
 		}
 		if ctx.Err() == nil {
@@ -543,7 +549,15 @@ func (c *conversation) ResolveInput(
 		return ports.ErrChatRequestNotPending
 	}
 	if err != nil {
+		c.mu.Lock()
+		stopped := !c.closed && (c.turnInterruptedLocked(request.turnID) ||
+			(request.turnID != "" && request.turnID != c.activeTurn))
+		c.mu.Unlock()
+		request.resolved = stopped
 		request.mu.Unlock()
+		if stopped {
+			c.finishCancelledInput(requestID, request)
+		}
 		return err
 	}
 	request.resolved = true
@@ -917,6 +931,14 @@ func (c *conversation) processUpdate(params acpsdk.SessionNotification) error {
 		}
 		c.emit(event)
 	}
+	// A seal depends on the preceding frame, which a partial replay may omit.
+	// Give it a separate receipt so it cannot renumber the frame's own events.
+	emitSeal := func(event ports.ChatEvent) {
+		if sourceID != "" {
+			event.ProviderEventID = sourceID + ":seal:" + string(event.Kind) + ":" + event.ProviderItemID
+		}
+		c.emit(event)
+	}
 
 	providerOutputResumed := update.AgentMessageChunk != nil ||
 		update.AgentThoughtChunk != nil ||
@@ -934,7 +956,6 @@ func (c *conversation) processUpdate(params acpsdk.SessionNotification) error {
 		}
 		c.mu.Lock()
 		isCompacting := c.compactingTurnID != "" && c.compactingTurnID == turnID
-		segment := c.steerSegment
 		c.mu.Unlock()
 		if isCompacting {
 			if delta := contentText(update.AgentMessageChunk.Content); delta != "" {
@@ -944,67 +965,57 @@ func (c *conversation) processUpdate(params acpsdk.SessionNotification) error {
 			}
 			break
 		}
+		delta := contentText(update.AgentMessageChunk.Content)
+		if delta == "" {
+			break
+		}
 		parentID := c.providerItemID(parentToolUseID(update.AgentMessageChunk.Meta))
-		if parentID != "" || cycle != nil {
+		if parentID != "" {
 			// A steer goes to the parent turn, so a subagent's reply stays one
-			// message. A cycle takes no steers.
-			segment = 0
-		}
-		id := c.providerItemID(segmentedMessageID(update.AgentMessageChunk.MessageId, "assistant", itemTurn, segment))
-		if delta := contentText(update.AgentMessageChunk.Content); delta != "" {
-			if cycle != nil && parentID == "" && c.proc != nil && c.proc.terminate != nil &&
-				(update.AgentMessageChunk.MessageId == nil || *update.AgentMessageChunk.MessageId == "") {
-				c.mu.Lock()
-				if cycle.messageID == "" {
-					seed := sourceID
-					if seed == "" {
-						seed = uuid.NewString()
-					}
-					cycle.messageID = c.providerItemID("background-" + seed)
-				}
-				id = cycle.messageID
-				c.mu.Unlock()
-			}
-			if parentID != "" {
-				existed, late := c.appendItemText(cycle, itemNested, id, parentID, delta)
-				defer c.emitSettledCycle(late)
-				detail, _ := json.Marshal(map[string]any{"parentProviderItemId": parentID, "nestedAgent": true})
-				if !existed {
-					emit(ports.ChatEvent{Kind: ports.ChatEventActivityStarted, ProviderTurnID: turnID,
-						ProviderItemID: id, ActivityKind: domain.ActivityKindMCPTool,
-						ActivityStatus: domain.ActivityStatusRunning, Summary: "Subagent response", Detail: detail})
-				}
-				emit(ports.ChatEvent{Kind: ports.ChatEventActivityText, ProviderTurnID: turnID,
-					ProviderItemID: id, Delta: delta})
-				break
-			}
-			_, late := c.appendItemText(cycle, itemMessage, id, "", delta)
+			// message.
+			id := c.providerItemID(segmentedMessageID(update.AgentMessageChunk.MessageId, "assistant", itemTurn, 0))
+			existed, late := c.appendItemText(cycle, itemNested, id, parentID, delta)
 			defer c.emitSettledCycle(late)
-			emit(ports.ChatEvent{Kind: ports.ChatEventMessageDelta, ProviderTurnID: turnID, ProviderItemID: id, Delta: delta})
+			detail, _ := json.Marshal(map[string]any{"parentProviderItemId": parentID, "nestedAgent": true})
+			if !existed {
+				emit(ports.ChatEvent{Kind: ports.ChatEventActivityStarted, ProviderTurnID: turnID,
+					ProviderItemID: id, ActivityKind: domain.ActivityKindMCPTool,
+					ActivityStatus: domain.ActivityStatusRunning, Summary: "Subagent response", Detail: detail})
+			}
+			emit(ports.ChatEvent{Kind: ports.ChatEventActivityText, ProviderTurnID: turnID,
+				ProviderItemID: id, Delta: delta})
+			break
 		}
+		c.sealUnnamed(cycle, turnID, false, true, emitSeal)
+		id := c.resolveStreamItemID(cycle, turnID, itemTurn, sourceID, itemMessage, update.AgentMessageChunk.MessageId, emitSeal)
+		_, late := c.appendItemText(cycle, itemMessage, id, "", delta)
+		defer c.emitSettledCycle(late)
+		emit(ports.ChatEvent{Kind: ports.ChatEventMessageDelta, ProviderTurnID: turnID, ProviderItemID: id, Delta: delta})
 	case update.AgentThoughtChunk != nil:
 		c.mu.Lock()
 		isCompacting := c.compactingTurnID != "" && c.compactingTurnID == turnID
-		segment := c.steerSegment
 		c.mu.Unlock()
 		if isCompacting {
 			break
 		}
-		if cycle != nil {
-			segment = 0
+		delta := contentText(update.AgentThoughtChunk.Content)
+		if delta == "" {
+			break
 		}
-		id := c.providerItemID(segmentedMessageID(update.AgentThoughtChunk.MessageId, "thought", itemTurn, segment))
-		if delta := contentText(update.AgentThoughtChunk.Content); delta != "" {
-			existed, late := c.appendItemText(cycle, itemThought, id, "", delta)
-			defer c.emitSettledCycle(late)
-			if !existed {
-				emit(ports.ChatEvent{Kind: ports.ChatEventActivityStarted, ProviderTurnID: turnID,
-					ProviderItemID: id, ActivityKind: domain.ActivityKindReasoning,
-					ActivityStatus: domain.ActivityStatusRunning, Summary: "Reasoning"})
-			}
-			emit(ports.ChatEvent{Kind: ports.ChatEventReasoningDelta, ProviderTurnID: turnID, ProviderItemID: id, Delta: delta})
+		c.sealUnnamed(cycle, turnID, true, false, emitSeal)
+		id := c.resolveStreamItemID(cycle, turnID, itemTurn, sourceID, itemThought, update.AgentThoughtChunk.MessageId, emitSeal)
+		existed, late := c.appendItemText(cycle, itemThought, id, "", delta)
+		defer c.emitSettledCycle(late)
+		if !existed {
+			emit(ports.ChatEvent{Kind: ports.ChatEventActivityStarted, ProviderTurnID: turnID,
+				ProviderItemID: id, ActivityKind: domain.ActivityKindReasoning,
+				ActivityStatus: domain.ActivityStatusRunning, Summary: "Reasoning"})
 		}
+		emit(ports.ChatEvent{Kind: ports.ChatEventReasoningDelta, ProviderTurnID: turnID, ProviderItemID: id, Delta: delta})
 	case update.ToolCall != nil:
+		if parentToolUseID(update.ToolCall.Meta) == "" {
+			c.sealUnnamed(cycle, turnID, true, true, emitSeal)
+		}
 		tool := &toolState{
 			id: string(update.ToolCall.ToolCallId), title: update.ToolCall.Title,
 			kind: update.ToolCall.Kind, status: update.ToolCall.Status,
@@ -1019,6 +1030,12 @@ func (c *conversation) processUpdate(params acpsdk.SessionNotification) error {
 		emit(c.toolEvent(turnID, tool, toolTerminal(tool.status)))
 		c.emitDiffs(turnID, tool.id, tool.content, emit)
 	case update.ToolCallUpdate != nil:
+		c.mu.Lock()
+		_, knownTool := c.tools[string(update.ToolCallUpdate.ToolCallId)]
+		c.mu.Unlock()
+		if !knownTool && parentToolUseID(update.ToolCallUpdate.Meta) == "" {
+			c.sealUnnamed(cycle, turnID, true, true, emitSeal)
+		}
 		tool := c.mergeToolUpdate(update.ToolCallUpdate)
 		if delta := terminalOutput(update.ToolCallUpdate.Meta); delta != "" {
 			emit(ports.ChatEvent{Kind: ports.ChatEventCommandOutputDelta, ProviderTurnID: turnID,
@@ -1090,10 +1107,192 @@ func contentText(content acpsdk.ContentBlock) string {
 	return content.Text.Text
 }
 
+func (c *conversation) resetTurnItemsLocked() {
+	c.messages = make(map[string]string)
+	c.steerSegment = 0
+	c.messageSegment = 0
+	c.thoughtSegment = 0
+	c.openUnnamedMessage = ""
+	c.openUnnamedThought = ""
+	c.thoughts = make(map[string]string)
+	c.nestedMessages = make(map[string]nestedMessageState)
+	c.tools = make(map[string]*toolState)
+}
+
+// resolveStreamItemID returns the provider item ID for a top-level streamed
+// assistant message or thought. When the agent omits messageId, it tracks the
+// open unnamed item so subsequent steers or intervening tool calls start a new
+// timeline entry instead of appending into an earlier one.
+func (c *conversation) resolveStreamItemID(
+	cycle *providerCycle,
+	turnID, itemTurn, sourceID string,
+	kind itemKind,
+	rawID *string,
+	emit func(ports.ChatEvent),
+) string {
+	if rawID != nil && *rawID != "" {
+		return c.providerItemID(*rawID)
+	}
+	prefix := "assistant"
+	if kind == itemThought {
+		prefix = "thought"
+	}
+	var id, prevID, prevText string
+	c.mu.Lock()
+	var segment int
+	if cycle != nil {
+		if kind == itemThought {
+			segment = cycle.thoughtSegment
+		} else {
+			segment = cycle.messageSegment
+		}
+		if kind == itemMessage && c.proc != nil && c.proc.terminate != nil {
+			// Each retained segment takes its first assistant frame's receipt,
+			// not the receipt of a tool or thought that opened the cycle.
+			id = cycle.openUnnamedMessage
+			if id == "" {
+				if sourceID == "" {
+					sourceID = uuid.NewString()
+				}
+				id = c.providerItemID("background-" + sourceID)
+			}
+		} else {
+			id = c.providerItemID(segmentedMessageID(nil, prefix, itemTurn, segment))
+		}
+		if c.cycle == cycle {
+			if kind == itemThought {
+				cycle.openUnnamedThought = id
+			} else {
+				cycle.openUnnamedMessage = id
+			}
+		}
+	} else {
+		if kind == itemThought {
+			segment = c.steerSegment + c.thoughtSegment
+		} else {
+			segment = c.steerSegment + c.messageSegment
+		}
+		id = c.providerItemID(segmentedMessageID(nil, prefix, itemTurn, segment))
+		if kind == itemThought {
+			if c.openUnnamedThought != "" && c.openUnnamedThought != id {
+				prevID = c.openUnnamedThought
+				prevText = c.thoughts[prevID]
+				delete(c.thoughts, prevID)
+			}
+			c.openUnnamedThought = id
+		} else {
+			if c.openUnnamedMessage != "" && c.openUnnamedMessage != id {
+				prevID = c.openUnnamedMessage
+				prevText = c.messages[prevID]
+				delete(c.messages, prevID)
+			}
+			c.openUnnamedMessage = id
+		}
+	}
+	c.mu.Unlock()
+	if prevID != "" {
+		if kind == itemThought {
+			emit(ports.ChatEvent{
+				Kind:           ports.ChatEventActivityCompleted,
+				ProviderTurnID: turnID,
+				ProviderItemID: prevID,
+				ActivityKind:   domain.ActivityKindReasoning,
+				ActivityStatus: domain.ActivityStatusCompleted,
+				Summary:        "Reasoning",
+				Text:           prevText,
+			})
+		} else {
+			emit(ports.ChatEvent{
+				Kind:           ports.ChatEventMessageCompleted,
+				ProviderTurnID: turnID,
+				ProviderItemID: prevID,
+				Text:           prevText,
+			})
+		}
+	}
+	return id
+}
+
+// sealUnnamed completes any open id-less assistant message or thought when an
+// interleaving timeline item arrives (such as a tool call or a switch between
+// reasoning and prose) and advances its segment counter so later id-less chunks
+// begin a new timeline item after the interleaving work.
+func (c *conversation) sealUnnamed(
+	cycle *providerCycle,
+	turnID string,
+	sealMessage, sealThought bool,
+	emit func(ports.ChatEvent),
+) {
+	var msgID, msgText string
+	var thoughtID, thoughtText string
+	c.mu.Lock()
+	if cycle != nil {
+		if c.cycle == cycle {
+			if sealMessage && cycle.openUnnamedMessage != "" {
+				msgID = cycle.openUnnamedMessage
+				// A retained attachment may have seen only the tail. As at
+				// cycle end, leave the durable projection's full text intact.
+				if c.proc == nil || c.proc.terminate == nil {
+					msgText = c.messages[msgID]
+				}
+				delete(c.messages, msgID)
+				if _, nested := c.nestedMessages[msgID]; !nested {
+					delete(cycle.items, msgID)
+				}
+				cycle.openUnnamedMessage = ""
+				cycle.messageSegment++
+			}
+			if sealThought && cycle.openUnnamedThought != "" {
+				thoughtID = cycle.openUnnamedThought
+				thoughtText = c.thoughts[thoughtID]
+				delete(c.thoughts, thoughtID)
+				delete(cycle.items, thoughtID)
+				cycle.openUnnamedThought = ""
+				cycle.thoughtSegment++
+			}
+		}
+	} else {
+		if sealMessage && c.openUnnamedMessage != "" {
+			msgID = c.openUnnamedMessage
+			msgText = c.messages[msgID]
+			delete(c.messages, msgID)
+			c.openUnnamedMessage = ""
+			c.messageSegment++
+		}
+		if sealThought && c.openUnnamedThought != "" {
+			thoughtID = c.openUnnamedThought
+			thoughtText = c.thoughts[thoughtID]
+			delete(c.thoughts, thoughtID)
+			c.openUnnamedThought = ""
+			c.thoughtSegment++
+		}
+	}
+	c.mu.Unlock()
+	if msgID != "" {
+		emit(ports.ChatEvent{
+			Kind:           ports.ChatEventMessageCompleted,
+			ProviderTurnID: turnID,
+			ProviderItemID: msgID,
+			Text:           msgText,
+		})
+	}
+	if thoughtID != "" {
+		emit(ports.ChatEvent{
+			Kind:           ports.ChatEventActivityCompleted,
+			ProviderTurnID: turnID,
+			ProviderItemID: thoughtID,
+			ActivityKind:   domain.ActivityKindReasoning,
+			ActivityStatus: domain.ActivityStatusCompleted,
+			Summary:        "Reasoning",
+			Text:           thoughtText,
+		})
+	}
+}
+
 // segmentedMessageID names a streamed message. An agent that sends no message
-// id streams the whole turn as one message, so each steer the turn takes starts
-// a new one: otherwise the reply written after the steer would grow the message
-// that sits above it in the timeline.
+// id streams without provider-assigned ids, so each steer or interleaving item
+// starts a new segment: otherwise later prose would grow an earlier message
+// above the steer or tool calls in the timeline.
 func segmentedMessageID(id *string, prefix, turnID string, segment int) string {
 	if id != nil && *id != "" {
 		return *id

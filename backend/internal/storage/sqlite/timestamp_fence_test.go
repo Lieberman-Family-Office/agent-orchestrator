@@ -120,9 +120,10 @@ func TestTimestampRepairTriggerInventory(t *testing.T) {
 	// review_run_worker_notice_pending only fires on status updates. Timestamp
 	// repair preserves notice state (TestTimestampRepairPreservesReviewDoneNotices).
 	// pr_cdc_update also watches the merge queue columns, which repair never writes.
+	// sessions_cdc_update also watches role_agent, which repair never writes.
 	// Fork project guards add one verified revision write per repaired project.
 	// TestRepairProjectRevisionWritesRemainGuarded covers that write and rejects extras.
-	const reviewed = "083bb4da1cc86d43a62f38d0194ca33c46b3b1e66eb289dbbcae02d036e1f8e9"
+	const reviewed = "acee7e766917499ccb35301022c3488570810236a76ba55bd982a7c62c3a2270"
 	if got := fmt.Sprintf("%x", hash.Sum(nil)); got != reviewed {
 		t.Fatalf("timestamp trigger inventory changed; review preservation logic before updating fingerprint: %s", got)
 	}
