@@ -742,6 +742,10 @@ func TestPersistentACPReconnectRefusesActiveHostWithoutDurableRunningTurn(t *tes
 }
 
 func TestPersistentACPReconnectBackpressuresBurstWithoutLosingEvents(t *testing.T) {
+	synctest.Test(t, testReconnectBackpressuresBurst)
+}
+
+func testReconnectBackpressuresBurst(t *testing.T) {
 	initialize, err := json.Marshal(acpsdk.InitializeResponse{ProtocolVersion: acpsdk.ProtocolVersionNumber})
 	if err != nil {
 		t.Fatal(err)
@@ -778,22 +782,18 @@ func TestPersistentACPReconnectBackpressuresBurstWithoutLosingEvents(t *testing.
 	if err := conv.ActivateLiveReconnect(context.Background(), "durable-burst-turn"); err != nil {
 		t.Fatal(err)
 	}
-	// No projector can drain before activation returns. A full output buffer must
-	// backpressure the journal, not overflow the SDK notification queue.
-	deadline := time.After(3 * time.Second)
-	for len(conv.events) < cap(conv.events) {
-		select {
-		case <-conv.conn.Done():
-			t.Fatal("burst closed before projector started")
-		case <-deadline:
-			t.Fatal("burst never filled event buffer")
-		case <-time.After(time.Millisecond):
-		}
+	// With no projector draining events, the full buffer must block the host
+	// writer without closing the SDK connection, regardless of replay speed.
+	synctest.Wait()
+	if got, want := len(conv.events), cap(conv.events); got != want {
+		t.Fatalf("replay blocked with %d/%d events buffered", got, want)
 	}
 	select {
+	case err := <-written:
+		t.Fatalf("host writer returned before the projector drained events: %v", err)
 	case <-conv.conn.Done():
-		t.Fatal("burst overflowed SDK queue")
-	case <-time.After(100 * time.Millisecond):
+		t.Fatal("burst closed before projector started")
+	default:
 	}
 	for i := 0; i < count; {
 		event := nextEvent(t, conv.Events())
