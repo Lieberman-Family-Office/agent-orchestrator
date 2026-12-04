@@ -1,5 +1,7 @@
 import { useTelemetrySurface } from "../lib/ui-usage-telemetry";
 import { AppLink } from "./AppLink";
+import { DecisionQueue } from "./DecisionQueue";
+import { useShellMaybe } from "../lib/shell-context";
 import { CloudMark } from "./CloudMark";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -165,6 +167,9 @@ function NotificationWorkspaceState({
 	children,
 }: {
 	children: (state: {
+		workspaces: WorkspaceSummary[];
+		remoteReady: Set<string>;
+		remoteUnavailable: string[];
 		retryWorkspace: () => void;
 		loadedRemoteSessionIds: Set<string>;
 		sessionMeta: Map<string, SessionMeta>;
@@ -174,7 +179,9 @@ function NotificationWorkspaceState({
 	}) => ReactNode;
 }) {
 	const workspaceQuery = useWorkspaceQuery();
-	const remoteWorkspaces = useRemoteWorkspaces();
+	const savedHosts = useShellMaybe()?.remoteHosts;
+	const cachedHostIds = useMemo(() => savedHosts?.filter((host) => !host.failureReason).map((host) => host.hostId), [savedHosts]);
+	const remoteWorkspaces = useRemoteWorkspaces({ cachedHostIds });
 	const retryWorkspace = useCallback(() => {
 		void workspaceQuery.refetch();
 		void remoteWorkspaces.refetch();
@@ -209,7 +216,9 @@ function NotificationWorkspaceState({
 		}
 		return ids;
 	}, [remoteWorkspaces.data, remoteWorkspaces.failedHostIds, remoteWorkspaces.loadedSessionHostIds]);
-	return <>{children({ retryWorkspace, loadedRemoteSessionIds, sessionMeta, sessionsReady, terminatedIds, workspaceError: workspaceError || remoteWorkspaces.failedHostIds.length > 0 })}</>;
+	const remoteReady = new Set(remoteWorkspaces.loadedSessionHostIds.filter((id) => remoteWorkspaces.loadedProjectHostIds?.includes(id) && !remoteWorkspaces.failedHostIds.includes(id)));
+	const remoteUnavailable = [...new Set([...(savedHosts?.map((host) => host.hostId) ?? []), ...remoteWorkspaces.failedHostIds])].filter((id) => !remoteReady.has(id));
+	return <>{children({ workspaces: [...(workspaceQuery.data ?? []), ...remoteWorkspaces.data], remoteReady, remoteUnavailable, retryWorkspace, loadedRemoteSessionIds, sessionMeta, sessionsReady, terminatedIds, workspaceError: workspaceError || remoteWorkspaces.failedHostIds.length > 0 })}</>;
 }
 
 export function NotificationRuntime() {
@@ -388,6 +397,7 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 	// when visibleUnreadKey is unchanged (removing ids from the ref alone does not).
 	const [ackRetryNonce, setAckRetryNonce] = useState(0);
 	const [open, setOpen] = useState(false);
+	const [decisions, setDecisions] = useState(false);
 	const markNotificationPick = useTelemetrySurface("notifications_panel", open, { choice: true });
 	// Opening marks unread as read, which would drop the highlight under the
 	// cursor. Keep the open-time unread ids highlighted until the panel closes.
@@ -831,7 +841,8 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 						) : null}
 					</div>
 					<div className="flex shrink-0 items-center gap-1">
-						<Button
+						<Button type="button" size="sm" variant="quiet" aria-pressed={decisions} onClick={() => setDecisions(!decisions)}>{t("decisions.toggle")}</Button>
+						{!decisions && <Button
 							disabled={isEmpty || localLoading || clearingAll || clearAll.isPending}
 							onClick={handleClearAll}
 							size="sm"
@@ -840,12 +851,14 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 						>
 							{clearingAll ? <LoaderCircle className="size-icon-sm animate-spin" aria-hidden="true" /> : null}
 							{t("notify.clearAll")}
-						</Button>
+						</Button>}
 					</div>
 				</div>
 				<TooltipProvider skipDelayDuration={0}>
 				<NotificationWorkspaceState>
-					{({ retryWorkspace, loadedRemoteSessionIds, sessionMeta, sessionsReady, terminatedIds, workspaceError }) => (
+					{({ workspaces, remoteReady, remoteUnavailable, retryWorkspace, loadedRemoteSessionIds, sessionMeta, sessionsReady, terminatedIds, workspaceError }) => decisions ? (
+						<DecisionQueue workspaces={workspaces} localReady={sessionsReady} remoteReady={remoteReady} remoteUnavailable={remoteUnavailable} hosts={remoteAll.hosts} />
+					) : (
 						<>
 							{markReadError ? (
 					<div

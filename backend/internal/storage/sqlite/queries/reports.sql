@@ -1,9 +1,11 @@
 -- name: CreateReport :one
 INSERT INTO reports (
     id, session_id, project_id, state, note, message, created_at, available_at,
-    settlement_deadline, repeat_count
+    settlement_deadline, repeat_count, original_due_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (sqlc.arg(id), sqlc.arg(session_id), sqlc.arg(project_id), sqlc.arg(state), sqlc.arg(note),
+        sqlc.arg(message), sqlc.arg(created_at), sqlc.arg(available_at), sqlc.arg(settlement_deadline),
+        sqlc.arg(repeat_count), sqlc.arg(available_at))
 RETURNING *;
 
 -- name: CreateReportOutput :exec
@@ -76,6 +78,10 @@ SET delivery_state = 'pending', available_at = min(available_at, sqlc.arg(availa
 WHERE project_id = sqlc.arg(project_id) AND delivery_state = 'claimed'
   AND claim_token = sqlc.arg(claim_token)
 RETURNING *;
+
+-- name: DeferDueReportsWithoutRecipient :execrows
+UPDATE reports SET available_at = sqlc.arg(retry_at), last_error = sqlc.arg(reason)
+WHERE project_id = sqlc.arg(project_id) AND delivery_state = 'pending' AND available_at <= sqlc.arg(due_by);
 
 -- name: DeferReportBatch :many
 UPDATE reports

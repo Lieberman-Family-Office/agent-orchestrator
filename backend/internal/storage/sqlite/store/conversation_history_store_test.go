@@ -1388,6 +1388,12 @@ func TestLegacyWorkerReportQueueDoesNotDrainAheadOfHumanMessages(t *testing.T) {
 	if err != nil || turn.State != domain.TurnStateQueued {
 		t.Fatalf("held legacy turn was rewritten: %+v, err=%v", turn, err)
 	}
+	// Opting in permits normal dispatch, not piggybacking onto a user's steer.
+	s.EnableAutoReportDelivery()
+	steer, err := s.ClaimQueuedBatch(ctx, conversation, false, 0, histClock)
+	if err != nil || len(steer) != 1 || steer[0].TurnID != "other-automation-turn" {
+		t.Fatalf("steer included a worker report: %+v, err=%v", steer, err)
+	}
 	if err := s.CancelQueuedTurnByID(ctx, conversation, turn.ID, histClock); err != nil {
 		t.Fatal(err)
 	}

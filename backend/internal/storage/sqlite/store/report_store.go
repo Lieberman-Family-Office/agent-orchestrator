@@ -189,6 +189,19 @@ func (s *Store) ReleaseReportBatch(ctx context.Context, projectID domain.Project
 	return len(rows), nil
 }
 
+// DeferDueReportsWithoutRecipient advances only due, unclaimed rows. A lookup
+// without a recipient is not a submission attempt and must not mint a batch ID.
+func (s *Store) DeferDueReportsWithoutRecipient(ctx context.Context, projectID domain.ProjectID, now, retryAt time.Time, reason string) (int64, error) {
+	if projectID == "" || now.IsZero() || !retryAt.After(now) || reason == "" {
+		return 0, domain.ErrInvalidReport
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.qw.DeferDueReportsWithoutRecipient(ctx, gen.DeferDueReportsWithoutRecipientParams{
+		ProjectID: string(projectID), DueBy: now, RetryAt: retryAt, Reason: reason,
+	})
+}
+
 // DeferReportBatch coalesces a throttled urgent retry until it may request the
 // next interruption. Unlike failure release, this intentionally moves its
 // delivery availability later.
@@ -390,7 +403,7 @@ func reportFromGen(r gen.Report) domain.ReportRecord {
 		ID: r.ID, SessionID: domain.SessionID(r.SessionID), ProjectID: domain.ProjectID(r.ProjectID),
 		State: domain.ReportState(r.State), Note: r.Note, Message: r.Message, CreatedAt: r.CreatedAt,
 		DeliveryState: domain.ReportDeliveryState(r.DeliveryState), AvailableAt: r.AvailableAt,
-		SettlementDeadline: timeFromNull(r.SettlementDeadline), RepeatCount: r.RepeatCount,
+		SettlementDeadline: timeFromNull(r.SettlementDeadline), OriginalDueAt: timeFromNull(r.OriginalDueAt), RepeatCount: r.RepeatCount,
 		ClaimToken: r.ClaimToken, ClaimedAt: timeFromNull(r.ClaimedAt), DeliveryAttempts: r.DeliveryAttempts,
 		AcknowledgedAt: timeFromNull(r.AcknowledgedAt), LastError: r.LastError,
 		DeliveryBatchID: r.DeliveryBatchID,

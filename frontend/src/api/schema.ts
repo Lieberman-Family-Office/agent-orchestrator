@@ -4548,7 +4548,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Send a message to a running session's agent */
+        /** Submit a message to a session; acceptance does not confirm agent action */
         post: operations["sendSessionMessage"];
         delete?: never;
         options?: never;
@@ -8520,13 +8520,21 @@ export interface components {
         SendSessionMessageRequest: {
             attachment?: components["schemas"]["AttachmentInput"];
             message: string;
+            /** @description Omit the legacy message echo from the receipt. */
+            receiptOnly?: boolean;
             senderSessionId?: string;
             userAuthored?: boolean;
         };
         SendSessionMessageResponse: {
+            /** @description Legacy echo, empty when receiptOnly was requested. */
             message: string;
             ok: boolean;
             sessionId: string;
+            /**
+             * @description Accepted by the daemon; agent action is not confirmed.
+             * @enum {string}
+             */
+            state?: "accepted";
         };
         SendSideQuestionRequest: {
             attachments?: components["schemas"]["ConversationImageContentRequest"][];

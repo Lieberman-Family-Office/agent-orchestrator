@@ -12,12 +12,12 @@ export const prStackQueryKey = (url: string, hostId?: string) => ["pr-stack", ho
  * it. GitHub is the only provider with stacks. A failed read shows no stack
  * rather than an error: the PR itself is still fine, and merging re-checks.
  */
-export function usePRStack(pr: SessionPRSummary, hostId?: string, enabled = true) {
+export function usePRStack(pr: SessionPRSummary, hostId?: string, enabled = true, poll = true) {
 	return useQuery({
 		queryKey: prStackQueryKey(pr.url, hostId),
 		enabled: enabled && !usePreviewData && Boolean(pr.url) && pr.provider === "github",
 		staleTime: 60_000,
-		refetchInterval: 60_000,
+		refetchInterval: poll ? 60_000 : false,
 		// Merge waits on this read, and the next interval tries again anyway.
 		retry: false,
 		queryFn: async (): Promise<PRStackInfo> => {

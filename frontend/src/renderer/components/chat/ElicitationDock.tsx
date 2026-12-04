@@ -304,6 +304,7 @@ function URLRequest({
 					variant="accent"
 					size="sm"
 					shape="pill"
+					data-decision-primary
 					disabled={disabled || !parsed}
 					onClick={() => void consent()}
 				>

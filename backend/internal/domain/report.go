@@ -133,6 +133,7 @@ type ReportRecord struct {
 	CreatedAt          time.Time
 	DeliveryState      ReportDeliveryState
 	AvailableAt        time.Time
+	OriginalDueAt      time.Time // First scheduled deadline; zero if unknown for a legacy row.
 	SettlementDeadline time.Time
 	RepeatCount        int64
 	ClaimToken         string

@@ -1,3 +1,4 @@
+import { AoError } from "../../../../packages/shared/telemetry/ao-error";
 import { apiErrorException } from "../lib/api-error-exception";
 import type { ChatFileReference } from "../../shared/chat-file-reference";
 /**
@@ -66,6 +67,8 @@ import type {
 	TurnSettings,
 	TurnState,
 } from "../types/conversation";
+
+import { activeTurn } from "../types/conversation";
 
 type WireSnapshot = components["schemas"]["ConversationSnapshotResponse"];
 type WireMessage = components["schemas"]["ConversationMessageResponse"];
@@ -399,7 +402,7 @@ const LOCAL_OLDER_PAGE_SIZE = 200;
 const REMOTE_LIVE_PAGE_SIZE = 30;
 const REMOTE_OLDER_PAGE_SIZE = 100;
 const REMOTE_OUTPUT_LIMIT = 512;
-const remoteConversationRefreshErrorKey = (sessionId: string, hostId: string) => ["remote-conversation-refresh-error", hostId, sessionId] as const;
+export const remoteConversationRefreshErrorKey = (sessionId: string, hostId: string) => ["remote-conversation-refresh-error", hostId, sessionId] as const;
 const CONFIG_OPTIONS_POLL_INTERVAL_MS = 5_000;
 const CONFIG_OPTION_WRITE_TIMEOUT_MS = 60_000;
 /**
@@ -452,12 +455,45 @@ export interface ConversationQueryResult {
 
 type ConversationPageQuery = { beforeSequence?: number; afterSequence?: number; limit: number; outputLimit?: number };
 
-async function fetchConversationWire(sessionId: string, hostId: string | undefined, query: ConversationPageQuery): Promise<WireSnapshot> {
+async function fetchConversationWire(sessionId: string, hostId: string | undefined, query: ConversationPageQuery, signal?: AbortSignal): Promise<WireSnapshot> {
 	const { data, error } = await clientForSessionHost(hostId).GET("/api/v1/sessions/{sessionId}/conversation", {
 		params: { path: { sessionId }, query },
+		...(signal && { signal }),
 	});
 	if (error) throw error;
 	return data as WireSnapshot;
+}
+
+// Unlike the transcript, a decision list cannot discard older pending requests. Keep only
+// candidate activities and publish after the daemon explicitly reports the last page.
+export async function fetchPendingInteractions(sessionId: string, hostId: string | undefined, signal: AbortSignal) {
+	const pending = new Map<string, ConversationActivity>();
+	let first: WireSnapshot | undefined;
+	let beforeSequence: number | undefined;
+	let turnId: string | undefined;
+	for (;;) {
+		const wire = await fetchConversationWire(sessionId, hostId, { beforeSequence, limit: 500, outputLimit: 64 }, signal);
+		if (!wire?.conversationId || wire.sessionId !== sessionId || wire.mode !== "chat" || typeof wire.hasMoreBefore !== "boolean" ||
+			(first && (wire.conversationId !== first.conversationId || wire.activeBranchId !== first.activeBranchId || wire.latestSequence !== first.latestSequence || wire.controller !== first.controller))) {
+			throw new AoError("CONVERSATION_COVERAGE_UNAVAILABLE", "Conversation coverage unavailable");
+		}
+		if (!first) {
+			first = wire;
+			turnId = activeTurn(toSnapshot(wire), { controllerStopped: wire.controller === "stopped" })?.id;
+		}
+		for (const raw of wire.activities ?? []) {
+			if (raw.status !== "pending" || (raw.activityKind !== "approval" && raw.activityKind !== "user_input")) continue;
+			const item = toActivity(raw);
+			if (!(item.activityKind === "user_input" && item.detail?.persistentQuestion) && (!turnId || (item.turnId && item.turnId !== turnId))) continue;
+			pending.set(item.id, item);
+		}
+		if (!wire.hasMoreBefore) return [...pending.values()];
+		const cursor = wire.oldestSequence;
+		if (!cursor || !Number.isSafeInteger(cursor) || cursor < 1 || cursor >= (beforeSequence ?? wire.latestSequence + 1)) {
+			throw new AoError("CONVERSATION_COVERAGE_INCOMPLETE", "Conversation coverage incomplete");
+		}
+		beforeSequence = cursor;
+	}
 }
 
 function conversationPageQuery(hostId: string | undefined, beforeSequence?: number): ConversationPageQuery {

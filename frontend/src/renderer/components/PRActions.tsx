@@ -146,7 +146,8 @@ function usePRStateChange(pr: SessionPRSummary, sessionId: string, hostId?: stri
  * branch steps, the merge method and Close. Merge stays visible while the PR
  * isn't ready, greyed out with the reason.
  */
-export function PRActionButton({ canMerge, git, hostId, pr, sessionId }: {
+export function PRActionButton({ canMerge, git, hostId, pr, sessionId, pollStack = true }: {
+	pollStack?: boolean;
 	/** Readiness allows merging, fenced to the head commit the card shows. */
 	canMerge: boolean;
 	/** The branch's git step, when this is the PR the branch updates. */
@@ -165,7 +166,7 @@ export function PRActionButton({ canMerge, git, hostId, pr, sessionId }: {
 	const queued = prMergeQueueEntry(pr);
 	// The base branch merges through a queue: merging means joining it.
 	const viaQueue = pr.mergeQueueRequired === true;
-	const stackQuery = usePRStack(pr, hostId, pr.state === "open" || pr.state === "draft");
+	const stackQuery = usePRStack(pr, hostId, pr.state === "open" || pr.state === "draft", pollStack);
 	const stack = stackQuery.data?.stack;
 	const landing = stackLayersToLand(stack, pr.number);
 
@@ -279,6 +280,7 @@ export function PRActionButton({ canMerge, git, hostId, pr, sessionId }: {
 			<div className="flex w-full items-stretch">
 				<Button
 					aria-label={primary.aria}
+					data-decision-primary
 					className={cn(
 						"gap-1 rounded-r-none px-2 text-xs",
 						"min-w-0 flex-1",

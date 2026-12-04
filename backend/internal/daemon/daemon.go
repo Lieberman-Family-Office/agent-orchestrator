@@ -301,6 +301,10 @@ func Run(buildVersion string) (retErr error) {
 		return fmt.Errorf("open store: %w", err)
 	}
 	defer func() { _ = store.Close() }()
+	autoReports := os.Getenv("AO_REPORT_DELIVERY") == "auto"
+	if autoReports {
+		store.EnableAutoReportDelivery()
+	}
 	if _, err := store.RequeueClaimedReports(context.Background()); err != nil {
 		return fmt.Errorf("recover report delivery claims: %w", err)
 	}
@@ -862,9 +866,15 @@ func Run(buildVersion string) (retErr error) {
 	// start fills them once an agent is installed.
 	sessionSvc.SetPreferredProjectAgent(preferredProjectAgent(agentSvc))
 	go projectSvc.WarmCanonicalRepos(ctx)
-	// ponytail: Reports are manual-only through GET /reports in this build.
-	// Restore delivery only on explicit opt-in; keep human prompts verbatim.
-	reportSvc := reportsvc.New(reportsvc.Deps{Store: store, Artifacts: chatSvc})
+	reportDeps := reportsvc.Deps{Store: store, Artifacts: chatSvc}
+	var reportCoordinator *reportsvc.Coordinator
+	if autoReports {
+		reportCoordinator = reportsvc.NewCoordinator(reportsvc.CoordinatorDeps{
+			Store: store, Delivery: reportSemanticDelivery{chat: chatSvc, sessions: sessMgr, store: store},
+		})
+		reportDeps.OnCreated = func(domain.ReportRecord) { reportCoordinator.Wake() }
+	}
+	reportSvc := reportsvc.New(reportDeps)
 	lcStack.trackerDone = startTrackerIntake(ctx, cfg, store, sessionSvc, tracker, log)
 
 	hostCommands := systemexec.New(cfg.DataDir)
@@ -1479,6 +1489,11 @@ func Run(buildVersion string) (retErr error) {
 		}()
 	}
 
+	var reportDone <-chan struct{}
+	var unsubscribeReports func()
+	if reportCoordinator != nil {
+		reportDone, unsubscribeReports = startReportCoordinator(ctx, cdcPipe.Broadcaster, reportCoordinator)
+	}
 	var startupReconcileDone <-chan struct{}
 	var usageLimitResumeDone <-chan struct{}
 	runErr := srv.RunWithReady(ctx, func() {
@@ -1649,6 +1664,10 @@ func Run(buildVersion string) (retErr error) {
 	// stop only cancels workers; deferred stopSignals keeps a second automatic
 	// SIGTERM from terminating the process while installer restoration runs.
 	stop()
+	if reportDone != nil {
+		unsubscribeReports()
+		<-reportDone
+	}
 	if usageLimitResumeDone != nil {
 		<-usageLimitResumeDone
 	}

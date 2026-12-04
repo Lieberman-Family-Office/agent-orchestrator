@@ -211,6 +211,11 @@ func (c *commandContext) doJSONPathWithHeadersAndTimeout(
 	// give daemon API calls far more headroom than the 2s status-probe timeout.
 	client := *c.deps.HTTPClient
 	client.Timeout = timeout
+	_, singleSend := out.(*plainSendConfirmation)
+	if singleSend {
+		// 307/308 would otherwise silently POST the same prompt again.
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	resp, err := client.Do(req) // #nosec G704 -- request target is the fixed loopback daemon URL above.
 	if err != nil {
 		return daemonUnavailableError{message: fmt.Sprintf("call daemon: %v", err), cause: err}
@@ -263,11 +268,15 @@ func (c *commandContext) doJSONPathWithHeadersAndTimeout(
 		}
 		break
 	}
-	if err := json.NewDecoder(br).Decode(out); err != nil {
+	decoder := json.NewDecoder(br)
+	if err := decoder.Decode(out); err != nil {
 		if errors.Is(err, io.EOF) {
 			return fmt.Errorf("decode response: missing required response body (HTTP %d %s %s): %w", resp.StatusCode, method, path, err)
 		}
 		return fmt.Errorf("decode response: %w", err)
+	}
+	if singleSend && decoder.Decode(new(json.RawMessage)) != io.EOF {
+		return errors.New("invalid trailing receipt data")
 	}
 	return nil
 }

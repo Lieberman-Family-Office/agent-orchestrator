@@ -52,12 +52,13 @@ func TestCoordinatorRoutesAtAttemptAndLeavesPendingWithoutOrchestrator(t *testin
 	store.add(reportAt("need", "worker", now, now, "decision"))
 	delivery := &coordinatorDelivery{}
 	c := NewCoordinator(CoordinatorDeps{Store: store, Delivery: delivery, Now: func() time.Time { return now }, RetryDelay: time.Second})
-	if delay, err := c.RunDue(context.Background()); err == nil || delay != time.Second {
+	if delay, err := c.RunDue(context.Background()); err != nil || delay != time.Second {
 		t.Fatalf("no orchestrator delay = %v, err = %v", delay, err)
 	}
 	if store.reports[0].DeliveryState != domain.ReportPending {
 		t.Fatalf("state = %s, want pending", store.reports[0].DeliveryState)
 	}
+	now = now.Add(time.Second)
 	store.sessions = []domain.SessionRecord{
 		{ID: "old", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeChat, IsTerminated: true, CreatedAt: now},
 		{ID: "replacement", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeChat, CreatedAt: now.Add(time.Second)},
@@ -101,6 +102,77 @@ func TestCoordinatorStuckInterruptRateLimitAndCoalescing(t *testing.T) {
 	}
 	if len(delivery.submissions) != 1 {
 		t.Fatalf("throttled repeat created an extra wakeup: %#v", delivery.submissions)
+	}
+}
+
+func TestCoordinatorMissingRecipientYields(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	s := newCoordinatorStore(now)
+	s.sessions = []domain.SessionRecord{{ID: "orch-q", ProjectID: "q", Kind: domain.KindOrchestrator, Mode: domain.SessionModeTUI}}
+	q := reportAt("q-1", "worker-q", now.Add(time.Second), now, "q done")
+	q.ProjectID = "q"
+	s.add(reportAt("p-1", "worker-p", now, now, "p done"), q)
+	d := &coordinatorDelivery{}
+	c := NewCoordinator(CoordinatorDeps{Store: s, Delivery: d, Now: func() time.Time { return now }})
+	delay, err := c.RunDue(context.Background())
+	if err != nil || len(d.submissions) != 1 || d.submissions[0].target != "orch-q" {
+		t.Fatalf("delivery=%v err=%v", d.submissions, err)
+	}
+	p := s.reports[0]
+	if delay != c.retryDelay || p.DeliveryState != domain.ReportPending || p.DeliveryAttempts != 0 || p.LastError != missingRecipientReason || !p.AvailableAt.Equal(now.Add(delay)) || len(d.interrupts) != 0 {
+		t.Fatalf("delay=%v p=%+v interrupts=%v", delay, p, d.interrupts)
+	}
+	s.sessions = append(s.sessions, domain.SessionRecord{ID: "orch-p", ProjectID: "p", Kind: domain.KindOrchestrator, Mode: domain.SessionModeTUI})
+	now = now.Add(delay)
+	c = NewCoordinator(CoordinatorDeps{Store: s, Delivery: d, Now: func() time.Time { return now }})
+	for range 2 {
+		if _, err := c.RunDue(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(d.submissions) != 2 || d.submissions[1].target != "orch-p" || s.acked != 2 {
+		t.Fatalf("after recovery: delivery=%v acknowledgements=%d", d.submissions, s.acked)
+	}
+}
+
+type missingRecipientFaultStore struct {
+	*coordinatorStore
+	lookupErr, deferErr error
+	deferCalls          int
+}
+
+func (s *missingRecipientFaultStore) ListSessions(context.Context, domain.ProjectID) ([]domain.SessionRecord, error) {
+	return nil, s.lookupErr
+}
+
+func (s *missingRecipientFaultStore) DeferDueReportsWithoutRecipient(context.Context, domain.ProjectID, time.Time, time.Time, string) (int64, error) {
+	s.deferCalls++
+	if s.deferCalls > 1 {
+		panic("unchanged deadline scanned again")
+	}
+	return 0, s.deferErr
+}
+
+func TestCoordinatorMissingRecipientErrors(t *testing.T) {
+	fault := errors.New("store unavailable")
+	for _, tc := range []struct {
+		name             string
+		lookup, deferErr error
+		calls            int
+	}{
+		{"lookup unknown", fault, nil, 0}, {"deferral refused", nil, fault, 1}, {"zero rows advanced", nil, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			s := &missingRecipientFaultStore{coordinatorStore: newCoordinatorStore(now), lookupErr: tc.lookup, deferErr: tc.deferErr}
+			s.add(reportAt("r1", "worker", now, now, "test"))
+			d := &coordinatorDelivery{}
+			c := NewCoordinator(CoordinatorDeps{Store: s, Delivery: d, Now: func() time.Time { return now }})
+			delay, err := c.RunDue(context.Background())
+			if err == nil || ((tc.lookup != nil || tc.deferErr != nil) && !errors.Is(err, fault)) || delay <= 0 || s.deferCalls != tc.calls || len(d.submissions) != 0 || len(d.interrupts) != 0 || s.reports[0].DeliveryState != domain.ReportPending {
+				t.Fatalf("error=%v delay=%v deferCalls=%d report=%+v delivery=%+v", err, delay, s.deferCalls, s.reports[0], d)
+			}
+		})
 	}
 }
 
@@ -1065,6 +1137,19 @@ func (s *coordinatorStore) RetryUnacknowledgedReportBatch(ctx context.Context, p
 	return 0, err
 }
 
+func (s *coordinatorStore) DeferDueReportsWithoutRecipient(_ context.Context, project domain.ProjectID, now, retryAt time.Time, reason string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var count int64
+	for i := range s.reports {
+		r := &s.reports[i]
+		if r.ProjectID == project && r.DeliveryState == domain.ReportPending && !r.AvailableAt.After(now) {
+			r.AvailableAt, r.LastError = retryAt, reason
+			count++
+		}
+	}
+	return count, nil
+}
 func (s *coordinatorStore) DeferReportBatch(ctx context.Context, project domain.ProjectID, token string, at time.Time, reason string) (int, error) {
 	count, err := s.ReleaseReportBatch(ctx, project, token, at, reason)
 	if err != nil {

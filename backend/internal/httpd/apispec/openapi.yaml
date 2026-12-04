@@ -13670,7 +13670,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/APIError'
           description: Internal Server Error
-      summary: Send a message to a running session's agent
+      summary: Submit a message to a session; acceptance does not confirm agent action
       tags:
       - sessions
   /api/v1/sessions/{sessionId}/stop-turn:
@@ -24295,6 +24295,9 @@ components:
           maxLength: 4096
           minLength: 1
           type: string
+        receiptOnly:
+          description: Omit the legacy message echo from the receipt.
+          type: boolean
         senderSessionId:
           type: string
         userAuthored:
@@ -24305,10 +24308,16 @@ components:
     SendSessionMessageResponse:
       properties:
         message:
+          description: Legacy echo, empty when receiptOnly was requested.
           type: string
         ok:
           type: boolean
         sessionId:
+          type: string
+        state:
+          description: Accepted by the daemon; agent action is not confirmed.
+          enum:
+          - accepted
           type: string
       required:
       - ok

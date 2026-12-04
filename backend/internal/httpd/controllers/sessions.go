@@ -2513,7 +2513,11 @@ func (c *SessionsController) send(w http.ResponseWriter, r *http.Request) {
 	if recorder, ok := c.Svc.(UserMessageRecorder); ok {
 		recordUserMessage(r.Context(), recorder, sessionID(r), in.SenderSessionID, false)
 	}
-	envelope.WriteJSON(w, http.StatusOK, SendSessionMessageResponse{OK: true, SessionID: sessionID(r), Message: message})
+	receipt := SendSessionMessageResponse{OK: true, SessionID: sessionID(r), State: "accepted"}
+	if !in.ReceiptOnly {
+		receipt.Message = message // Preserve the response for older clients.
+	}
+	envelope.WriteJSON(w, http.StatusOK, receipt)
 }
 
 func (c *SessionsController) delegateTask(w http.ResponseWriter, r *http.Request) {

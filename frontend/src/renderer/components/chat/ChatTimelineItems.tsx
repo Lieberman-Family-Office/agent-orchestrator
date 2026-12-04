@@ -3863,6 +3863,7 @@ export function ApprovalCard({
 							size="sm"
 							shape="pill"
 							disabled={busy}
+							data-decision-primary={!allowOnceDecision && !otherDecisions.length ? "" : undefined}
 							onClick={() => onDecide?.(requestId, denyDecision.id)}
 						>
 							{decisionLabel(denyDecision)}
@@ -3882,6 +3883,7 @@ export function ApprovalCard({
 								size="sm"
 								className="rounded-none"
 								disabled={busy}
+								data-decision-primary
 								onClick={() => onDecide?.(requestId, allowOnceDecision.id)}
 							>
 								{decisionLabel(allowOnceDecision)}
@@ -3926,6 +3928,7 @@ export function ApprovalCard({
 					) : null}
 					{otherDecisions.map((decision) => (
 						<Button
+							data-decision-primary={!allowOnceDecision && decision === otherDecisions[0] ? "" : undefined}
 							key={decision.id}
 							type="button"
 							variant="secondary"
