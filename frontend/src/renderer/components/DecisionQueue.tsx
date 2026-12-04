@@ -1,11 +1,11 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { conversationQueryOptions, remoteConversationRefreshErrorKey, useConversationCommands } from "../hooks/useConversation";
-import { sessionScmSummaryQueryOptions } from "../hooks/useSessionScmSummary";
+import { fetchPendingInteractions, useConversationCommands } from "../hooks/useConversation";
+import { sessionScmSummaryQueryOptions, type SessionPRSummary } from "../hooks/useSessionScmSummary";
 import { formatTimeCompact } from "../lib/format-time";
 import { LOCAL_HOST } from "../lib/hosts";
 import { prCanMerge, prHasNoChecks } from "../lib/pr-display";
-import { activeTurn, latestPendingInteraction, type ConversationActivity } from "../types/conversation";
+import type { ConversationActivity } from "../types/conversation";
 import type { WorkspaceSummary, WorkspaceSession } from "../types/workspace";
 import { ApprovalCard } from "./chat/ChatTimelineItems";
 import { ElicitationDock } from "./chat/ElicitationDock";
@@ -21,7 +21,19 @@ function DecisionRow({ label, context, at, ready, refresh, children }: {
 	useEffect(() => {
 		if (!open || !ready) return;
 		const node = target.current;
-		(node?.querySelector<HTMLElement>('input:not(:disabled), textarea:not(:disabled), [role="group"][tabindex], button:not(:disabled)') ?? node)?.focus();
+		if (!node) return;
+		const focus = () => {
+			const field = node.querySelector<HTMLElement>('input:not(:disabled), textarea:not(:disabled), select:not(:disabled)')
+				?? node.querySelector<HTMLElement>('[data-decision-primary]:not(:disabled), button[type="submit"]:not(:disabled)');
+			field?.focus();
+			return !!field;
+		};
+		if (focus()) return;
+		node.focus();
+		// A cold stack lookup enables the merge button after this card has mounted.
+		const observer = new MutationObserver(() => { if (document.activeElement !== node || focus()) observer.disconnect(); });
+		observer.observe(node, { attributes: true, attributeFilter: ["disabled"], childList: true, subtree: true });
+		return () => observer.disconnect();
 	}, [open, ready]);
 	return <div className="border-b border-border py-2">
 		<button className="w-full rounded px-2 py-1 text-left focus-visible:outline disabled:opacity-60" type="button" disabled={!ready} aria-expanded={open && ready}
@@ -42,16 +54,12 @@ function ChatAction({ activity, session, hostId }: { activity: ConversationActiv
 
 type Source = { workspace: WorkspaceSummary; session: WorkspaceSession; context: string; ready: boolean };
 function ChatRows({ workspace, session, context, ready }: Source) {
-	const query = useInfiniteQuery({ ...conversationQueryOptions(session.id, workspace.hostId), enabled: ready, refetchOnMount: "always" });
-	const refreshError = useQuery({ queryKey: remoteConversationRefreshErrorKey(session.id, workspace.hostId ?? ""), enabled: false, queryFn: async () => false }).data;
-	const snapshot = query.data?.pages[0];
-	const matches = snapshot?.sessionId === session.id && snapshot.mode === "chat";
-	const current = ready && query.isSuccess && query.fetchStatus === "idle" && !query.isStale && !refreshError && matches;
-	const turn = matches ? activeTurn(snapshot, { controllerStopped: snapshot.controller.state === "stopped" }) : undefined;
+	const query = useQuery({ queryKey: ["pending-interactions", workspace.hostId ?? LOCAL_HOST, session.id], enabled: ready,
+		queryFn: ({ signal }) => fetchPendingInteractions(session.id, workspace.hostId, signal), retry: false, refetchOnMount: "always" });
+	const current = ready && query.isSuccess && query.fetchStatus === "idle";
 	return <>{!current && <p className="text-caption text-muted-foreground">{context}: chat decisions unavailable</p>}
-		{matches && (["approval", "user_input"] as const).map((kind) => {
-			const item = latestPendingInteraction(snapshot.items, kind, turn);
-			if (!item) return null;
+		{query.data?.map((item) => {
+			const kind = item.activityKind;
 			const actionable = !!item.requestId && (kind !== "approval" || !!item.decisions?.length);
 			return <DecisionRow key={JSON.stringify([kind, item.requestId, item.id])} context={context} at={item.createdAt}
 				label={`${kind === "approval" ? "Approval" : "Question"}: ${item.detail?.reason || item.detail?.message || item.summary}`}
@@ -61,16 +69,34 @@ function ChatRows({ workspace, session, context, ready }: Source) {
 		})}</>;
 }
 
+// The daemon's open-PR refresh backstop is five minutes. Expire the display
+// locally at the oldest observation's deadline; this never initiates a fetch.
+const PR_EVIDENCE_MAX_AGE = 5 * 60_000;
+function evidenceDeadline(pr: SessionPRSummary, now: number) {
+	const times = [pr.observedAt, pr.ciObservedAt, pr.reviewObservedAt].map((at) => Date.parse(at ?? ""));
+	return times.every((at) => Number.isFinite(at) && at <= now) ? Math.min(...times) + PR_EVIDENCE_MAX_AGE : 0;
+}
+
 function MergeRows({ workspace, session, context, ready }: Source) {
 	const query = useQuery({ ...sessionScmSummaryQueryOptions(session.id, workspace.hostId), enabled: ready, refetchInterval: false, refetchOnMount: "always" });
 	const current = ready && query.isSuccess && query.fetchStatus === "idle";
+	const [, expire] = useState(0);
+	const now = Date.now();
+	const nextExpiry = Math.min(...(query.data?.prs ?? []).map((pr) => evidenceDeadline(pr, now)).filter((time) => time > now));
+	useEffect(() => {
+		if (!Number.isFinite(nextExpiry)) return;
+		const timer = setTimeout(() => expire((n) => n + 1), Math.max(0, nextExpiry - Date.now()) + 1);
+		return () => clearTimeout(timer);
+	}, [nextExpiry]);
 	return <>{!current && <p className="text-caption text-muted-foreground">{context}: merge decisions unavailable</p>}
 		{query.data?.prs.map((pr) => {
-			if (!pr.url || !pr.ci || !pr.review || !pr.mergeability || typeof pr.review.hasUnresolvedHumanComments !== "boolean") {
+			if (evidenceDeadline(pr, now) <= now || !pr.url || !pr.headSha || !pr.ci || !pr.review || !pr.mergeability ||
+				typeof pr.review.hasUnresolvedHumanComments !== "boolean" || !Array.isArray(pr.review.unresolvedBy) ||
+				!Number.isSafeInteger(pr.review.unresolvedThreadCount) || pr.review.unresolvedThreadCount! < 0) {
 				return <p key={pr.url ?? pr.number}>{context}: PR #{pr.number} evidence unavailable</p>;
 			}
 			const noChecks = Array.isArray(pr.ci.failingChecks) && Array.isArray(pr.ci.checks) && prHasNoChecks(pr);
-			if (!prCanMerge(pr, { noChecks })) return null;
+			if (pr.review.unresolvedThreadCount !== 0 || pr.review.unresolvedBy.length || !prCanMerge(pr, { noChecks })) return null;
 			return <DecisionRow key={JSON.stringify([pr.url, pr.headSha])} context={context} label={`Manual merge: #${pr.number} ${pr.title}`} at={pr.updatedAt}
 				ready={current && !!pr.headSha} refresh={() => query.refetch({ throwOnError: true })}>
 				<PRActionButton sessionId={session.id} hostId={workspace.hostId} pr={pr} canMerge pollStack={false} />

@@ -133,6 +133,7 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 			// reads what changed when it opens again.
 			const refreshOpenRemoteChat = (hostId: string, sessionId: string) => {
 				if (disposed || !baseUrlForHost(hostId)) return;
+				invalidateOpenDecisions(hostId, sessionId);
 				if (!queryClient.getQueryCache().find({ queryKey: conversationQueryKey(sessionId, hostId), type: "active" })) return;
 				refreshRemoteConversationOnce(queryClient, sessionId, hostId);
 			};
@@ -167,6 +168,10 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 					if (state.dirty && !disposed) invalidate(queryKey);
 				};
 				void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false }).then(settled, settled);
+			};
+			const invalidateOpenDecisions = (host: string, sessionId?: string) => {
+				const queryKey = sessionId ? ["pending-interactions", host, sessionId] : ["pending-interactions", host];
+				if (queryClient.getQueryCache().findAll({ queryKey, type: "active" }).length) invalidate(queryKey);
 			};
 			// An open local chat with nothing loading reads only the rows that can still
 			// change, as a remote chat does, so a streaming turn stops refetching the
@@ -207,6 +212,7 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 			const refreshRemote = (hostId: string, reconnect = false) => {
 				const connection = remoteSources.get(hostId);
 				if (connection) connection.lastRefreshAt = Date.now();
+				invalidateOpenDecisions(hostId);
 				invalidate(["remote-workspaces", hostId]);
 				invalidate(["project", hostId]);
 				invalidate(["project-config", hostId]);
@@ -333,6 +339,7 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 			const flushPending = () => {
 				if (allConversationsInvalidationPending) {
 					invalidate(conversationQueryRoot);
+					invalidateOpenDecisions("local");
 					invalidate(reviewerConversationQueryRoot);
 					allConversationsInvalidationPending = false;
 				}
@@ -367,6 +374,7 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 					pendingEditorHandoffSessions.clear();
 				}
 				for (const sessionId of pendingConversationSessions) {
+					invalidateOpenDecisions("local", sessionId);
 					refreshLocalChat(sessionId);
 				}
 				pendingConversationSessions.clear();

@@ -280,6 +280,7 @@ export function PRActionButton({ canMerge, git, hostId, pr, sessionId, pollStack
 			<div className="flex w-full items-stretch">
 				<Button
 					aria-label={primary.aria}
+					data-decision-primary
 					className={cn(
 						"gap-1 rounded-r-none px-2 text-xs",
 						"min-w-0 flex-1",

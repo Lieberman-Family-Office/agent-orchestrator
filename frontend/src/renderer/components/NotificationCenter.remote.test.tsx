@@ -105,7 +105,9 @@ vi.mock("../hooks/useRestoreSession", () => ({ useRestoreSession: () => vi.fn() 
 vi.mock("../lib/host-clients", () => ({
 	clientForHost: (hostId: string) => mocks.clientForHost(hostId),
 	clientForSessionHost: (hostId?: string) => mocks.clientForHost(hostId),
-	baseUrlForHost: () => "https://fixture.invalid",
+	baseUrlForHost: (id: string) => `http://127.0.0.1:48990/${id}`,
+	connectedHosts: () => ["host-a", "host-b"],
+	subscribeConnectedHosts: () => () => {},
 }));
 
 beforeEach(() => {
@@ -168,22 +170,32 @@ it("keeps current decisions separate from notifications across colliding hosts",
 	decisionSessions = true;
 	let resolved = false;
 	let scmOffline = false;
+	let olderPageFails = false;
+	let stackReady!: () => void;
+	const stack = new Promise<void>((done) => { stackReady = done; });
 	const now = new Date().toISOString();
-	const read = (host: string, path: string) => {
+	const read = (host: string, path: string, before?: number) => {
+		if (path.endsWith("/stack")) return stack.then(() => ({ data: {} }));
 		if (path.endsWith("/pr") && scmOffline) throw new Error("Synthetic read failure");
-		if (path.endsWith("/pr")) return { data: { prs: [{
-			number: 4, url: "https://example.test/repo/pull/4", headSha: "abc", title: "Ship patch", state: "open",
-			ci: { state: host === "host-a" ? "failing" : "passing", autoInjectCI: true, failingChecks: [] },
-			review: { decision: "approved", hasUnresolvedHumanComments: false }, mergeability: { state: "mergeable" }, updatedAt: now,
-		}] } };
+		if (path.endsWith("/pr")) {
+			const pr = { number: 4, url: "https://example.test/repo/pull/4", provider: "github", headSha: "abc", title: "Ship patch", state: "open",
+				ci: { state: host === "host-a" ? "failing" : "passing", autoInjectCI: true, failingChecks: [] },
+				review: { decision: "approved", hasUnresolvedHumanComments: false, unresolvedThreadCount: 0, unresolvedBy: [] }, mergeability: { state: "mergeable" },
+				updatedAt: now, observedAt: now, ciObservedAt: now, reviewObservedAt: now };
+			return { data: { prs: [pr, { ...pr, number: 5, url: "pr:5", review: { ...pr.review, unresolvedThreadCount: undefined } },
+				{ ...pr, number: 6, url: "pr:6", reviewObservedAt: "2000-01-01T00:00:00Z" }] } };
+		}
 		if (!path.endsWith("/conversation")) throw new Error(`Unexpected read ${path}`);
-		const activity = (kind: string, status: string, summary: string) => ({ id: kind, requestId: kind, turnId: "turn", sequence: kind === "approval" ? 1 : 2,
-			activityKind: kind, status, summary, createdAt: now, detail: { decisions: [{ id: "ok", kind: "allow_once", label: "Allow once" }] } });
-		return { data: { sessionId: "same-session", conversationId: "chat", controller: "busy", mode: "chat", latestSequence: 2,
-			turns: [{ id: "turn", state: "running" }], activities: [activity("approval", host === "host-a" && !resolved ? "pending" : "resolved", "Run fixture"),
-				...(host === "host-b" ? [activity("user_input", "pending", "Pick region")] : [])], messages: [] } };
+		const activity = (kind: string, id: string, sequence: number, status: string, summary: string) => ({ id, requestId: id, turnId: "turn", sequence,
+			activityKind: kind, status, summary, createdAt: now, detail: { schema: { properties: { region: { type: "string", title: "Region" } } },
+				decisions: [{ id: "no", kind: "reject_once", label: "Deny" }, { id: "ok", kind: "allow_once", label: "Allow once" }] } });
+		if (before && olderPageFails) throw new Error("Older history unavailable");
+		const items = before ? [activity("approval", "old", 1, resolved ? "resolved" : "pending", "Older fixture"), activity("user_input", "first", 2, "pending", "First question")]
+			: [activity("approval", "approval", 3, host === "host-a" ? "pending" : "resolved", "Run fixture"), activity("user_input", "second", 4, "pending", "Pick region")];
+		return { data: { sessionId: "same-session", conversationId: "chat", controller: "busy", mode: "chat", latestSequence: 4,
+			oldestSequence: before ? 1 : 3, hasMoreBefore: !before && host === "host-a", turns: [{ id: "turn", state: "running" }], activities: items, messages: [] } };
 	};
-	mocks.clientForHost.mockImplementation((host: string) => ({ GET: async (path: string) => read(host, path), POST: (...args: unknown[]) => mocks.markRemote(host, ...args) }));
+	mocks.clientForHost.mockImplementation((host: string) => ({ GET: async (path: string, opts: { params: { query?: { beforeSequence?: number } } }) => read(host, path, opts.params.query?.beforeSequence), POST: (...args: unknown[]) => mocks.markRemote(host, ...args) }));
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 	const panel = () => <QueryClientProvider client={client}><TooltipProvider><NotificationCenter /></TooltipProvider></QueryClientProvider>;
 	const view = render(panel());
@@ -197,24 +209,51 @@ it("keeps current decisions separate from notifications across colliding hosts",
 	expect(await rows.findByRole("button", { name: /Question.*Pick region.*Host B.*Project B/i })).toBeEnabled();
 	expect(await rows.findByRole("button", { name: /Manual merge.*#4.*Host B.*Project B/i })).toBeEnabled();
 	expect(rows.queryByRole("button", { name: /Manual merge.*Host A/i })).toBeNull();
-	approval.focus();
+	expect(rows.queryByRole("button", { name: /Manual merge.*#(5|6)/i })).toBeNull();
+	const older = await rows.findByRole("button", { name: /Approval.*Older fixture.*Host A/i });
+	expect(rows.getByRole("button", { name: /Question.*First question/i })).toBeEnabled();
+	expect(rows.getAllByRole("button", { name: /Question.*Pick region/i })).toHaveLength(2);
+	older.focus();
 	await user.keyboard("{Enter}");
-	const card = await screen.findByRole("group", { name: "Approval request approval" });
-	await waitFor(() => expect(card.contains(document.activeElement)).toBe(true));
-	resolved = true;
-	await act(async () => { await client.invalidateQueries({ queryKey: ["remote-conversation", "host-a", "same-session"] }); });
-	await waitFor(() => expect(rows.queryByRole("button", { name: /Approval.*Run fixture/i })).toBeNull());
+	const card = await screen.findByRole("group", { name: "Approval request old" });
+	await waitFor(() => expect(within(card).getByRole("button", { name: /Allow once/ })).toHaveFocus());
+	const sources = new Map<string, EventTarget>();
+	class FixtureSource extends EventTarget {
+		constructor(url: string) { super(); sources.set(url, this); }
+		close() {}
+	}
+	vi.stubGlobal("EventSource", FixtureSource);
+	const { createEventTransport } = await import("../lib/event-transport");
+	const disconnect = createEventTransport(client).connect();
+	try {
+		const a = sources.get("http://127.0.0.1:48990/host-a/api/v1/events?after=latest")!;
+		await act(async () => { a.dispatchEvent(new Event("cursor")); });
+		await waitFor(() => expect(older).toBeEnabled());
+		resolved = true;
+		await act(async () => { a.dispatchEvent(new MessageEvent("session_updated", { data: JSON.stringify({ sessionId: "same-session", payload: { conversationId: "chat" } }) })); });
+		await waitFor(() => expect(rows.queryByRole("button", { name: /Approval.*Older fixture/i })).toBeNull());
+		expect(approval).toBeEnabled();
+		expect(rows.getAllByRole("button", { name: /Question.*Pick region/i })).toHaveLength(2);
+	} finally { disconnect(); vi.unstubAllGlobals(); }
+	const question = rows.getByRole("button", { name: /Question.*Pick region.*Host B/i });
+	question.focus();
+	await user.keyboard("{Enter}");
+	await waitFor(() => expect(screen.getByRole("textbox", { name: /Region/i })).toHaveFocus());
+	olderPageFails = true;
+	await user.click(approval);
+	await waitFor(() => expect(approval).toBeDisabled());
 	expect(screen.queryByRole("group", { name: "Approval request approval" })).toBeNull();
 	remoteWorkspaceFailed = true;
 	remoteSessionsReady = false;
 	view.rerender(panel());
 	expect(rows.getByRole("button", { name: /Question.*Host B/i })).toBeEnabled();
-	await act(async () => { client.setQueryData(["remote-conversation-refresh-error", "host-b", "same-session"], true); });
-	await waitFor(() => expect(rows.getByRole("button", { name: /Question.*Host B/i })).toBeDisabled());
 	const merge = rows.getByRole("button", { name: /Manual merge.*Host B/i });
 	merge.focus();
 	await user.keyboard("{Enter}");
 	const mergeAction = await screen.findByRole("button", { name: /Squash.*#4/i });
+	expect(mergeAction).toBeDisabled();
+	expect(screen.getByRole("button", { name: /More actions for PR/i })).not.toHaveFocus();
+	await act(async () => stackReady());
 	await waitFor(() => expect(mergeAction).toHaveFocus());
 	expect(mocks.markRemote).toHaveBeenCalledTimes(2); // Opening never answers, merges, or marks an extra notification.
 	scmOffline = true;
