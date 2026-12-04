@@ -118,6 +118,26 @@ type plainSendConfirmation struct {
 	OK        bool            `json:"ok"`
 	SessionID string          `json:"sessionId"`
 	State     json.RawMessage `json:"state"` // Absent on old daemons; explicit null is not confirmation.
+	Message   json.RawMessage `json:"message"`
+}
+
+func (ack plainSendConfirmation) confirms(session, submitted string) bool {
+	if !ack.OK || ack.SessionID != session {
+		return false
+	}
+	var state string
+	if ack.State != nil && (json.Unmarshal(ack.State, &state) != nil || state != "accepted") {
+		return false
+	}
+	if ack.Message == nil {
+		return true
+	}
+	var echo *string
+	if json.Unmarshal(ack.Message, &echo) != nil || echo == nil {
+		return false
+	}
+	// Only the modern receipt-only contract deliberately returns an empty echo.
+	return *echo == submitted || (state == "accepted" && *echo == "")
 }
 
 func (c *commandContext) plainSend(ctx context.Context, path, session string, req sendAPIRequest, machine bool) error {
@@ -125,29 +145,30 @@ func (c *commandContext) plainSend(ctx context.Context, path, session string, re
 	err := c.postJSON(ctx, path, req, &ack)
 	var responseErr apiResponseError
 	state, detail := "unknown", "acceptance could not be confirmed; not resent"
-	if err == nil && ack.OK && ack.SessionID == session {
-		var reported string
-		if ack.State == nil || (json.Unmarshal(ack.State, &reported) == nil && reported == "accepted") {
-			state, detail = "accepted", "by daemon; agent action is not confirmed"
-		}
+	if err == nil && ack.confirms(session, req.Message) {
+		state, detail = "accepted", "by daemon; agent action is not confirmed"
 	} else if errors.Is(err, errDaemonNotRunning) {
 		state, detail = "refused", "daemon is not running; not submitted"
 	} else if errors.As(err, &responseErr) {
 		// Some 409s follow a successful pane write. Treat only known pre-write rejections as refusals.
 		code := responseErr.ErrorBody.Code
-		if responseErr.StatusCode >= http.StatusBadRequest && responseErr.StatusCode < http.StatusInternalServerError && responseErr.StatusCode != http.StatusRequestTimeout {
-			switch code {
-			case "MESSAGE_REQUIRED", "MESSAGE_TOO_LONG", "INVALID_JSON", "SESSION_NOT_FOUND", "SESSION_TERMINATED", "AGENT_EXITED", "SESSION_COMPOSER_BUSY", "SESSION_STARTUP_PENDING", "SESSION_AWAITING_DECISION", "SESSION_INCOMPLETE_HANDLE", "CHAT_OPEN_ELSEWHERE", "CHAT_CONFIG_OPTION_INVALID", "CHAT_INTERFACE_TRANSITION":
+		switch code {
+		case "SESSION_OPERATION_IN_PROGRESS":
+			if responseErr.StatusCode == http.StatusConflict {
 				state, detail = "refused", "not resent"
 			}
-		}
-		// Never print a server's free-text message: it can contain the submitted prompt.
-		detail += fmt.Sprintf(" (HTTP %d)", responseErr.StatusCode)
-		prompt := strings.TrimPrefix(req.Message, "[from "+req.SenderSessionID+"] ")
-		for _, id := range []string{code, responseErr.ErrorBody.RequestID} {
-			if id != "" && !strings.Contains(id, prompt) && len(id) <= 128 && strings.Trim(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_:-") == "" {
-				detail += " " + id
+		case "MESSAGE_REQUIRED", "MESSAGE_TOO_LONG", "INVALID_JSON", "SESSION_NOT_FOUND", "SESSION_TERMINATED", "AGENT_EXITED", "SESSION_COMPOSER_BUSY", "SESSION_STARTUP_PENDING", "SESSION_AWAITING_DECISION", "SESSION_INCOMPLETE_HANDLE", "CHAT_OPEN_ELSEWHERE", "CHAT_CONFIG_OPTION_INVALID", "CHAT_INTERFACE_TRANSITION":
+			if responseErr.StatusCode >= http.StatusBadRequest && responseErr.StatusCode < http.StatusInternalServerError && responseErr.StatusCode != http.StatusRequestTimeout {
+				state, detail = "refused", "not resent"
 			}
+		case "SESSION_DELIVERY_UNCONFIRMED", "SESSION_OPERATION_FAILED": // Known diagnostics, not proof of refusal.
+		default:
+			code = ""
+		}
+		// Only a recognized code and the HTTP status may leave this boundary.
+		detail += fmt.Sprintf(" (HTTP %d)", responseErr.StatusCode)
+		if code != "" {
+			detail += " " + code
 		}
 	}
 	if machine {

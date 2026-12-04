@@ -18,6 +18,15 @@ func TestPlainSendReceipt(t *testing.T) {
 	}{
 		{"accepted", `{"ok":true,"sessionId":"s1","state":"accepted"}`, "accepted", 200},
 		{"old daemon", `{"ok":true,"sessionId":"s1","message":"synthetic-canary-content"}`, "accepted", 200},
+		{"legacy conflicting echo", `{"ok":true,"sessionId":"s1","message":"previous request"}`, "unknown", 200},
+		{"legacy empty echo", `{"ok":true,"sessionId":"s1","message":""}`, "unknown", 200},
+		{"legacy null echo", `{"ok":true,"sessionId":"s1","message":null}`, "unknown", 200},
+		{"legacy absent echo", `{"ok":true,"sessionId":"s1"}`, "accepted", 200},
+		{"receipt only empty echo", `{"ok":true,"sessionId":"s1","state":"accepted","message":""}`, "accepted", 200},
+		{"modern conflicting echo", `{"ok":true,"sessionId":"s1","state":"accepted","message":"other prompt"}`, "unknown", 200},
+		{"reflected diagnostic code", `{"code":"synthetic-canary","requestId":"content","message":"synthetic-canary-content"}`, "unknown", 409},
+		{"reflected request ID", `{"code":"SESSION_COMPOSER_BUSY","requestId":"synthetic-canary"}`, "refused", 409},
+		{"operation in progress", `{"code":"SESSION_OPERATION_IN_PROGRESS"}`, "refused", 409},
 		{"wrong session", `{"ok":true,"sessionId":"s2","state":"accepted"}`, "unknown", 200},
 		{"missing session", `{"ok":true,"state":"accepted"}`, "unknown", 200},
 		{"missing ok", `{"sessionId":"s1","state":"accepted"}`, "unknown", 200},
@@ -86,7 +95,10 @@ func TestPlainSendReceipt(t *testing.T) {
 				if err != nil {
 					diagnostic += err.Error()
 				}
-				if strings.Contains(out+diagnostic, prompt) {
+				if tc.name == "operation in progress" && !strings.Contains(diagnostic, "SESSION_OPERATION_IN_PROGRESS") || tc.name == "reflected request ID" && !strings.Contains(diagnostic, "SESSION_COMPOSER_BUSY") {
+					t.Error("known refusal code missing")
+				}
+				if strings.Contains(out+diagnostic, "synthetic-canary") || strings.Contains(out+diagnostic, "content") {
 					t.Error("submitted content in CLI output")
 				}
 				if format == "json" {
