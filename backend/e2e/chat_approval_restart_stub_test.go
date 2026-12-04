@@ -164,7 +164,8 @@ func TestInterruptSendReachesACPAndKeepsOlderQueue(t *testing.T) {
 	d.mustCall("POST", "/sessions/"+session+"/kill", http.StatusOK, nil, nil)
 }
 
-func TestOrchestratorSendsOnlyTypedTextAndKeepsReportsManual(t *testing.T) {
+func setupReportACP(t *testing.T) string {
+	t.Helper()
 	binDir := t.TempDir()
 	testBinary, err := os.Executable()
 	if err != nil {
@@ -181,6 +182,29 @@ func TestOrchestratorSendsOnlyTypedTextAndKeepsReportsManual(t *testing.T) {
 	t.Setenv("AO_E2E_FAKE_APPROVAL_ACP", "1")
 	callsPath := filepath.Join(t.TempDir(), "provider-calls.log")
 	t.Setenv("AO_E2E_ACP_CALLS", callsPath)
+	return callsPath
+}
+
+func TestOrchestratorSendsOnlyTypedTextAndKeepsReportsManual(t *testing.T) {
+	t.Setenv("AO_REPORT_DELIVERY", "") // Restore the caller's environment after the test.
+	if err := os.Unsetenv("AO_REPORT_DELIVERY"); err != nil {
+		t.Fatal(err)
+	}
+	checkManualReportDelivery(t)
+}
+
+func TestReportDeliveryWithoutExactOptInStaysManual(t *testing.T) {
+	for _, mode := range []string{"manual", "AUTO", "auto "} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("AO_REPORT_DELIVERY", mode)
+			checkManualReportDelivery(t)
+		})
+	}
+}
+
+func checkManualReportDelivery(t *testing.T) {
+	t.Helper()
+	callsPath := setupReportACP(t)
 	dataDir := t.TempDir()
 	d := startDaemon(t, dataDir)
 	project := seedProject(t, d, "manual-reports")
@@ -292,6 +316,64 @@ func TestOrchestratorSendsOnlyTypedTextAndKeepsReportsManual(t *testing.T) {
 	}
 	d.mustCall("POST", "/sessions/"+orchestrator+"/kill", http.StatusOK, nil, nil)
 	d.mustCall("POST", "/sessions/"+worker+"/kill", http.StatusOK, nil, nil)
+}
+
+func TestAutoReportDeliveryReachesBusyOrchestratorAndShutsDown(t *testing.T) {
+	t.Setenv("AO_REPORT_DELIVERY", "auto")
+	callsPath := setupReportACP(t)
+	d := startDaemon(t, t.TempDir())
+	project := seedProject(t, d, "auto-reports")
+	setPermissions(t, d, project, "default")
+	worker := spawn(t, d, map[string]any{"projectId": project, "kind": "worker", "harness": "opencode", "mode": "chat", "prompt": "Worker opening prompt"}).Session.ID
+	orchestrator := spawn(t, d, map[string]any{"projectId": project, "kind": "orchestrator", "harness": "opencode", "mode": "chat", "prompt": "Orchestrator opening prompt"}).Session.ID
+	pending := func(s snapshot) bool { _, ok := s.pendingApproval(); return ok }
+	opening := d.awaitConversation(orchestrator, 30*time.Second, "opening approval", pending)
+	const note = "Worker needs a decision"
+	d.mustCall("POST", "/reports", http.StatusCreated, map[string]any{"sessionId": worker, "state": "needs_input", "note": note}, nil)
+	var reportText string
+	d.awaitConversation(orchestrator, 10*time.Second, "automatic worker report queued", func(s snapshot) bool {
+		for text, state := range s.userTurnStates() {
+			if state == "queued" && strings.Contains(text, note) {
+				reportText = text
+				return true
+			}
+		}
+		return false
+	})
+	const typed = "  My words only.\n\n"
+	send(t, d, orchestrator, typed, "auto-verbatim-human")
+	for _, prompt := range []string{reportText, typed} {
+		approval, _ := opening.pendingApproval()
+		d.mustCall("POST", "/sessions/"+orchestrator+"/conversation/approvals/"+approval.RequestID+"/resolve", http.StatusNoContent, map[string]any{"decisionId": "allow"}, nil)
+		opening = d.awaitConversation(orchestrator, 10*time.Second, "separate provider turn: "+prompt, func(s snapshot) bool {
+			return pending(s) && s.userTurnStates()[prompt] == "running"
+		})
+	}
+	calls, err := os.ReadFile(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prompt := range []string{reportText, typed} {
+		encoded, _ := json.Marshal(prompt)
+		if strings.Count(string(calls), "prompt-text:"+string(encoded)+"\n") != 1 {
+			t.Fatalf("provider did not receive separate prompt %q once: %s", prompt, calls)
+		}
+	}
+	d.killAllSessions()
+	if err := d.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.cmd.Wait() }()
+	select {
+	case err := <-done:
+		d.cmd = nil
+		if err != nil {
+			t.Fatalf("daemon shutdown: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("daemon did not exit after cancellation")
+	}
 }
 
 func TestPendingACPApprovalSurvivesDaemonSIGKILL(t *testing.T) {

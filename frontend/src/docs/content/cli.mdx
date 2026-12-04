@@ -193,7 +193,7 @@ Lists orchestrator sessions. Add `--json` for structured output.
 
 Inside a worker, `ao report "Progress summary"` stores a report for its project. Reporting requires `AO_SESSION_ID`; it does not create an orchestrator or claim a PR.
 
-This build keeps worker reports manual-only. Reports do not send or interrupt orchestrator turns automatically, and AO does not append them to human messages. Retrieve stored reports with `GET /api/v1/reports?projectId=<project-id>`.
+By default, worker reports are stored without sending or interrupting orchestrator turns. To deliver them automatically to an existing orchestrator, start the **daemon** with `AO_REPORT_DELIVERY=auto` in its environment. Only the exact value `auto` enables delivery; unset, `manual`, and all other values keep it manual. Restart the daemon to change modes. Automatic delivery also picks up pending reports and can interrupt a Chat turn for a stuck worker. AO never appends worker reports to human prompts. In either mode, retrieve stored reports with `GET /api/v1/reports?projectId=<project-id>`.
 
 For a structured report, choose one state flag: `--checkpoint`, `--needs-input`, `--stuck`, or `--done`. Include `--note` with it. `--note` and free-form text are each limited to 1000 characters. Attach reviewable deliverables with `--artifact`, `--pr-created`, or `--pr-reviewed`; pull-request flags require full URLs. Do not combine free-form text with structured state or output flags.
 

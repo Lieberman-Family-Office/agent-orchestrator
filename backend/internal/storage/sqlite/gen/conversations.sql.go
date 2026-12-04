@@ -5096,13 +5096,13 @@ WHERE conversation_turns.conversation_id = ?
   AND conversation_turns.promotion_started_at IS NULL
   -- Manual-only worker reports must not drain automatically after an upgrade.
   -- Match persisted batch identity and project, never human text or all automation.
-  AND NOT (conversation_messages.origin = 'automation' AND EXISTS (
+  AND (CAST(?2 AS BOOLEAN) OR NOT (conversation_messages.origin = 'automation' AND EXISTS (
       SELECT 1 FROM reports
       JOIN conversations ON conversations.project_id = reports.project_id
       WHERE conversations.id = conversation_turns.conversation_id
         AND reports.delivery_batch_id <> ''
         AND reports.delivery_batch_id = conversation_messages.client_message_id
-  ))
+  )))
 ORDER BY CASE
              WHEN interrupt_target.state IN ('completed', 'interrupted') AND interrupt_target.rolled_back_at IS NULL THEN 0
              WHEN conversation_turns.interrupt_target_provider_turn_id = '' THEN 1
@@ -5114,6 +5114,11 @@ ORDER BY CASE
          conversation_turns.requested_at, conversation_turns.rowid
 LIMIT 1
 `
+
+type SelectNextQueuedConversationTurnParams struct {
+	ConversationID     string
+	AutoReportDelivery bool
+}
 
 type SelectNextQueuedConversationTurnRow struct {
 	ID                            string
@@ -5135,8 +5140,8 @@ type SelectNextQueuedConversationTurnRow struct {
 // offset, so a multi-byte character here silently corrupts later queries.
 // Safely settled target batches lead held batches and ordinary FIFO work.
 // A newer interrupted target wins over an older batch; its members stay FIFO.
-func (q *Queries) SelectNextQueuedConversationTurn(ctx context.Context, conversationID string) (SelectNextQueuedConversationTurnRow, error) {
-	row := q.db.QueryRowContext(ctx, selectNextQueuedConversationTurn, conversationID)
+func (q *Queries) SelectNextQueuedConversationTurn(ctx context.Context, arg SelectNextQueuedConversationTurnParams) (SelectNextQueuedConversationTurnRow, error) {
+	row := q.db.QueryRowContext(ctx, selectNextQueuedConversationTurn, arg.ConversationID, arg.AutoReportDelivery)
 	var i SelectNextQueuedConversationTurnRow
 	err := row.Scan(
 		&i.ID,
@@ -5267,13 +5272,13 @@ WHERE conversation_turns.conversation_id = ?
       interrupt_target.state IN ('completed', 'interrupted')
       AND interrupt_target.rolled_back_at IS NULL
   ))
-  AND NOT (conversation_messages.origin = 'automation' AND EXISTS (
+  AND (CAST(?2 AS BOOLEAN) OR NOT (conversation_messages.origin = 'automation' AND EXISTS (
       SELECT 1 FROM reports
       JOIN conversations ON conversations.project_id = reports.project_id
       WHERE conversations.id = conversation_turns.conversation_id
         AND reports.delivery_batch_id <> ''
         AND reports.delivery_batch_id = conversation_messages.client_message_id
-  ))
+  )))
 ORDER BY CASE
              WHEN interrupt_target.state IN ('completed', 'interrupted') AND interrupt_target.rolled_back_at IS NULL THEN 0
              WHEN conversation_turns.interrupt_target_provider_turn_id = '' THEN 1
@@ -5284,6 +5289,11 @@ ORDER BY CASE
          CASE WHEN interrupt_target.state IN ('completed', 'interrupted') AND interrupt_target.rolled_back_at IS NULL THEN interrupt_target.rowid END DESC,
          conversation_turns.requested_at, conversation_turns.rowid
 `
+
+type SelectQueuedConversationBatchParams struct {
+	ConversationID     string
+	AutoReportDelivery bool
+}
 
 type SelectQueuedConversationBatchRow struct {
 	ID                            string
@@ -5297,8 +5307,8 @@ type SelectQueuedConversationBatchRow struct {
 	SenderDisplayName             string
 }
 
-func (q *Queries) SelectQueuedConversationBatch(ctx context.Context, conversationID string) ([]SelectQueuedConversationBatchRow, error) {
-	rows, err := q.db.QueryContext(ctx, selectQueuedConversationBatch, conversationID)
+func (q *Queries) SelectQueuedConversationBatch(ctx context.Context, arg SelectQueuedConversationBatchParams) ([]SelectQueuedConversationBatchRow, error) {
+	rows, err := q.db.QueryContext(ctx, selectQueuedConversationBatch, arg.ConversationID, arg.AutoReportDelivery)
 	if err != nil {
 		return nil, err
 	}

@@ -2741,7 +2741,7 @@ func (s *Store) SettleActivityStreamedText(
 // is durable before it is delivered, so a daemon that dies with one queued can
 // still account for it.
 func (s *Store) NextQueuedTurn(ctx context.Context, conversationID string) (domain.QueuedTurn, error) {
-	row, err := s.qr.SelectNextQueuedConversationTurn(ctx, conversationID)
+	row, err := s.qr.SelectNextQueuedConversationTurn(ctx, gen.SelectNextQueuedConversationTurnParams{ConversationID: conversationID, AutoReportDelivery: s.autoReportDelivery})
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.QueuedTurn{}, ErrNoQueuedTurn
 	}
@@ -2790,7 +2790,7 @@ func (s *Store) MarkTurnInterruptDelivered(ctx context.Context, turnID string) e
 
 // ListQueuedBatch previews the current queue without reserving any message.
 func (s *Store) ListQueuedBatch(ctx context.Context, conversationID string, limit int) ([]domain.QueuedTurn, error) {
-	rows, err := s.qr.SelectQueuedConversationBatch(ctx, conversationID)
+	rows, err := s.qr.SelectQueuedConversationBatch(ctx, gen.SelectQueuedConversationBatchParams{ConversationID: conversationID, AutoReportDelivery: s.autoReportDelivery})
 	if err != nil {
 		return nil, fmt.Errorf("list queued batch: %w", err)
 	}
@@ -2833,7 +2833,11 @@ func (s *Store) ClaimQueuedBatch(ctx context.Context, conversationID string, dis
 	defer s.writeMu.Unlock()
 	var batch []domain.QueuedTurn
 	err := s.inTx(ctx, "claim queued batch", func(q *gen.Queries) error {
-		rows, err := q.SelectQueuedConversationBatch(ctx, conversationID)
+		// A steer combines queued inputs with the user's message. Worker reports
+		// may drain normally in auto mode, but never join that combined input.
+		rows, err := q.SelectQueuedConversationBatch(ctx, gen.SelectQueuedConversationBatchParams{
+			ConversationID: conversationID, AutoReportDelivery: dispatch && s.autoReportDelivery,
+		})
 		if err != nil {
 			return err
 		}

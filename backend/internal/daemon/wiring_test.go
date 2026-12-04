@@ -951,6 +951,7 @@ func TestProjectRepoResolver_ResolvesRegisteredProject(t *testing.T) {
 // assert the daemon wiring invokes the correct methods without needing a real
 // runtime or worktree.
 type fakeSessionLifecycle struct {
+	reportDeliverySession
 	reconcileCalled           bool
 	reconcileSafetyCalled     bool
 	reconcileBackgroundCalled bool

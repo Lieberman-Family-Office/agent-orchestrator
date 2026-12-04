@@ -31,6 +31,7 @@ type Store struct {
 	qr                    *gen.Queries // bound to the reader pool
 	writeMu               *contextMutex
 	usageTelemetryAllowed func() bool
+	autoReportDelivery    bool
 	// The session search index lives in its own file, search.db
 	// (storage/sqlite/search_db.go), and is optional: nothing outside search
 	// touches it. searchDB is its single writer; searchReadDB is a separate
@@ -43,6 +44,10 @@ type Store struct {
 	// searchErr is why the index could not be opened, when it could not.
 	searchErr error
 }
+
+// EnableAutoReportDelivery allows queued worker report turns to drain. The daemon
+// calls it during boot, before publishing the store to any chat controllers.
+func (s *Store) EnableAutoReportDelivery() { s.autoReportDelivery = true }
 
 // SetSearchIndex installs the session search database's writer, its attached
 // reader pool, and the function that empties it. The store owns both pools

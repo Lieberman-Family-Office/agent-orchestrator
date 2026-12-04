@@ -266,6 +266,7 @@ func (l *lifecycleStack) Stop() {
 // cannot remove worktrees on shutdown. Explicit desktop quit may stop agent
 // processes; ordinary daemon replacement still preserves them for adoption.
 type sessionLifecycle interface {
+	reportSemanticSession
 	Reconcile(ctx context.Context) error
 	ReconcileStartupSafety(ctx context.Context) error
 	ReconnectAwakeAgent(ctx context.Context, target domain.AwakeAgentTarget) error
