@@ -44,6 +44,8 @@ let unreadNextCursorA: string | undefined;
 let remoteSessionsReady = true;
 let remoteWorkspaceFailed = false;
 let remoteTerminatedA = false;
+let decisionSessions = false;
+const decisionFields = () => decisionSessions ? { mode: "chat", statusReadiness: "ready", prs: [{ state: "open" }] } : {};
 let remoteErrorB = false;
 const page = (item: NotificationDTO): NotificationsPage => ({
 	notifications: [item], unreadCount: 1, unresolvedCount: 1,
@@ -88,8 +90,8 @@ vi.mock("../hooks/useWorkspaceQuery", () => ({
 	}),
 	useRemoteWorkspaces: () => ({
 		data: [
-			{ hostId: "host-a", id: "same-project", name: "Project A", sessions: [{ hostId: "host-a", id: "same-session", title: "Session A", isTerminated: remoteTerminatedA }] },
-			{ hostId: "host-b", id: "same-project", name: "Project B", sessions: [{ hostId: "host-b", id: "same-session", title: "Session B", isTerminated: false }] },
+			{ hostId: "host-a", id: "same-project", name: "Project A", sessions: [{ ...decisionFields(), hostId: "host-a", id: "same-session", title: "Session A", isTerminated: remoteTerminatedA }] },
+			{ hostId: "host-b", id: "same-project", name: "Project B", sessions: [{ ...decisionFields(), hostId: "host-b", id: "same-session", title: "Session B", isTerminated: false }] },
 		],
 		failedHostIds: remoteWorkspaceFailed ? ["host-a"] : [], loadedProjectHostIds: ["host-a", "host-b"],
 		loadedSessionHostIds: remoteSessionsReady ? ["host-a", "host-b"] : ["host-b"], refetch: vi.fn(),
@@ -100,7 +102,11 @@ vi.mock("../hooks/useCloudNotifications", () => ({
 	useCloudNotifications: () => ({ data: { items: [], unreadCount: 0 }, isLoading: false, markAllRead: vi.fn() }),
 }));
 vi.mock("../hooks/useRestoreSession", () => ({ useRestoreSession: () => vi.fn() }));
-vi.mock("../lib/host-clients", () => ({ clientForHost: (hostId: string) => mocks.clientForHost(hostId) }));
+vi.mock("../lib/host-clients", () => ({
+	clientForHost: (hostId: string) => mocks.clientForHost(hostId),
+	clientForSessionHost: (hostId?: string) => mocks.clientForHost(hostId),
+	baseUrlForHost: () => "https://fixture.invalid",
+}));
 
 beforeEach(() => {
 	for (const mock of Object.values(mocks)) mock.mockReset();
@@ -112,6 +118,7 @@ beforeEach(() => {
 	remoteSessionsReady = true;
 	remoteWorkspaceFailed = false;
 	remoteTerminatedA = false;
+	decisionSessions = false;
 	remoteErrorB = false;
 	mocks.markLocal.mockResolvedValue(1);
 	mocks.markRemote.mockResolvedValue({ data: { updatedCount: 1 } });
@@ -155,6 +162,65 @@ it("combines unread counts while keeping equal notification and session IDs tied
 	});
 	expect(mocks.clearLocal).not.toHaveBeenCalled();
 	expect(mocks.navigate).toHaveBeenCalledTimes(1);
+});
+
+it("keeps current decisions separate from notifications across colliding hosts", async () => {
+	decisionSessions = true;
+	let resolved = false;
+	let scmOffline = false;
+	const now = new Date().toISOString();
+	const read = (host: string, path: string) => {
+		if (path.endsWith("/pr") && scmOffline) throw new Error("Synthetic read failure");
+		if (path.endsWith("/pr")) return { data: { prs: [{
+			number: 4, url: "https://example.test/repo/pull/4", headSha: "abc", title: "Ship patch", state: "open",
+			ci: { state: host === "host-a" ? "failing" : "passing", autoInjectCI: true, failingChecks: [] },
+			review: { decision: "approved", hasUnresolvedHumanComments: false }, mergeability: { state: "mergeable" }, updatedAt: now,
+		}] } };
+		if (!path.endsWith("/conversation")) throw new Error(`Unexpected read ${path}`);
+		const activity = (kind: string, status: string, summary: string) => ({ id: kind, requestId: kind, turnId: "turn", sequence: kind === "approval" ? 1 : 2,
+			activityKind: kind, status, summary, createdAt: now, detail: { decisions: [{ id: "ok", kind: "allow_once", label: "Allow once" }] } });
+		return { data: { sessionId: "same-session", conversationId: "chat", controller: "busy", mode: "chat", latestSequence: 2,
+			turns: [{ id: "turn", state: "running" }], activities: [activity("approval", host === "host-a" && !resolved ? "pending" : "resolved", "Run fixture"),
+				...(host === "host-b" ? [activity("user_input", "pending", "Pick region")] : [])], messages: [] } };
+	};
+	mocks.clientForHost.mockImplementation((host: string) => ({ GET: async (path: string) => read(host, path), POST: (...args: unknown[]) => mocks.markRemote(host, ...args) }));
+	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+	const panel = () => <QueryClientProvider client={client}><TooltipProvider><NotificationCenter /></TooltipProvider></QueryClientProvider>;
+	const view = render(panel());
+	const user = userEvent.setup();
+	await user.click(screen.getByRole("button", { name: "3 unread notifications" }));
+	await waitFor(() => expect(mocks.markRemote).toHaveBeenCalledTimes(2));
+	await user.click(screen.getByRole("button", { name: "Decisions" }));
+	const rows = within(await screen.findByRole("region", { name: "Current decisions" }));
+	const approval = await rows.findByRole("button", { name: /Approval.*Run fixture.*Host A.*Project A/i });
+	expect(rows.getAllByRole("button", { name: /Approval.*Run fixture/i })).toHaveLength(1);
+	expect(await rows.findByRole("button", { name: /Question.*Pick region.*Host B.*Project B/i })).toBeEnabled();
+	expect(await rows.findByRole("button", { name: /Manual merge.*#4.*Host B.*Project B/i })).toBeEnabled();
+	expect(rows.queryByRole("button", { name: /Manual merge.*Host A/i })).toBeNull();
+	approval.focus();
+	await user.keyboard("{Enter}");
+	const card = await screen.findByRole("group", { name: "Approval request approval" });
+	await waitFor(() => expect(card.contains(document.activeElement)).toBe(true));
+	resolved = true;
+	await act(async () => { await client.invalidateQueries({ queryKey: ["remote-conversation", "host-a", "same-session"] }); });
+	await waitFor(() => expect(rows.queryByRole("button", { name: /Approval.*Run fixture/i })).toBeNull());
+	expect(screen.queryByRole("group", { name: "Approval request approval" })).toBeNull();
+	remoteWorkspaceFailed = true;
+	remoteSessionsReady = false;
+	view.rerender(panel());
+	expect(rows.getByRole("button", { name: /Question.*Host B/i })).toBeEnabled();
+	await act(async () => { client.setQueryData(["remote-conversation-refresh-error", "host-b", "same-session"], true); });
+	await waitFor(() => expect(rows.getByRole("button", { name: /Question.*Host B/i })).toBeDisabled());
+	const merge = rows.getByRole("button", { name: /Manual merge.*Host B/i });
+	merge.focus();
+	await user.keyboard("{Enter}");
+	const mergeAction = await screen.findByRole("button", { name: /Squash.*#4/i });
+	await waitFor(() => expect(mergeAction).toHaveFocus());
+	expect(mocks.markRemote).toHaveBeenCalledTimes(2); // Opening never answers, merges, or marks an extra notification.
+	scmOffline = true;
+	await act(async () => { await client.invalidateQueries({ queryKey: ["session-scm-summary", "host-b", "same-session"] }); });
+	expect(merge).toBeDisabled();
+	expect(screen.queryByRole("button", { name: /Squash.*#4/i })).toBeNull();
 });
 
 it("acknowledges each remote inbox on its own host when opened", async () => {

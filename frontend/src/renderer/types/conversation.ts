@@ -1182,6 +1182,17 @@ export function queuedTurnIds(snapshot: ConversationSnapshot): Set<string> {
 	return new Set(snapshot.turns.filter((turn) => turn.state === "queued").map((turn) => turn.id));
 }
 
+/** The interaction docked by the live turn. Persistent questions can outlive their turn. */
+export function latestPendingInteraction(items: ConversationItem[], activityKind: "approval" | "user_input", turn: ConversationTurn | undefined): ConversationActivity | undefined {
+	return items.reduce<ConversationActivity | undefined>((latest, item) => {
+		if (item.kind !== "activity" || item.activityKind !== activityKind || item.status !== "pending" ||
+			(!(activityKind === "user_input" && item.detail?.persistentQuestion) && (item.turnId ? item.turnId !== turn?.id : !turn))) return latest;
+		if (latest?.turnId && !item.turnId) return latest;
+		if (item.turnId && !latest?.turnId) return item;
+		return !latest || item.sequence > latest.sequence ? item : latest;
+	}, undefined);
+}
+
 /** The pending approval a user must answer, if any. */
 export function pendingApproval(snapshot: ConversationSnapshot): ConversationActivity | undefined {
 	return snapshot.items.find(
