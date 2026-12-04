@@ -841,7 +841,7 @@ export function NotificationCenter({ style }: NotificationCenterProps) {
 						) : null}
 					</div>
 					<div className="flex shrink-0 items-center gap-1">
-						<Button type="button" size="sm" variant="quiet" aria-pressed={decisions} onClick={() => setDecisions(!decisions)}>Decisions</Button>
+						<Button type="button" size="sm" variant="quiet" aria-pressed={decisions} onClick={() => setDecisions(!decisions)}>{t("decisions.toggle")}</Button>
 						{!decisions && <Button
 							disabled={isEmpty || localLoading || clearingAll || clearAll.isPending}
 							onClick={handleClearAll}

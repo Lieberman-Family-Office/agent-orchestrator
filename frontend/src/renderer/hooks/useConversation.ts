@@ -1,3 +1,4 @@
+import { AoError } from "../../../../packages/shared/telemetry/ao-error";
 import { apiErrorException } from "../lib/api-error-exception";
 import type { ChatFileReference } from "../../shared/chat-file-reference";
 /**
@@ -474,7 +475,7 @@ export async function fetchPendingInteractions(sessionId: string, hostId: string
 		const wire = await fetchConversationWire(sessionId, hostId, { beforeSequence, limit: 500, outputLimit: 64 }, signal);
 		if (!wire?.conversationId || wire.sessionId !== sessionId || wire.mode !== "chat" || typeof wire.hasMoreBefore !== "boolean" ||
 			(first && (wire.conversationId !== first.conversationId || wire.activeBranchId !== first.activeBranchId || wire.latestSequence !== first.latestSequence || wire.controller !== first.controller))) {
-			throw new Error("Conversation coverage unavailable");
+			throw new AoError("CONVERSATION_COVERAGE_UNAVAILABLE", "Conversation coverage unavailable");
 		}
 		if (!first) {
 			first = wire;
@@ -488,7 +489,9 @@ export async function fetchPendingInteractions(sessionId: string, hostId: string
 		}
 		if (!wire.hasMoreBefore) return [...pending.values()];
 		const cursor = wire.oldestSequence;
-		if (!cursor || !Number.isSafeInteger(cursor) || cursor < 1 || cursor >= (beforeSequence ?? wire.latestSequence + 1)) throw new Error("Conversation coverage incomplete");
+		if (!cursor || !Number.isSafeInteger(cursor) || cursor < 1 || cursor >= (beforeSequence ?? wire.latestSequence + 1)) {
+			throw new AoError("CONVERSATION_COVERAGE_INCOMPLETE", "Conversation coverage incomplete");
+		}
 		beforeSequence = cursor;
 	}
 }

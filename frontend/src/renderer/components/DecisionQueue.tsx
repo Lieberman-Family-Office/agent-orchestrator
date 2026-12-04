@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchPendingInteractions, useConversationCommands } from "../hooks/useConversation";
 import { sessionScmSummaryQueryOptions, type SessionPRSummary } from "../hooks/useSessionScmSummary";
@@ -16,6 +17,7 @@ import { PRActionButton } from "./PRActions";
 function DecisionRow({ label, context, at, ready, refresh, children }: {
 	label: string; context: string; at?: string; ready: boolean; refresh: () => Promise<unknown>; children: ReactNode;
 }) {
+	const { t } = useTranslation();
 	const [open, setOpen] = useState(false);
 	const target = useRef<HTMLDivElement>(null);
 	useEffect(() => {
@@ -39,7 +41,7 @@ function DecisionRow({ label, context, at, ready, refresh, children }: {
 		<button className="w-full rounded px-2 py-1 text-left focus-visible:outline disabled:opacity-60" type="button" disabled={!ready} aria-expanded={open && ready}
 			onClick={async () => { if (open) setOpen(false); else { try { await refresh(); setOpen(true); } catch { setOpen(false); } } }}>
 			<span className="block text-control font-medium">{label}</span>
-			<span className="text-caption text-muted-foreground">{context} · {at && Number.isFinite(Date.parse(at)) ? formatTimeCompact(at) : "Age unknown"}{!ready && " · Unavailable"}</span>
+			<span className="text-caption text-muted-foreground">{context} · {at && Number.isFinite(Date.parse(at)) ? formatTimeCompact(at) : t("decisions.ageUnknown")}{!ready && ` · ${t("usage.unavailable")}`}</span>
 		</button>
 		{open && ready && <div ref={target} tabIndex={-1} className="p-2">{children}</div>}
 	</div>;
@@ -54,15 +56,16 @@ function ChatAction({ activity, session, hostId }: { activity: ConversationActiv
 
 type Source = { workspace: WorkspaceSummary; session: WorkspaceSession; context: string; ready: boolean };
 function ChatRows({ workspace, session, context, ready }: Source) {
+	const { t } = useTranslation();
 	const query = useQuery({ queryKey: ["pending-interactions", workspace.hostId ?? LOCAL_HOST, session.id], enabled: ready,
 		queryFn: ({ signal }) => fetchPendingInteractions(session.id, workspace.hostId, signal), retry: false, refetchOnMount: "always" });
 	const current = ready && query.isSuccess && query.fetchStatus === "idle";
-	return <>{!current && <p className="text-caption text-muted-foreground">{context}: chat decisions unavailable</p>}
+	return <>{!current && <p className="text-caption text-muted-foreground">{t("decisions.chatUnavailable", { source: context })}</p>}
 		{query.data?.map((item) => {
 			const kind = item.activityKind;
 			const actionable = !!item.requestId && (kind !== "approval" || !!item.decisions?.length);
 			return <DecisionRow key={JSON.stringify([kind, item.requestId, item.id])} context={context} at={item.createdAt}
-				label={`${kind === "approval" ? "Approval" : "Question"}: ${item.detail?.reason || item.detail?.message || item.summary}`}
+				label={t(kind === "approval" ? "decisions.approval" : "decisions.question", { summary: item.detail?.reason || item.detail?.message || item.summary })}
 				ready={current && actionable} refresh={() => query.refetch({ throwOnError: true })}>
 				<ChatAction activity={item} session={session} hostId={workspace.hostId} />
 			</DecisionRow>;
@@ -78,6 +81,7 @@ function evidenceDeadline(pr: SessionPRSummary, now: number) {
 }
 
 function MergeRows({ workspace, session, context, ready }: Source) {
+	const { t } = useTranslation();
 	const query = useQuery({ ...sessionScmSummaryQueryOptions(session.id, workspace.hostId), enabled: ready, refetchInterval: false, refetchOnMount: "always" });
 	const current = ready && query.isSuccess && query.fetchStatus === "idle";
 	const [, expire] = useState(0);
@@ -88,16 +92,16 @@ function MergeRows({ workspace, session, context, ready }: Source) {
 		const timer = setTimeout(() => expire((n) => n + 1), Math.max(0, nextExpiry - Date.now()) + 1);
 		return () => clearTimeout(timer);
 	}, [nextExpiry]);
-	return <>{!current && <p className="text-caption text-muted-foreground">{context}: merge decisions unavailable</p>}
+	return <>{!current && <p className="text-caption text-muted-foreground">{t("decisions.mergeUnavailable", { source: context })}</p>}
 		{query.data?.prs.map((pr) => {
 			if (evidenceDeadline(pr, now) <= now || !pr.url || !pr.headSha || !pr.ci || !pr.review || !pr.mergeability ||
 				typeof pr.review.hasUnresolvedHumanComments !== "boolean" || !Array.isArray(pr.review.unresolvedBy) ||
 				!Number.isSafeInteger(pr.review.unresolvedThreadCount) || pr.review.unresolvedThreadCount! < 0) {
-				return <p key={pr.url ?? pr.number}>{context}: PR #{pr.number} evidence unavailable</p>;
+				return <p key={pr.url ?? pr.number}>{t("decisions.evidenceUnavailable", { source: context, number: pr.number })}</p>;
 			}
 			const noChecks = Array.isArray(pr.ci.failingChecks) && Array.isArray(pr.ci.checks) && prHasNoChecks(pr);
 			if (pr.review.unresolvedThreadCount !== 0 || pr.review.unresolvedBy.length || !prCanMerge(pr, { noChecks })) return null;
-			return <DecisionRow key={JSON.stringify([pr.url, pr.headSha])} context={context} label={`Manual merge: #${pr.number} ${pr.title}`} at={pr.updatedAt}
+			return <DecisionRow key={JSON.stringify([pr.url, pr.headSha])} context={context} label={t("decisions.manualMerge", { number: pr.number, title: pr.title })} at={pr.updatedAt}
 				ready={current && !!pr.headSha} refresh={() => query.refetch({ throwOnError: true })}>
 				<PRActionButton sessionId={session.id} hostId={workspace.hostId} pr={pr} canMerge pollStack={false} />
 			</DecisionRow>;
@@ -107,21 +111,23 @@ function MergeRows({ workspace, session, context, ready }: Source) {
 export function DecisionQueue({ workspaces, localReady, remoteReady, remoteUnavailable, hosts }: {
 	workspaces: WorkspaceSummary[]; localReady: boolean; remoteReady: Set<string>; remoteUnavailable: string[]; hosts: { hostId: string; label: string }[];
 }) {
+	const { t } = useTranslation();
 	const hostLabel = (id: string) => hosts.find((host) => host.hostId === id)?.label ?? id;
-	return <section aria-label="Current decisions" className="min-h-0 overflow-y-auto px-3 py-2">
-		<h3 className="text-control font-medium">Current decisions</h3>
-		<div className="empty:after:content-['No_current_decisions']">
-			{!localReady && <p>Local decisions unavailable</p>}
-			{remoteUnavailable.map((id) => <p key={id}>{hostLabel(id)}: decisions unavailable</p>)}
-			{workspaces.map((workspace) => workspace.kind === "cloud" ? <p key={JSON.stringify(["cloud", workspace.cloudOrgId, workspace.id])}>{workspace.name}: cloud decisions unavailable</p> :
+	return <section aria-label={t("decisions.title")} className="min-h-0 overflow-y-auto px-3 py-2">
+		<h3 className="text-control font-medium">{t("decisions.title")}</h3>
+		<div>
+			{!localReady && <p>{t("decisions.localUnavailable")}</p>}
+			{remoteUnavailable.map((id) => <p key={id}>{t("decisions.hostUnavailable", { host: hostLabel(id) })}</p>)}
+			{workspaces.map((workspace) => workspace.kind === "cloud" ? <p key={JSON.stringify(["cloud", workspace.cloudOrgId, workspace.id])}>{t("decisions.cloudUnavailable", { workspace: workspace.name })}</p> :
 				workspace.sessions.map((session) => {
 					if (session.isTerminated || session.status === "terminated") return null;
 					const host = workspace.hostId ?? LOCAL_HOST;
-					const context = `${host === LOCAL_HOST ? "Local" : hostLabel(host)} · ${workspace.name} · ${session.title}`;
+					const context = `${host === LOCAL_HOST ? t("createProject.kindLocal") : hostLabel(host)} · ${workspace.name} · ${session.title}`;
 					const ready = (workspace.hostId ? remoteReady.has(host) : localReady) && session.statusReadiness !== "checking" && session.statusReadiness !== "unavailable";
 					const source = { session, workspace, ready, context };
 					return <SessionRows key={JSON.stringify([host, workspace.id, session.id])} {...source} />;
 				}))}
+			<p className="hidden only:block">{t("decisions.empty")}</p>
 		</div>
 	</section>;
 }
