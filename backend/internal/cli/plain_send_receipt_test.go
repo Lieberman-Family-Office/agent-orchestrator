@@ -60,7 +60,7 @@ func TestPlainSendReceipt(t *testing.T) {
 					writes.Add(1)
 					if r.URL.Path != "/api/v1/sessions/s1/send" {
 						t.Error("redirect replayed the submission")
-						w.WriteHeader(500)
+						w.WriteHeader(http.StatusInternalServerError)
 						return
 					}
 					if tc.status == 0 {
