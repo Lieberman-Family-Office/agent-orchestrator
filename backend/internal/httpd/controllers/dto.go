@@ -1514,6 +1514,7 @@ type CleanupSessionsResponse struct {
 
 // SendSessionMessageRequest is the body of POST /api/v1/sessions/{sessionId}/send.
 type SendSessionMessageRequest struct {
+	ReceiptOnly bool `json:"receiptOnly,omitempty" description:"Omit the legacy message echo from the receipt."`
 	// SenderSessionID is cooperative loopback attribution, not authentication.
 	SenderSessionID string `json:"senderSessionId,omitempty"`
 	Message         string `json:"message" minLength:"1" maxLength:"4096"`
@@ -1530,7 +1531,8 @@ type SendSessionMessageRequest struct {
 type SendSessionMessageResponse struct {
 	OK        bool             `json:"ok"`
 	SessionID domain.SessionID `json:"sessionId"`
-	Message   string           `json:"message"`
+	State     string           `json:"state,omitempty" enum:"accepted" description:"Accepted by the daemon; agent action is not confirmed."`
+	Message   string           `json:"message" description:"Legacy echo, empty when receiptOnly was requested."`
 }
 
 // DelegateTaskRequest is the body of POST /api/v1/orchestrators/delegate.

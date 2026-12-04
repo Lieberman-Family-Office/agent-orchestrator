@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -18,12 +20,15 @@ type sendOptions struct {
 	steer           bool
 	clientMessageID string
 	recoverOnly     bool
+	plainReceipt    bool // The switch command has its own output and refusal policy.
+	jsonOutput      bool
 }
 
 // sendAPIRequest mirrors the daemon's SendSessionMessageRequest body for
 // POST /api/v1/sessions/{id}/send. The CLI keeps its own copy so it need not
 // import httpd.
 type sendAPIRequest struct {
+	ReceiptOnly     bool   `json:"receiptOnly,omitempty"`
 	UserAuthored    bool   `json:"userAuthored,omitempty"`
 	SenderSessionID string `json:"senderSessionId,omitempty"`
 	Message         string `json:"message"`
@@ -48,7 +53,7 @@ type steerOrSendAPIResponse struct {
 }
 
 func newSendCommand(ctx *commandContext) *cobra.Command {
-	var opts sendOptions
+	opts := sendOptions{plainReceipt: true}
 	cmd := &cobra.Command{
 		Use:   "send",
 		Short: "Send a message to a running agent session",
@@ -63,6 +68,7 @@ func newSendCommand(ctx *commandContext) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&opts.session, "session", "", "Session id (required)")
 	cmd.Flags().StringVar(&opts.message, "message", "", "Message body (required unless --recover-only)")
+	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "Print the plain-send receipt as JSON")
 	cmd.Flags().BoolVar(&opts.steer, "steer", false, "Steer an active Chat turn, or start the next turn when idle")
 	cmd.Flags().StringVar(&opts.clientMessageID, "client-message-id", "", "Stable steering delivery handle")
 	cmd.Flags().BoolVar(&opts.recoverOnly, "recover-only", false, "Recover a steering result without contacting the provider")
@@ -70,6 +76,9 @@ func newSendCommand(ctx *commandContext) *cobra.Command {
 }
 
 func (c *commandContext) sendMessage(ctx context.Context, opts sendOptions) error {
+	if opts.jsonOutput && opts.steer {
+		return usageError{errors.New("usage: --json is only supported for plain send")}
+	}
 	if opts.recoverOnly && !opts.steer {
 		return usageError{errors.New("usage: --recover-only requires --steer")}
 	}
@@ -95,11 +104,69 @@ func (c *commandContext) sendMessage(ctx context.Context, opts sendOptions) erro
 	// from sanitized issue refs; keep the URL well-formed regardless.
 	path := "sessions/" + url.PathEscape(session)
 	if !opts.steer {
-		return c.retryWhileCode(ctx, []string{"CHAT_INTERFACE_TRANSITION"}, func() error {
-			return c.postJSON(ctx, path+"/send", sendAPIRequest{Message: message, SenderSessionID: strings.TrimSpace(os.Getenv("AO_SESSION_ID")), UserAuthored: strings.TrimSpace(os.Getenv("AO_SESSION_ID")) == ""}, nil)
-		})
+		sender := strings.TrimSpace(os.Getenv("AO_SESSION_ID"))
+		req := sendAPIRequest{Message: message, SenderSessionID: sender, UserAuthored: sender == "", ReceiptOnly: opts.plainReceipt}
+		if !opts.plainReceipt { // session switch owns its follow-up send and retry policy.
+			return c.postJSON(ctx, path+"/send", req, nil)
+		}
+		return c.plainSend(ctx, path+"/send", session, req, opts.jsonOutput)
 	}
 	return c.steerMessage(ctx, path, message, strings.TrimSpace(opts.clientMessageID), opts.recoverOnly)
+}
+
+type plainSendConfirmation struct {
+	OK        bool            `json:"ok"`
+	SessionID string          `json:"sessionId"`
+	State     json.RawMessage `json:"state"` // Absent on old daemons; explicit null is not confirmation.
+}
+
+func (c *commandContext) plainSend(ctx context.Context, path, session string, req sendAPIRequest, machine bool) error {
+	var ack plainSendConfirmation
+	err := c.postJSON(ctx, path, req, &ack)
+	var responseErr apiResponseError
+	state, detail := "unknown", "acceptance could not be confirmed; not resent"
+	if err == nil && ack.OK && ack.SessionID == session {
+		var reported string
+		if ack.State == nil || (json.Unmarshal(ack.State, &reported) == nil && reported == "accepted") {
+			state, detail = "accepted", "by daemon; agent action is not confirmed"
+		}
+	} else if errors.Is(err, errDaemonNotRunning) {
+		state, detail = "refused", "daemon is not running; not submitted"
+	} else if errors.As(err, &responseErr) {
+		// Some 409s follow a successful pane write. Treat only known pre-write rejections as refusals.
+		code := responseErr.ErrorBody.Code
+		if responseErr.StatusCode >= http.StatusBadRequest && responseErr.StatusCode < http.StatusInternalServerError && responseErr.StatusCode != http.StatusRequestTimeout {
+			switch code {
+			case "MESSAGE_REQUIRED", "MESSAGE_TOO_LONG", "INVALID_JSON", "SESSION_NOT_FOUND", "SESSION_TERMINATED", "AGENT_EXITED", "SESSION_COMPOSER_BUSY", "SESSION_STARTUP_PENDING", "SESSION_AWAITING_DECISION", "SESSION_INCOMPLETE_HANDLE", "CHAT_OPEN_ELSEWHERE", "CHAT_CONFIG_OPTION_INVALID", "CHAT_INTERFACE_TRANSITION":
+				state, detail = "refused", "not resent"
+			}
+		}
+		// Never print a server's free-text message: it can contain the submitted prompt.
+		detail += fmt.Sprintf(" (HTTP %d)", responseErr.StatusCode)
+		prompt := strings.TrimPrefix(req.Message, "[from "+req.SenderSessionID+"] ")
+		for _, id := range []string{code, responseErr.ErrorBody.RequestID} {
+			if id != "" && !strings.Contains(id, prompt) && len(id) <= 128 && strings.Trim(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_:-") == "" {
+				detail += " " + id
+			}
+		}
+	}
+	if machine {
+		receipt := struct {
+			SessionID string `json:"sessionId"`
+			State     string `json:"state"`
+		}{session, state}
+		if writeErr := json.NewEncoder(c.deps.Out).Encode(receipt); writeErr != nil {
+			return writeErr
+		}
+	}
+	line := fmt.Sprintf("Plain send to %s: %s (%s).", session, state, detail)
+	if state != "accepted" {
+		return errors.New(line)
+	}
+	if !machine {
+		_, err = fmt.Fprintln(c.deps.Out, line)
+	}
+	return err
 }
 
 func (c *commandContext) steerMessage(

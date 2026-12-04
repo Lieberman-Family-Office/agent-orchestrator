@@ -622,7 +622,7 @@ func TestSendCarriesCooperativeSessionIdentity(t *testing.T) {
 		t.Run("sender="+sender, func(t *testing.T) {
 			t.Setenv("AO_SESSION_ID", sender)
 			cfg := setConfigEnv(t)
-			srv, capture := sendServer(t, http.StatusOK, `{"ok":true}`)
+			srv, capture := sendServer(t, http.StatusOK, `{"ok":true,"sessionId":"demo-1"}`)
 			t.Cleanup(srv.Close)
 			writeRunFileFor(t, cfg, srv)
 			_, stderr, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "send", "--session", "demo-1", "--message", "continue")

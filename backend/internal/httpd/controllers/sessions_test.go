@@ -4975,6 +4975,24 @@ func TestSessionsAPI_ListOrchestratorsOnly(t *testing.T) {
 	}
 }
 
+func TestPlainSendReceiptHTTP(t *testing.T) {
+	for _, receiptOnly := range []bool{false, true} {
+		svc := newFakeSessionService()
+		srv := newSessionTestServer(t, svc)
+		body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/ao-1/send", fmt.Sprintf(`{"message":"fixture-prompt","receiptOnly":%t,"userAuthored":true}`, receiptOnly))
+		var got struct {
+			OK                        bool
+			SessionID, State, Message string
+		}
+		if status != http.StatusOK || json.Unmarshal(body, &got) != nil || !got.OK || got.SessionID != "ao-1" || got.State != "accepted" || svc.sent != "fixture-prompt" {
+			t.Fatalf("status=%d response=%s", status, body)
+		}
+		if receiptOnly && strings.Contains(string(body), "fixture-prompt") || !receiptOnly && got.Message != "fixture-prompt" {
+			t.Fatalf("legacy response compatibility or receipt privacy violated: %s", body)
+		}
+	}
+}
+
 func TestSessionsAPI_SendValidation(t *testing.T) {
 	srv := newSessionTestServer(t, newFakeSessionService())
 

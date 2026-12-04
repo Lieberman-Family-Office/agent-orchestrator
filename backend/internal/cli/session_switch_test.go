@@ -180,7 +180,7 @@ func TestSessionSwitchRejectsAnUnknownAgentLocally(t *testing.T) {
 	}
 }
 
-func TestSendRetriesWhileTheSessionIsSwitching(t *testing.T) {
+func TestPlainSendReceiptDoesNotRetryWhileTheSessionIsSwitching(t *testing.T) {
 	cfg := setConfigEnv(t)
 	srv, calls := switchCommandServer(t, 0, "")
 	calls.busySends, calls.busyCode = 2, "CHAT_INTERFACE_TRANSITION"
@@ -188,7 +188,7 @@ func TestSendRetriesWhileTheSessionIsSwitching(t *testing.T) {
 	sleeps := 0
 	_, _, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }, Sleep: func(time.Duration) { sleeps++ }},
 		"send", "--session", "demo-1", "--message", "hello")
-	if err != nil || len(calls.sends) != 1 || sleeps != 2 {
+	if ExitCode(err) != 1 || calls.refusedSends != 1 || len(calls.sends) != 0 || sleeps != 0 {
 		t.Fatalf("err = %v sends = %q sleeps = %d", err, calls.sends, sleeps)
 	}
 }
