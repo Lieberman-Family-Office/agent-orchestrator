@@ -684,6 +684,7 @@ type Report struct {
 	LastError              string
 	DeliveryBatchID        string
 	UnacknowledgedAttempts int64
+	OriginalDueAt          sql.NullTime
 }
 
 type ReportOutput struct {

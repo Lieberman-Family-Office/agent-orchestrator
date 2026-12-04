@@ -303,6 +303,7 @@ var shippedMigrations = map[int64]string{
 	20261124180709139: "20261124180709139_review_reviewer_handle_index.sql",
 	20261124180938781: "20261124180938781_review_chat_active_index.sql",
 	20261126154409684: "20261126154409684_session_role_agent.sql",
+	20261204185837880: "20261204185837880_report_original_due_at.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

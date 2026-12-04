@@ -277,6 +277,98 @@ func TestReportStoreDeferredBatchYieldsScheduleToOtherProjects(t *testing.T) {
 	}
 }
 
+type recipientCanaryDelivery struct {
+	targets []domain.SessionID
+	keys    []string
+}
+
+func (d *recipientCanaryDelivery) Submit(_ context.Context, target domain.SessionID, _, key string) error {
+	d.targets = append(d.targets, target)
+	d.keys = append(d.keys, key)
+	return nil
+}
+func (*recipientCanaryDelivery) Interrupt(context.Context, domain.SessionID) error {
+	return errors.New("unexpected interrupt")
+}
+
+func TestCoordinatorMissingRecipientYieldsAcrossSQLiteRestart(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	s, err := sqlite.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	})
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	due := now.Add(-time.Minute)
+	for _, project := range []string{"p", "q"} {
+		seedProject(t, s, project)
+		worker, err := s.CreateSession(ctx, sampleRecord(project))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := domain.ReportRecord{ID: project, ProjectID: worker.ProjectID, SessionID: worker.ID, CreatedAt: due.Add(-domain.ReportSettlementWindow), AvailableAt: due, SettlementDeadline: due, State: domain.ReportDone, Note: "fixture", DeliveryState: domain.ReportPending, RepeatCount: 1}
+		if _, err := s.CreateReport(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createRecipient := func(project string) domain.SessionID {
+		t.Helper()
+		rec := sampleRecord(project)
+		rec.Kind, rec.Mode = domain.KindOrchestrator, domain.SessionModeChat
+		orch, err := s.CreateSession(ctx, rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return orch.ID
+	}
+	q := createRecipient("q")
+	d := &recipientCanaryDelivery{}
+	coordinator := func() *reportsvc.Coordinator {
+		return reportsvc.NewCoordinator(reportsvc.CoordinatorDeps{Store: s, Delivery: d, Now: func() time.Time { return now }})
+	}
+	c := coordinator()
+	delay, err := c.RunDue(ctx)
+	if err != nil || delay <= 0 || len(d.targets) != 1 || d.targets[0] != q {
+		t.Fatalf("initial targets=%v delay=%v err=%v", d.targets, delay, err)
+	}
+	retry := now.Add(delay)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = sqlite.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := createRecipient("p")
+	c = coordinator()
+	r, ok, err := s.GetReport(ctx, "p")
+	if err != nil || !ok || r.DeliveryState != domain.ReportPending || r.LastError == "" || r.DeliveryAttempts != 0 || !r.OriginalDueAt.Equal(due) || !r.AvailableAt.Equal(retry) {
+		t.Fatalf("reopened pending row=%+v err=%v", r, err)
+	}
+	if remaining, err := c.RunDue(ctx); err != nil || remaining != delay || len(d.targets) != 1 {
+		t.Fatalf("early delivery after restart: targets=%v delay=%v err=%v", d.targets, remaining, err)
+	}
+	now = retry
+	for range 2 {
+		if _, err := c.RunDue(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(d.targets) != 2 || d.targets[1] != p {
+		t.Fatalf("recovered targets=%v", d.targets)
+	}
+	for i, id := range []string{"q", "p"} {
+		r, ok, err := s.GetReport(ctx, id)
+		if err != nil || !ok || r.DeliveryState != domain.ReportAcknowledged || r.DeliveryAttempts != 1 || r.DeliveryBatchID == "" || r.DeliveryBatchID != d.keys[i] || !r.OriginalDueAt.Equal(due) {
+			t.Fatalf("receipt for %s: %+v err=%v", id, r, err)
+		}
+	}
+}
+
 func TestReportStoreListsPendingReportsOfDoneProjects(t *testing.T) {
 	ctx := context.Background()
 	s, err := sqlite.Open(t.TempDir())

@@ -24,6 +24,8 @@ const ReportInterruptWindow = 3 * time.Minute
 // waits before its next delivery attempt.
 const OrchestratorBusyRetry = 30 * time.Second
 
+const missingRecipientReason = "no active orchestrator"
+
 // DefaultMaxDeliveryAttempts is the upper bound on delivery attempts for a
 // report batch before transitioning it to a terminal failed state.
 const DefaultMaxDeliveryAttempts = 10
@@ -61,6 +63,7 @@ type DeliveryStore interface {
 	AcknowledgeReportBatch(context.Context, domain.ProjectID, string, time.Time) (int, error)
 	ReleaseReportBatch(context.Context, domain.ProjectID, string, time.Time, string) (int, error)
 	DeferReportBatch(context.Context, domain.ProjectID, string, time.Time, string) (int, error)
+	DeferDueReportsWithoutRecipient(context.Context, domain.ProjectID, time.Time, time.Time, string) (int64, error)
 	FailReportBatch(context.Context, domain.ProjectID, string, time.Time, string) (int, error)
 	RetryUnacknowledgedReportBatch(context.Context, domain.ProjectID, string, time.Time, int, string) (int, error)
 	AcquireReportInterrupt(context.Context, domain.SessionID, time.Time, time.Duration) (bool, time.Time, error)
@@ -284,7 +287,9 @@ func (c *Coordinator) nextEarlyFlush(ctx context.Context, now time.Time) (domain
 		}
 		// Only the original done settlement deadline may be shortened. An
 		// attempted batch's earlier urgent row can hold a longer retry time.
-		if first.DeliveryBatchID != "" && (first.State != domain.ReportDone || first.AvailableAt.After(first.SettlementDeadline)) && first.AvailableAt.After(flushAt) {
+		deferred := first.LastError == missingRecipientReason ||
+			(first.DeliveryBatchID != "" && (first.State != domain.ReportDone || first.AvailableAt.After(first.SettlementDeadline)))
+		if deferred && first.AvailableAt.After(flushAt) {
 			flushAt = first.AvailableAt
 		}
 		// A batch that was already attempted may wait for a retry time that a
@@ -360,7 +365,15 @@ func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.Proje
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("project %s has no active orchestrator", projectID)
+		now := c.now().UTC()
+		n, err := c.store.DeferDueReportsWithoutRecipient(ctx, projectID, now, now.Add(min(c.retryDelay, OrchestratorBusyRetry)), missingRecipientReason)
+		if err != nil {
+			return fmt.Errorf("defer reports for project %s: %w", projectID, err)
+		}
+		if n == 0 {
+			return fmt.Errorf("defer reports for project %s: no due pending rows advanced", projectID)
+		}
+		return nil
 	}
 	batch, err := c.claim(ctx, projectID)
 	if err != nil || len(batch.Reports) == 0 {
