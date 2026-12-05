@@ -25,6 +25,7 @@ func TestSkippedSetupFirstTask(t *testing.T) {
 	configDir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", configDir)
 	signedIn := filepath.Join(home, "signed-in")
+	t.Setenv("AO_FIRST_TASK_SIGN_IN", signedIn)
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
 			http.NotFound(w, r)
@@ -46,7 +47,18 @@ func TestSkippedSetupFirstTask(t *testing.T) {
 	}
 	binDir := t.TempDir()
 	for name, script := range map[string]string{
-		"claude":     "#!/bin/sh\ncase \"$1\" in\n auth) printf '%s\\n' '{\"loggedIn\":false,\"apiProvider\":\"firstParty\"}' ;;\n --version) printf '2.1.12 (Claude Code)\\n' ;;\n *) exit 2 ;;\nesac\n",
+		"claude": `#!/bin/sh
+case "$1" in
+ auth)
+  if [ -f "$AO_FIRST_TASK_SIGN_IN" ]; then
+   printf '%s\n' '{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}'
+  else
+   printf '%s\n' '{"loggedIn":false,"apiProvider":"firstParty"}'
+  fi ;;
+ --version) printf '2.1.12 (Claude Code)\n' ;;
+ *) exit 2 ;;
+esac
+`,
 		"claude-acp": "#!/bin/sh\nexec \"$AO_E2E_TEST_BINARY\" -test.run='^TestFakeApprovalACP$'\n",
 	} {
 		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o700); err != nil {
@@ -73,7 +85,7 @@ func TestSkippedSetupFirstTask(t *testing.T) {
 	cmd := exec.Command("./node_modules/.bin/playwright", "test", "skipped-setup-first-task.spec.ts", "--workers=1", "--retries=0")
 	cmd.Dir = "../../frontend"
 	cmd.Env = append(os.Environ(), "AO_E2E_PORT="+rendererPort, "AO_FIRST_TASK_DAEMON_PORT="+strconv.Itoa(d.port),
-		"AO_FIRST_TASK_SIGN_IN="+signedIn, "AO_FIRST_TASK_REPO="+newProjectRepo(t, "first-task"), "AO_FIRST_TASK_BRIEF="+brief)
+		"AO_FIRST_TASK_REPO="+newProjectRepo(t, "first-task"), "AO_FIRST_TASK_BRIEF="+brief)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("desktop flow: %v\n%s\n%s", err, output, d.tailLog())
 	}

@@ -26,6 +26,12 @@ test("desktop: a confirmed setup skip leads to one explicit first task", async (
 			await route.fulfill({ response, json: { agents: selected } });
 		});
 		async function checkReadiness(expected: "not_ready" | "ready") {
+			// External sign-in changes the CLI identity. Refresh the default account used by delegation.
+			const accounts = await request.get(`${api}/agents/accounts?refresh=true`);
+			expect(accounts.ok()).toBe(true);
+			expect((await accounts.json()).accounts).toContainEqual(expect.objectContaining({
+				provider: "claude", device: true, default: true, loggedIn: expected === "ready",
+			}));
 			expect((await request.post(`${api}/agents/claude-code/probe`)).ok()).toBe(true);
 			const response = await request.get(`${api}/agents/readiness`);
 			expect(response.ok()).toBe(true);
