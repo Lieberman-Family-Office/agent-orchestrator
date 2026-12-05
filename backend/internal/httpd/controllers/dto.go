@@ -1639,6 +1639,7 @@ type SessionPRSummary struct {
 	ObservedAt       time.Time                    `json:"observedAt,omitempty"`
 	CIObservedAt     time.Time                    `json:"ciObservedAt,omitempty"`
 	ReviewObservedAt time.Time                    `json:"reviewObservedAt,omitempty"`
+	EvidenceStale    bool                         `json:"evidenceStale,omitempty"`
 
 	// MergeQueueRequired says the PR's base branch merges through a merge
 	// queue, so Merge adds the PR to the queue. MergeQueue is its place there,
@@ -1862,6 +1863,7 @@ func NewSessionPRSummary(in sessionsvc.PRSummary) SessionPRSummary {
 		ObservedAt:       in.ObservedAt,
 		CIObservedAt:     in.CIObservedAt,
 		ReviewObservedAt: in.ReviewObservedAt,
+		EvidenceStale:    in.EvidenceStale,
 
 		MergeQueueRequired: in.MergeQueueRequired,
 		MergeQueue:         newSessionPRMergeQueueEntry(in.MergeQueue),

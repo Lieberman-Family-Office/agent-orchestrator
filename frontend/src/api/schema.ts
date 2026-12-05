@@ -8856,6 +8856,7 @@ export interface components {
             descriptionTruncated?: boolean;
             /** Format: date-time */
             detailsObservedAt?: null | string;
+            evidenceStale?: boolean;
             headSha: string;
             htmlUrl?: string;
             labels: components["schemas"]["SessionPRLabel"][];

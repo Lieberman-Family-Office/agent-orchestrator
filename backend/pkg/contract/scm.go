@@ -202,6 +202,7 @@ type PullRequestSummary struct {
 	ObservedAt       time.Time                      `json:"observedAt"`
 	CIObservedAt     time.Time                      `json:"ciObservedAt"`
 	ReviewObservedAt time.Time                      `json:"reviewObservedAt"`
+	EvidenceStale    bool                           `json:"evidenceStale,omitempty"`
 
 	// MergeQueueRequired says the base branch merges through a merge queue, so
 	// merging the PR adds it to the queue. MergeQueue is its place there, nil

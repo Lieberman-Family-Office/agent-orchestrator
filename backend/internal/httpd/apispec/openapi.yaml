@@ -25186,6 +25186,8 @@ components:
           type:
           - "null"
           - string
+        evidenceStale:
+          type: boolean
         headSha:
           type: string
         htmlUrl:

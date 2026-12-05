@@ -13,7 +13,7 @@ import { useSettings } from "./useSettings";
 
 // openedBy only comes from AO Cloud, which names the person behind a PR its
 // GitHub App opened for them.
-export type SessionPRSummary = components["schemas"]["SessionPRSummary"] & { openedBy?: PROpener; evidenceStale?: boolean };
+export type SessionPRSummary = components["schemas"]["SessionPRSummary"] & { openedBy?: PROpener };
 export type SessionPRReference = components["schemas"]["SessionPRReference"];
 
 export const sessionScmSummaryQueryKey = (sessionId?: string, hostId?: string) =>

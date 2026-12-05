@@ -129,6 +129,19 @@ func (s *fakeStore) WriteSCMObservation(_ context.Context, pr domain.PullRequest
 	return nil
 }
 
+func (s *fakeStore) SetPREvidenceStale(_ context.Context, url string, stale bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, prs := range s.prs {
+		for i := range prs {
+			if prs[i].URL == url {
+				prs[i].EvidenceStale = stale
+			}
+		}
+	}
+	return nil
+}
+
 func (s *fakeStore) RecordRepositoryRename(_ context.Context, r domain.RepositoryRename) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2128,6 +2141,9 @@ func TestPoll_ReviewFetchFailureDoesNotUpdateReviewDecision(t *testing.T) {
 	if len(store.writes) != 0 || len(lc.observed) != 0 {
 		t.Fatalf("review fetch failure should not persist/notify stale review data: writes=%#v lifecycle=%#v", store.writes, lc.observed)
 	}
+	if !store.prs["p-1"][0].EvidenceStale {
+		t.Fatal("cached PR did not retain the review provider failure")
+	}
 	if !obs.Cache.ReviewRefreshFailed[prKey(testRepo, 1)] {
 		t.Fatalf("review fetch failure was not marked for retry")
 	}
@@ -3106,6 +3122,9 @@ func TestPoll_PerObservationNonRateLimitError_MarksRefreshIncomplete(t *testing.
 	if err := obs.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if !store.prs["p-1"][0].EvidenceStale {
+		t.Fatal("failed provider fetch left cached PR evidence fresh")
+	}
 	// Non-rate-limit errors must NOT enter cooldown.
 	if obs.inRateLimitCooldown(now, "github") {
 		t.Fatal("github provider must not enter cooldown for a non-rate-limit error")
@@ -3118,6 +3137,14 @@ func TestPoll_PerObservationNonRateLimitError_MarksRefreshIncomplete(t *testing.
 	// The sync cursor must NOT have advanced.
 	if cursor := obs.Cache.LastSyncCursor[prKey(testRepo, 0)]; !cursor.IsZero() {
 		t.Fatalf("sync cursor advanced to %v after refresh-incomplete; durable state must not advance", cursor)
+	}
+	provider.fetchObsErrors = nil
+	restarted := newTestObserver(store, provider, &fakeLifecycle{}, now.Add(time.Minute))
+	if err := restarted.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if store.prs["p-1"][0].EvidenceStale {
+		t.Fatal("successful full provider refresh did not clear the persisted failure")
 	}
 }
 

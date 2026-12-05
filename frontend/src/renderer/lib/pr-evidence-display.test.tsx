@@ -27,6 +27,13 @@ it("does not turn a session update into head, CI or review observations", () => 
 	for (const label of ["Head unknown", "CI freshness unknown", "Review freshness unknown"]) expect(screen.getByText(label)).toBeTruthy();
 });
 
+it("keeps provider failures visible after a successful summary GET", () => {
+	const [pr] = sessionPRDisplaySummaries(session, [{ ...fallback, headSha: "11111111", evidenceStale: true }], false);
+	render(card(pr));
+	expect(screen.getByText("Refresh failed. Showing stale evidence.")).toBeTruthy();
+	expect(screen.queryByRole("button", { name: "Merge PR #7" })).toBeNull();
+});
+
 it("keeps last observations on refresh failure and drops them for a different head", () => {
 	const first = { ...fallback, headSha: "1111111111111111111111111111111111111111", ciObservedAt: "2026-12-04T10:00:00Z", reviewObservedAt: "2026-12-04T11:00:00Z" };
 	const view = render(card(first));

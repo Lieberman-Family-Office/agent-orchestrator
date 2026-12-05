@@ -58,6 +58,21 @@ func TestPRReviewCompletenessPairContract(t *testing.T) {
 			got.ReviewObservedAt, got.ReviewPartial, partial.ReviewObservedAt)
 	}
 
+	// A successful cache read (or unrelated PR write) cannot clear a provider failure.
+	if err := s.SetPREvidenceStale(ctx, base.URL, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteSCMObservation(ctx, preserve, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	cached, err := s.ListPRsBySession(ctx, r.ID)
+	if err != nil || len(cached) != 1 || !cached[0].EvidenceStale || !cached[0].ReviewObservedAt.Equal(partial.ReviewObservedAt) {
+		t.Fatalf("cached PR after provider failure = %+v, err %v", cached, err)
+	}
+	if err := s.SetPREvidenceStale(ctx, base.URL, false); err != nil {
+		t.Fatal(err)
+	}
+
 	// A full review observation replaces the pair.
 	full := preserve
 	full.ReviewObservedAt = now.Add(3 * time.Minute)

@@ -81,6 +81,13 @@ func TestNewSessionPRSummaryMapsProviderReviewEntries(t *testing.T) {
 	}
 }
 
+func TestSessionPRSummaryReturnsProviderFailureOnCachedRead(t *testing.T) {
+	payload, err := json.Marshal(controllers.NewSessionPRSummary(sessionsvc.PRSummary{EvidenceStale: true}))
+	if err != nil || !strings.Contains(string(payload), `"evidenceStale":true`) {
+		t.Fatalf("cached PR summary = %s, err %v", payload, err)
+	}
+}
+
 func TestNewSessionPRSummaryThreadCountUnknownVsObservedZero(t *testing.T) {
 	// An unknown count must stay absent from the wire, while an observed zero
 	// must serialize explicitly rather than being dropped by omitempty.

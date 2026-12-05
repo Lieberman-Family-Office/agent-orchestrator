@@ -583,6 +583,7 @@ type PR struct {
 	HeadIsDefaultBranch      bool
 	MergeQueueRequired       bool
 	MergeQueueEntry          string
+	EvidenceStale            bool
 }
 
 type PRCheck struct {

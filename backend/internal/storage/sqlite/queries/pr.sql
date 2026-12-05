@@ -113,6 +113,11 @@ ON CONFLICT (url) DO UPDATE SET
         ELSE excluded.review_partial
     END;
 
+-- name: SetPREvidenceStale :exec
+UPDATE pr SET evidence_stale = sqlc.arg(stale)
+WHERE url = COALESCE((SELECT canonical_url FROM pr_url_alias WHERE alias_url = sqlc.arg(url)), sqlc.arg(url))
+  AND evidence_stale <> sqlc.arg(stale);
+
 -- name: GetPR :one
 SELECT * FROM pr WHERE url = ?;
 

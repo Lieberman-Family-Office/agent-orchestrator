@@ -122,6 +122,8 @@ type PullRequest struct {
 	// ReviewPartial records that the latest review-thread observation hit the
 	// provider's thread-window cap, so stored thread rows are a partial view.
 	ReviewPartial bool
+	// EvidenceStale means the provider could not refresh this PR's evidence.
+	EvidenceStale bool
 	AutoInjectCI  bool
 
 	// Details is the PR's description, labels, requested reviewers and commits
