@@ -963,6 +963,14 @@ func TestSessionsAPI_ListWorkspaceTree(t *testing.T) {
 
 func (f *fakeSessionService) InvalidateWorkspaceCache(_ domain.SessionID) {}
 
+func TestInterruptedResumeNeverFallsBackToSingleSession(t *testing.T) {
+	srv := newSessionTestServer(t, newFakeSessionService())
+	body, status, _ := doRequest(t, srv, "POST", "/api/v1/sessions/ao-2/resume-interrupted", `{}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("missing selection fence: got %d %s, want 400", status, body)
+	}
+}
+
 func newSessionTestServer(t *testing.T, svc *fakeSessionService) *httptest.Server {
 	return newSessionTestServerWithPreview(t, svc, nil)
 }

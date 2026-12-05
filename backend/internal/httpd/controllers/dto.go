@@ -584,7 +584,8 @@ type WorkspaceTreeEntry struct {
 // fields are json:"-"; these curated fields are what serialize.
 type SessionView struct {
 	domain.Session
-	Branch string `json:"branch,omitempty"`
+	InterruptedStartRevision *int64 `json:"interruptedStartRevision,omitempty" description:"Selection fence for an interrupted worker start. The daemon rechecks ownership before resuming."`
+	Branch                   string `json:"branch,omitempty"`
 	// TerminalGeneration is an opaque renderer fence. A restarted controller
 	// may deliberately reuse its terminal handle; clients must still discard the
 	// old attachment when this value changes.
@@ -1358,6 +1359,19 @@ type ExitAgentResponse struct {
 	Session   SessionView      `json:"session"`
 }
 
+// ResumeInterruptedRequest identifies the interrupted start selected for resume.
+type ResumeInterruptedRequest struct {
+	ProjectID        domain.ProjectID `json:"projectId"`
+	CreatedAt        time.Time        `json:"createdAt"`
+	ExpectedRevision *int64           `json:"expectedRevision" minimum:"0"`
+}
+
+// ResumeInterruptedResponse reports whether this request resumed the session or confirmed an earlier resume.
+type ResumeInterruptedResponse struct {
+	SessionID domain.SessionID `json:"sessionId"`
+	Outcome   string           `json:"outcome" enum:"resumed,already_resumed"`
+}
+
 // ResumeAgentResponse is the body of POST /api/v1/sessions/{sessionId}/resume-agent.
 type ResumeAgentResponse struct {
 	OK         bool                       `json:"ok"`
@@ -1627,6 +1641,7 @@ type SessionPRSummary struct {
 	ObservedAt       time.Time                    `json:"observedAt,omitempty"`
 	CIObservedAt     time.Time                    `json:"ciObservedAt,omitempty"`
 	ReviewObservedAt time.Time                    `json:"reviewObservedAt,omitempty"`
+	EvidenceStale    bool                         `json:"evidenceStale,omitempty"`
 
 	// MergeQueueRequired says the PR's base branch merges through a merge
 	// queue, so Merge adds the PR to the queue. MergeQueue is its place there,
@@ -1850,6 +1865,7 @@ func NewSessionPRSummary(in sessionsvc.PRSummary) SessionPRSummary {
 		ObservedAt:       in.ObservedAt,
 		CIObservedAt:     in.CIObservedAt,
 		ReviewObservedAt: in.ReviewObservedAt,
+		EvidenceStale:    in.EvidenceStale,
 
 		MergeQueueRequired: in.MergeQueueRequired,
 		MergeQueue:         newSessionPRMergeQueueEntry(in.MergeQueue),
@@ -3943,9 +3959,11 @@ type CompactConversationResponse struct {
 
 // ConversationTurnResponse is one request and the work that followed it.
 type ConversationTurnResponse struct {
-	ID             string `json:"id"`
-	State          string `json:"state" enum:"queued,running,completed,recovered,interrupted,failed,cancelled"`
-	ProviderTurnID string `json:"providerTurnId,omitempty"`
+	SnapshotCoverage string `json:"snapshotCoverage,omitempty" enum:"captured,unavailable,not_applicable,unknown"`
+	SnapshotReason   string `json:"snapshotReason,omitempty"`
+	ID               string `json:"id"`
+	State            string `json:"state" enum:"queued,running,completed,recovered,interrupted,failed,cancelled"`
+	ProviderTurnID   string `json:"providerTurnId,omitempty"`
 	// RetryOfTurnID is the failed source whose durable prompt created this turn.
 	RetryOfTurnID string `json:"retryOfTurnId,omitempty"`
 	// HasRetryAttempt remains true when the attempt is outside the active branch.

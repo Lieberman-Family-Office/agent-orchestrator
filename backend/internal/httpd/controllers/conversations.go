@@ -1313,7 +1313,11 @@ func writeConversationError(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func writeConversationErrorWithCode(w http.ResponseWriter, r *http.Request, err error, fallbackCode, fallbackMessage string) {
+	var split *chatsvc.RollbackSplit
 	switch {
+	case errors.As(err, &split):
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "CHAT_ROLLBACK_RECONCILE", split.Error(), map[string]any{"files": split.Files, "provider": split.Provider, "database": split.Database})
+
 	case errors.Is(err, chatsvc.ErrSteerDeliveryUncertain):
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict",
 			"CHAT_STEER_UNCERTAIN", "The answer delivery outcome is not proven; retry the identical answer to recover it", nil)
@@ -1397,6 +1401,9 @@ func writeConversationErrorWithCode(w http.ResponseWriter, r *http.Request, err 
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict",
 			"CHAT_TURN_RUNNING",
 			"stop the agent before rolling back: it is in the middle of a turn", nil)
+
+	case errors.Is(err, chatsvc.ErrSnapshotRequired):
+		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict", "CHAT_SNAPSHOT_REQUIRED", err.Error(), nil)
 
 	case errors.Is(err, chatsvc.ErrTurnNotRollbackable):
 		envelope.WriteAPIError(w, r, http.StatusConflict, "conflict",
@@ -1549,22 +1556,24 @@ func conversationSnapshotResponse(s chatsvc.Snapshot) ConversationSnapshotRespon
 
 	for _, turn := range s.Turns {
 		out.Turns = append(out.Turns, ConversationTurnResponse{
-			ID:              turn.ID,
-			State:           string(turn.State),
-			ProviderTurnID:  turn.ProviderTurnID,
-			RetryOfTurnID:   turn.RetryOfTurnID,
-			HasRetryAttempt: turn.HasRetryAttempt,
-			HasHumanPrompt:  turn.HasHumanPrompt,
-			ErrorMessage:    turn.ErrorMessage,
-			FailureCode:     string(turn.FailureCode),
-			UsageLimit:      usageLimitPayload(turn.UsageLimit),
-			RequestedAt:     turn.RequestedAt.UTC().Format(time.RFC3339),
-			StartedAt:       optionalTimestamp(turn.StartedAt),
-			CompletedAt:     optionalTimestamp(turn.CompletedAt),
-			Diff:            turnDiffPayload(turn.Diff),
-			Artifacts:       turnArtifactsPayload(turn.Artifacts),
-			Plan:            turnPlanPayload(turn.Plan),
-			RolledBack:      turn.RolledBackAt != nil,
+			ID:               turn.ID,
+			State:            string(turn.State),
+			ProviderTurnID:   turn.ProviderTurnID,
+			SnapshotCoverage: turn.SnapshotCoverage,
+			SnapshotReason:   turn.SnapshotReason,
+			RetryOfTurnID:    turn.RetryOfTurnID,
+			HasRetryAttempt:  turn.HasRetryAttempt,
+			HasHumanPrompt:   turn.HasHumanPrompt,
+			ErrorMessage:     turn.ErrorMessage,
+			FailureCode:      string(turn.FailureCode),
+			UsageLimit:       usageLimitPayload(turn.UsageLimit),
+			RequestedAt:      turn.RequestedAt.UTC().Format(time.RFC3339),
+			StartedAt:        optionalTimestamp(turn.StartedAt),
+			CompletedAt:      optionalTimestamp(turn.CompletedAt),
+			Diff:             turnDiffPayload(turn.Diff),
+			Artifacts:        turnArtifactsPayload(turn.Artifacts),
+			Plan:             turnPlanPayload(turn.Plan),
+			RolledBack:       turn.RolledBackAt != nil,
 		})
 	}
 

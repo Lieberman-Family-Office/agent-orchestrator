@@ -51,6 +51,13 @@ func (s *Store) WriteSCMObservation(ctx context.Context, pr domain.PullRequest, 
 	return s.writePR(ctx, pr, checks, reviews, threads, comments, reviewMode, false)
 }
 
+// SetPREvidenceStale changes only refresh health, not the last known provider facts.
+func (s *Store) SetPREvidenceStale(ctx context.Context, prURL string, stale bool) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.qw.SetPREvidenceStale(ctx, gen.SetPREvidenceStaleParams{URL: prURL, Stale: stale})
+}
+
 // MarkPRMerged records the authoritative success returned by the provider's
 // merge endpoint without replacing concurrently refreshed CI or review facts.
 // The pr_cdc_update trigger emits the corresponding pr_updated event.
@@ -902,6 +909,7 @@ func prRowFromGen(p gen.PR) domain.PullRequest {
 		CIObservedAt:             timeFromNull(p.CIObservedAt),
 		ReviewObservedAt:         timeFromNull(p.ReviewObservedAt),
 		ReviewPartial:            p.ReviewPartial,
+		EvidenceStale:            p.EvidenceStale,
 		AutoInjectCI:             p.AutoInjectCI,
 		MergeQueueRequired:       p.MergeQueueRequired,
 		MergeQueue:               decodeMergeQueueEntry(p.MergeQueueEntry),

@@ -1358,6 +1358,10 @@ WHERE id = sqlc.arg(id)
   AND state = 'queued'
   AND promotion_started_at IS NOT NULL;
 
+-- name: RecordSnapshotCoverage :execrows
+UPDATE conversation_turns SET snapshot_coverage = ?, snapshot_reason = ?
+WHERE conversation_id = ? AND id IN (sqlc.slice('turn_ids'));
+
 -- Remember the exact combined input so native history replay can identify it
 -- without replacing the separate AO transcript messages.
 -- name: SetConversationProviderInputText :execrows

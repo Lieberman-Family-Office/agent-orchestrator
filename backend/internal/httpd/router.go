@@ -31,6 +31,7 @@ import (
 // callback that requests a graceful shutdown.
 type ControlDeps struct {
 	RequestShutdown      func()
+	PrepareReplacement   func() error
 	RequestAgentShutdown func(appRunID string) bool
 	// IPv6Loopback reports that the daemon also serves [::1] at its port; the
 	// health probes carry it as ipv6Loopback.
@@ -166,6 +167,9 @@ func mountControl(r chi.Router, deps ControlDeps) {
 				envelope.WriteAPIError(w, req, http.StatusConflict, "conflict", "DAEMON_OWNER_CHANGED", "This desktop no longer owns the daemon", nil)
 				return
 			}
+		} else if deps.PrepareReplacement != nil && deps.PrepareReplacement() != nil {
+			envelope.WriteAPIError(w, req, http.StatusConflict, "conflict", "SHUTDOWN_UNAVAILABLE", "Cannot prepare daemon replacement", nil)
+			return
 		}
 		envelope.WriteJSON(w, http.StatusAccepted, map[string]any{
 			"status":  "shutting_down",

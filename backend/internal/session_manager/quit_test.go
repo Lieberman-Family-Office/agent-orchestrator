@@ -2,10 +2,76 @@ package sessionmanager
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
+
+type quitReviewer struct{ ReviewerTerminator }
+
+func (quitReviewer) TeardownReviewerTerminal(context.Context, domain.SessionID) error {
+	return context.DeadlineExceeded
+}
+
+func TestFullQuitResourceOutcomes(t *testing.T) {
+	m, store, _, _ := newManager()
+	store.sessions["worker"] = domain.SessionRecord{ID: "worker", ProjectID: "mer", Activity: domain.Activity{State: domain.ActivityIdle}, Metadata: domain.SessionMetadata{RuntimeHandleID: "fixture", RuntimeLaunchID: "launch"}}
+	m.SetShellTerminalCloser(&fakeShellTerminalCloser{err: errors.New("fixture failure")})
+	m.SetReviewerTerminator(quitReviewer{})
+	outcomes := map[string]string{}
+	_ = m.StopAgentsForQuitObserved(context.Background(), func(kind, id, state string) { outcomes[kind+"/"+id] = state })
+	want := map[string]string{"agent/worker": "confirmed_stopped", "shells/worker": "failed", "reviewer/worker": "unverified"}
+	if !reflect.DeepEqual(outcomes, want) {
+		t.Fatalf("resource outcomes = %v, want %v", outcomes, want)
+	}
+}
+
+type blockedQuitReviewer struct {
+	ReviewerTerminator
+	entered, release chan struct{}
+}
+
+func (r blockedQuitReviewer) TeardownReviewerTerminal(context.Context, domain.SessionID) error {
+	close(r.entered)
+	<-r.release
+	return nil
+}
+
+func TestQuitReviewerCannotDelayFinalControllerPass(t *testing.T) {
+	m, store, _, _ := newManager()
+	store.sessions["worker"] = domain.SessionRecord{ID: "worker", Activity: domain.Activity{State: domain.ActivityExited}}
+	r := blockedQuitReviewer{entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(r.release)
+	m.SetReviewerTerminator(r)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	outcome := ""
+	go func() {
+		done <- m.StopAgentsForQuitObserved(ctx, func(kind, id, status string) {
+			if kind == "reviewer" && id == "worker" {
+				outcome = status
+			}
+		})
+	}()
+	select {
+	case <-r.entered:
+	case <-time.After(time.Second):
+		t.Fatal("reviewer teardown never started")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || outcome != "unverified" {
+			t.Fatalf("err=%v reviewer=%q", err, outcome)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first pass waited for a non-cancellable reviewer after cancellation")
+	}
+}
 
 func TestStopAgentsForQuitPreservesResumableSession(t *testing.T) {
 	for _, state := range []domain.ActivityState{domain.ActivityIdle, domain.ActivityExited} {

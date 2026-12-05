@@ -147,14 +147,14 @@ func TestSummarizeChecksIsAlwaysAListAndCapped(t *testing.T) {
 func TestSummarizeReviewKeepsSubmittedReviewsForAFinishedPR(t *testing.T) {
 	submitted := time.Date(2026, 10, 20, 9, 0, 0, 0, time.UTC)
 	reviews := []domain.PullRequestReview{
-		{ID: "r1", Author: "amy", State: domain.ReviewApproved, SubmittedAt: submitted},
-		{ID: "r2", Author: "bob", State: domain.ReviewChangesRequest, Body: "needs a test", SubmittedAt: submitted.Add(-time.Hour)},
+		{ID: "r1", Author: "amy", TargetSHA: "head", State: domain.ReviewApproved, SubmittedAt: submitted},
+		{ID: "r2", Author: "bob", TargetSHA: "head", State: domain.ReviewChangesRequest, Body: "needs a test", SubmittedAt: submitted.Add(-time.Hour)},
 	}
 	comments := []domain.PullRequestComment{{ID: "c1", Author: "bob", File: "a.go", Body: "unresolved note"}}
 
 	for name, pr := range map[string]domain.PullRequest{
-		"merged": {URL: "u", Number: 1, Merged: true, Review: domain.ReviewApproved},
-		"closed": {URL: "u", Number: 1, Closed: true, Review: domain.ReviewApproved},
+		"merged": {URL: "u", Number: 1, HeadSHA: "head", Merged: true, Review: domain.ReviewApproved},
+		"closed": {URL: "u", Number: 1, HeadSHA: "head", Closed: true, Review: domain.ReviewApproved},
 	} {
 		got := summarizeReview(pr, comments, reviews, nil, true)
 		if len(got.Reviews) != 2 || got.Reviews[0].Reviewer != "amy" || got.Reviews[0].Verdict != domain.ReviewApproved || got.Reviews[1].Reviewer != "bob" {
@@ -165,9 +165,26 @@ func TestSummarizeReviewKeepsSubmittedReviewsForAFinishedPR(t *testing.T) {
 		}
 	}
 
-	open := summarizeReview(domain.PullRequest{URL: "u", Number: 1}, comments, reviews, nil, true)
+	open := summarizeReview(domain.PullRequest{URL: "u", Number: 1, HeadSHA: "head"}, comments, reviews, nil, true)
 	if len(open.Reviews) != 2 || len(open.UnresolvedBy) == 0 {
 		t.Fatalf("open PR: reviews = %+v, unresolved = %+v, want both", open.Reviews, open.UnresolvedBy)
+	}
+}
+
+func TestSummaryVerdictsRequireMatchingHead(t *testing.T) {
+	reviews := []domain.PullRequestReview{
+		{ID: "1", Author: "amy", TargetSHA: "BB", State: domain.ReviewChangesRequest, URL: "current"},
+		{ID: "2", Author: "amy", TargetSHA: "aa", State: domain.ReviewApproved},
+		{ID: "3", Author: "bob", TargetSHA: "aa", State: domain.ReviewChangesRequest},
+		{ID: "4", Author: "cam", State: domain.ReviewApproved},
+	}
+	got := summarizeReview(domain.PullRequest{HeadSHA: "bb"}, nil, reviews, nil, false)
+	if len(got.Reviews) != 1 || got.Reviews[0].Verdict != domain.ReviewChangesRequest || len(got.UnresolvedBy) != 1 || got.UnresolvedBy[0].ReviewURL != "current" {
+		t.Fatalf("reviews on head bb: %+v", got)
+	}
+	got = summarizeReview(domain.PullRequest{}, nil, reviews, nil, false)
+	if len(got.Reviews) != 0 || len(got.UnresolvedBy) != 0 {
+		t.Fatalf("reviews with no known head: %+v", got)
 	}
 }
 

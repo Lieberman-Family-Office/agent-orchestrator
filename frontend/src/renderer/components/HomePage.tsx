@@ -2,7 +2,8 @@ import type { ProjectSource } from "@aoagents/product-ui";
 import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Cloud, Folder, Folders, FolderOpen, GitFork, MessageSquarePlus, Star } from "@/components/app-icons";
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useAgentReadinessQuery } from "../hooks/useAgentReadinessQuery";
 import { useCloudGate } from "../hooks/useCloudGate";
 import { useSystemRequirementsGate } from "../hooks/useSystemRequirementsGate";
 import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
@@ -150,6 +151,29 @@ export function HomePage() {
 	);
 }
 
+function AgentSetupReminder() {
+	const { t } = useTranslation();
+	const skipped = useUiStore((state) => state.agentSetupSkipped);
+	const clear = useUiStore((state) => state.setAgentSetupSkipped);
+	const openSettings = useUiStore((state) => state.openGlobalSettings);
+	const readiness = useAgentReadinessQuery(skipped);
+	const agents = readiness.isSuccess ? readiness.data?.agents : undefined;
+	const ready = agents?.some((agent) => agent.effectiveReadiness === "ready"
+		&& agent.installation.freshness === "fresh" && agent.authentication.freshness === "fresh");
+	useEffect(() => { if (skipped && ready) clear(false); }, [clear, ready, skipped]);
+	if (!skipped || !agents?.every((agent) => agent.effectiveReadiness === "not_ready"
+		&& agent.installation.freshness === "fresh"
+		&& (agent.installation.state === "not_installed" || agent.authentication.freshness === "fresh"))) return null;
+	return (
+		<div className="flex flex-wrap items-center gap-2 text-sm">
+			<Button variant="link" role="link" onClick={() => openSettings("harness", { harnessView: "local" })}>
+				{t("home.finishAgentSetup")}
+			</Button>
+			<Button variant="quiet" size="sm" onClick={() => clear(false)}>{t("home.dismissSetupReminder")}</Button>
+		</div>
+	);
+}
+
 function HomePageContent() {
 	const fadeRef = useEdgeFadeRef<HTMLDivElement>();
 	const navigate = useNavigate();
@@ -252,6 +276,8 @@ function HomePageContent() {
 								/>
 							)}
 						</div>
+
+						<AgentSetupReminder />
 
 						{/* Same section as the grid so the gap matches the grid's gap-3. */}
 						{recentProjects.length > 0 && (

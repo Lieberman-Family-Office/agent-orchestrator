@@ -16,6 +16,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/shutdownreceipt"
 )
 
 // ErrNoController reports a command for a session with no live Chat controller.
@@ -1416,6 +1417,14 @@ func (s *Service) HasLiveChatController(sessionID domain.SessionID) bool {
 	return controller != nil && controller.State() != ports.ChatControllerStopped
 }
 
+// HasLiveChatGeneration verifies that the selected launch still owns the live controller.
+func (s *Service) HasLiveChatGeneration(id domain.SessionID, generation string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c := s.controllers[id]
+	return c != nil && c.Generation() == generation && c.State() != ports.ChatControllerStopped
+}
+
 // HasLiveControllerForOwner is the typed-owner form used by reviewer chats.
 func (s *Service) HasLiveControllerForOwner(owner domain.ConversationOwner) bool {
 	controller, err := s.ControllerForOwner(owner)
@@ -2041,27 +2050,45 @@ func (s *Service) StopForOwner(ctx context.Context, owner domain.ConversationOwn
 
 // TerminateAll stops every owned provider on explicit desktop quit.
 func (s *Service) TerminateAll(ctx context.Context) error {
-	if s.sides != nil {
-		s.sides.stopAll()
-	}
+	return s.TerminateAllObserved(ctx, func(string, string, string) {})
+}
+
+// ShutdownOwners lists conversation owners with a registered controller.
+func (s *Service) ShutdownOwners() []domain.ConversationOwner {
 	s.mu.RLock()
 	owners := make([]domain.ConversationOwner, 0, len(s.ownerControllers))
 	for owner := range s.ownerControllers {
 		owners = append(owners, owner)
 	}
 	s.mu.RUnlock()
+	return owners
+}
+
+// TerminateAllObserved tears down side chats and stops owned providers for quit, reporting teardown outcomes.
+func (s *Service) TerminateAllObserved(ctx context.Context, report func(string, string, string)) error {
+	ctx = shutdownreceipt.WithObserver(ctx, report)
+	var sideErr error
+	if s.sides != nil {
+		if runID := s.sides.launchID(); runID != "" {
+			sideErr = s.RetireSideChatLaunch(ctx, runID)
+		}
+		s.sides.stopAllObserved(report)
+	}
+	owners := s.ShutdownOwners()
 	errs := make(chan error, len(owners))
 	var workers sync.WaitGroup
 	for _, owner := range owners {
 		workers.Go(func() {
-			if err := s.StopForOwner(ctx, owner); err != nil {
+			err := s.StopForOwner(ctx, owner)
+			report("provider:"+string(owner.Kind), owner.ID, shutdownreceipt.Outcome(err))
+			if err != nil {
 				errs <- fmt.Errorf("stop chat owner %s/%s: %w", owner.Kind, owner.ID, err)
 			}
 		})
 	}
 	workers.Wait()
 	close(errs)
-	var failures []error
+	failures := []error{sideErr}
 	for err := range errs {
 		failures = append(failures, err)
 	}
@@ -2070,8 +2097,13 @@ func (s *Service) TerminateAll(ctx context.Context) error {
 
 // StopAll detaches every controller for daemon replacement.
 func (s *Service) StopAll(ctx context.Context) {
+	s.StopAllObserved(ctx, func(string, string, string) {})
+}
+
+// StopAllObserved detaches controllers for daemon replacement and reports observed side chat and provider outcomes.
+func (s *Service) StopAllObserved(ctx context.Context, report func(string, string, string)) {
 	if s.sides != nil {
-		s.sides.stopAll()
+		s.sides.stopAllObserved(report)
 	}
 	s.mu.Lock()
 	type shutdownTarget struct {
@@ -2095,6 +2127,7 @@ func (s *Service) StopAll(ctx context.Context) {
 		// wait only until the original deadline — never past ShutdownTimeout.
 		if !gate.tryLock() {
 			if err := gate.lock(ctx); err != nil {
+				report("provider:"+string(target.owner.Kind), target.owner.ID, shutdownreceipt.Unverified)
 				s.log.Error("failed to lock chat controller gate during shutdown", "session", target.id, "error", err)
 				continue
 			}
@@ -2106,9 +2139,16 @@ func (s *Service) StopAll(ctx context.Context) {
 			gate.unlock()
 			continue
 		}
-		if err := target.controller.Close(ctx); err != nil {
+		err := target.controller.Close(ctx)
+		status := shutdownreceipt.Outcome(err)
+		if err != nil {
 			s.log.Error("failed to close chat controller", "session", target.id, "error", err)
+		} else if target.controller.retainedProvider() {
+			status = shutdownreceipt.Preserved
+		} else if p, ok := target.controller.conv.(ports.ChatProviderPreserver); ok && p.PreservesProviderOnClose() {
+			status = shutdownreceipt.Unverified
 		}
+		report("provider:"+string(target.owner.Kind), target.owner.ID, status)
 		select {
 		case <-target.controller.stopped:
 			s.mu.Lock()

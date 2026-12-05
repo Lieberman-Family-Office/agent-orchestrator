@@ -300,6 +300,7 @@ func summarizePR(pr domain.PullRequest, checks []domain.PullRequestCheck, review
 		ObservedAt:       pr.ObservedAt,
 		CIObservedAt:     pr.CIObservedAt,
 		ReviewObservedAt: pr.ReviewObservedAt,
+		EvidenceStale:    pr.EvidenceStale,
 
 		MergeQueueRequired: pr.MergeQueueRequired,
 		MergeQueue:         summarizeMergeQueue(pr),
@@ -413,6 +414,15 @@ func summarizeReview(pr domain.PullRequest, comments []domain.PullRequestComment
 		unresolvedThreadCount = &count
 	}
 	out := PRReviewSummary{Decision: reviewOrNone(pr.Review), UnresolvedThreadCount: unresolvedThreadCount}
+	// A verdict on a different or unspecified commit is not evidence for this head.
+	// Filter before selecting the latest review so history cannot shadow a match.
+	headReviews := make([]domain.PullRequestReview, 0, len(reviews))
+	for _, review := range reviews {
+		if pr.HeadSHA != "" && strings.EqualFold(pr.HeadSHA, review.TargetSHA) {
+			headReviews = append(headReviews, review)
+		}
+	}
+	reviews = headReviews
 	// Reviews carries every reviewer's latest submitted review, including
 	// non-decisive COMMENTED reviews normalized as ReviewNone. A finished PR
 	// keeps them (who approved is part of its record); the unresolved-comment

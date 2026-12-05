@@ -108,7 +108,7 @@ func (c *Controller) restoreFiles(ctx context.Context, turnID, planID string) (f
 		return filesnapshot.Restore{}, fmt.Errorf("save files before restoring %s: %w", turnID, err)
 	}
 	if err := restore.Apply(ctx); err != nil {
-		return filesnapshot.Restore{}, c.undoFileRestore(ctx, restore, fmt.Errorf("restore files for %s: %w", turnID, err))
+		return filesnapshot.Restore{}, c.undoFileRestore(ctx, restore, "not_requested", fmt.Errorf("restore files for %s: %w", turnID, err))
 	}
 	return restore, nil
 }
@@ -144,9 +144,9 @@ func planFileRestore(ctx context.Context, workspace string, session domain.Sessi
 // snapshotFiles records the worktree before turns reach the provider, so rolling
 // one back can also put its files back, and a fork of an older turn can start
 // from them. Only a session whose agent can roll back, or whose forks can start
-// from an older turn, gets one; other turns never wait for it. A failure never
-// holds the turn: it only means that turn's files can't be restored or forked.
-func (c *Controller) snapshotFiles(ctx context.Context, turnIDs []string) {
+// from an older turn, gets one. Dispatch records this observation and applies
+// the project's policy before sending any input.
+func (c *Controller) snapshotFiles(ctx context.Context, turnIDs []string) (string, string) {
 	_, rollsBack := c.conv.(ports.ChatRollbacker)
 	forForks := forkSnapshots.Load() && forksOlderTurns(c.harness) && c.reviewID == ""
 	// The session's artifacts are kept alongside the files, not after them, so
@@ -160,8 +160,11 @@ func (c *Controller) snapshotFiles(ctx context.Context, turnIDs []string) {
 		}(ctx, c.sessionID, turnIDs)
 	}
 	defer artifacts.Wait()
-	if (!rollsBack && !forForks) || c.workspacePath == "" || c.reviewID != "" {
-		return
+	if (!rollsBack && !forForks) || c.reviewID != "" {
+		return "not_applicable", "unsupported"
+	}
+	if c.workspacePath == "" {
+		return "unavailable", "no_workspace"
 	}
 	refs := make([]string, len(turnIDs))
 	for i, turnID := range turnIDs {
@@ -177,21 +180,54 @@ func (c *Controller) snapshotFiles(ctx context.Context, turnIDs []string) {
 		case errors.Is(err, filesnapshot.ErrTooLarge):
 			level = slog.LevelInfo
 		}
-		c.log.Log(ctx, level, "chat file snapshot failed; rolling this turn back will not restore files",
-			"session", c.sessionID, "turn", turnIDs[0], "error", err)
+		reason := captureFailureReason(captureCtx, err)
+		c.log.Log(ctx, level, "chat file snapshot unavailable", "session", c.sessionID, "turn", turnIDs[0], "reason", reason)
+		return "unavailable", reason
+	}
+	return "captured", ""
+}
+
+// ErrSnapshotRequired indicates that dispatch was blocked because a required file snapshot was unavailable.
+var ErrSnapshotRequired = errors.New("project requires a file snapshot before dispatch")
+
+func captureFailureReason(ctx context.Context, err error) string {
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, filesnapshot.ErrTooLarge):
+		return "too_large"
+	case errors.Is(err, filesnapshot.ErrNotRepository):
+		return "not_repository"
+	case errors.Is(err, filesnapshot.ErrNestedRepository):
+		return "nested_repository"
+	default:
+		return "capture_failed"
 	}
 }
 
+// RollbackSplit identifies each participant's last confirmed state, not a retry instruction.
+type RollbackSplit struct {
+	Files, Provider, Database string
+	Cause                     error
+}
+
+func (e *RollbackSplit) Error() string {
+	return fmt.Sprintf("Rollback needs reconciliation: files %s, provider %s, AO history %s. Do not repeat the rollback.", e.Files, e.Provider, e.Database)
+}
+func (e *RollbackSplit) Unwrap() error { return e.Cause }
+
 // undoFileRestore puts back files a rollback restored before the step that
 // failed, and returns that failure.
-func (c *Controller) undoFileRestore(ctx context.Context, restore filesnapshot.Restore, cause error) error {
-	if len(restore.Changes) == 0 {
-		return cause
+func (c *Controller) undoFileRestore(ctx context.Context, restore filesnapshot.Restore, provider string, cause error) error {
+	if len(restore.Changes) != 0 {
+		if err := restore.Undo(context.WithoutCancel(ctx)); err != nil {
+			c.log.Error("chat rollback: files were restored but could not be put back after a failure",
+				"session", c.sessionID, "error", err, "cause", cause)
+			return &RollbackSplit{Files: "unconfirmed", Provider: provider, Database: "unchanged", Cause: errors.Join(cause, err)}
+		}
 	}
-	if err := restore.Undo(context.WithoutCancel(ctx)); err != nil {
-		c.log.Error("chat rollback: files were restored but could not be put back after a failure",
-			"session", c.sessionID, "error", err, "cause", cause)
-		return errors.Join(cause, fmt.Errorf("put restored files back: %w", err))
+	if provider == "unconfirmed" {
+		return &RollbackSplit{Files: "unchanged", Provider: provider, Database: "unchanged", Cause: cause}
 	}
 	return cause
 }

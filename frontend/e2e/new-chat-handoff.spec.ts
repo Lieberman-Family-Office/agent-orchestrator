@@ -44,6 +44,40 @@ async function setup(page: Page, { existingSession = false } = {}) {
 	});
 }
 
+test("renderer: finish skipped agent setup before explicitly sending a disposable first task @T0", async ({ page }) => {
+	await setup(page);
+	// A new browser context with only the preference written by a confirmed skip.
+	await page.addInitScript(() => {
+		if (sessionStorage.getItem("seeded")) return;
+		localStorage.setItem("ao.firstRun.agentSetupSkipped", "true");
+		sessionStorage.setItem("seeded", "true");
+	});
+	let ready = false;
+	let sends = 0;
+	page.on("request", (request) => {
+		if (new URL(request.url()).pathname === "/api/v1/orchestrators/delegate" && request.method() === "POST") sends++;
+	});
+	await page.route("**/api/v1/agents/readiness**", (route) => route.fulfill({ json: {
+		agents: [agentReadiness("codex", "Codex", { authentication: ready ? "authorized" : "unauthorized" })],
+	} }));
+	await page.goto("/#/");
+	await page.getByRole("link", { name: "Finish agent setup" }).click();
+	await expect(page.getByRole("textbox", { name: "Search harnesses" })).toBeVisible();
+	// The disposable daemon fixture now reports a completed sign-in; no real account or login shell is used.
+	ready = true;
+	await page.keyboard.press("Escape");
+	await page.reload();
+	await expect(page.getByRole("button", { name: "Open a local folder" })).toBeVisible();
+	await expect.poll(() => page.evaluate(() => localStorage.getItem("ao.firstRun.agentSetupSkipped"))).toBeNull();
+	expect(sends).toBe(0);
+	await page.goto(`/#/new?project=${projectId}`);
+	const prompt = page.getByRole("combobox", { name: "Message the agent" });
+	await prompt.fill("Hand this over");
+	await prompt.press("Enter");
+	await expect(page).toHaveURL(/sessions\/handoff-w1/);
+	expect(sends).toBe(1);
+});
+
 test("renderer: the first send from the new chat page never blanks the composer @T0", async ({ page }) => {
 	await setup(page);
 	await page.goto(`/#/new?project=${projectId}`);

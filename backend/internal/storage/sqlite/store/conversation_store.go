@@ -1447,6 +1447,11 @@ func (s *Store) appendUserMessage(
 		} else if err := q.InsertReviewConversationTurn(ctx, gen.InsertReviewConversationTurnParams{ID: turnID, ConversationID: conversationID, HandledBySessionID: session, HandledByReviewID: nullableString(reviewID), ControllerGeneration: generation, RetryOfTurnID: nullableString(retryOfTurnID), State: domain.TurnStateQueued, RequestedAt: now}); err != nil {
 			return fmt.Errorf("insert reviewer turn: %w", err)
 		}
+		if generation == "" && msg.SpawnOpeningPrompt && reviewID == "" {
+			if err := q.RecordSessionOpeningTurn(ctx, gen.RecordSessionOpeningTurnParams{SessionID: session, TurnID: turnID}); err != nil {
+				return fmt.Errorf("record queued opening task: %w", err)
+			}
+		}
 		if retryOfTurnID != "" && !autoResume {
 			if _, err := q.SetConversationTurnAutoResume(ctx, gen.SetConversationTurnAutoResumeParams{
 				ID: retryOfTurnID, ConversationID: conversationID,
@@ -1710,6 +1715,20 @@ func (s *Store) MarkTurnDispatching(ctx context.Context, turnID string) error {
 	}
 	if rows == 0 {
 		return fmt.Errorf("mark turn %s dispatching: %w", turnID, ErrTurnSettled)
+	}
+	return nil
+}
+
+// RecordSnapshotCoverage binds a single capture to all its turn IDs before dispatch.
+func (s *Store) RecordSnapshotCoverage(ctx context.Context, conversation string, ids []string, state, reason string) error {
+	q, unlock := s.conversationWriter(ctx)
+	defer unlock()
+	n, err := q.RecordSnapshotCoverage(ctx, gen.RecordSnapshotCoverageParams{ConversationID: conversation, TurnIds: ids, SnapshotCoverage: state, SnapshotReason: reason})
+	if err != nil {
+		return fmt.Errorf("record snapshot coverage: %w", err)
+	}
+	if n != int64(len(ids)) {
+		return domain.ErrNoConversationTurn
 	}
 	return nil
 }
@@ -5192,6 +5211,8 @@ func turnToDomain(row gen.ConversationTurn) domain.ConversationTurn {
 		BranchID:                      row.BranchID,
 		HandledBySessionID:            row.HandledBySessionID,
 		ProviderTurnID:                row.ProviderTurnID,
+		SnapshotCoverage:              row.SnapshotCoverage,
+		SnapshotReason:                row.SnapshotReason,
 		InterruptTargetProviderTurnID: row.InterruptTargetProviderTurnID,
 		InterruptDelivered:            row.InterruptDelivered,
 		State:                         row.State,

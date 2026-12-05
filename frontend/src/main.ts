@@ -142,6 +142,8 @@ import { OPEN_SESSION_DEEP_LINK_CHANNEL, normalizeSessionDeepLink } from "./shar
 import { createTrayController, type TrayController } from "./main/tray";
 import { createTrayLifecycle, isTrayEnabled } from "./main/tray-lifecycle";
 import { createDesktopQuitController, hideWindowsForQuit } from "./main/desktop-quit";
+import { previousQuit, quitPreview } from "./main/quit-evidence";
+import { trayCatalogs } from "./main/tray-catalog.generated";
 import { requestDesktopShutdown } from "./main/desktop-shutdown";
 import { createQuitConfirmController } from "./main/quit-confirm";
 import {
@@ -502,11 +504,18 @@ let preserveAgentsOnQuit = false;
 let agentQuitCleanupComplete = false;
 let agentQuitCleanupPromise: Promise<void> | null = null;
 let desktopAgentShutdownAccepted = false;
+let daemonOwnsSideRetirement = false;
 let createWindowPromise: Promise<void> | null = null;
 const desktopQuit = createDesktopQuitController({
 	platform: process.platform,
 	hasTray: () => trayController !== null && !browserQuitRequested,
-	isUpdateRestartRequested,
+	preserveAgents: () => preserveAgentsOnQuit || isUpdateRestartRequested(),
+	confirmAgentQuit,
+	quitCanceled: () => {
+		// Closing the last window on Windows/Linux requests a full quit. Restore
+		// the shell if the user cancels the preview after that window is gone.
+		if (process.platform !== "darwin" && !mainWindow && app.isReady()) focusMainWindow();
+	},
 	hasWindow: () => mainWindow !== null || createWindowPromise !== null,
 	closeWindow: () => {
 		if (mainWindow) mainWindow.close();
@@ -3094,6 +3103,32 @@ function scheduleDaemonAutoRestart(
 	}, plan.delayMs);
 }
 
+async function confirmAgentQuit(): Promise<boolean> {
+	// Startup handoffs can quit before the desktop has started a daemon.
+	if (!app.isReady() || daemonStatus.state === "stopped") return true;
+	const runFile = runFilePath();
+	const locale = runFile ? (await readUiSettings(path.dirname(runFile))).locale : DEFAULT_UI_SETTINGS.locale;
+	const t = trayCatalogs[locale];
+	let detail = t["usage.unavailable"];
+	const port = daemonStatus.state === "ready" ? daemonStatus.port : undefined;
+	if (keepDaemonAlive(process.env)) detail = t["pr.fact.none"];
+	else if (port && runFile) {
+		try {
+			const info = parseRunFile(await readFile(runFile, "utf8"));
+			if (info?.port === port && info.owner !== "app") detail = t["pr.fact.none"];
+			else if (info?.port === port && info.appRunId === appRunId) {
+				const res = await fetch(`http://127.0.0.1:${port}/api/v1/sessions`, { redirect: "error", signal: AbortSignal.timeout(3000) });
+				if (res.ok) detail = quitPreview(await res.json(), locale);
+			}
+		} catch { /* Unavailable is not an empty list. */ }
+	}
+	const { response } = await dialog.showMessageBox({
+		type: "warning", message: t["tray.quitPreview"], detail,
+		buttons: [t["confirm.cancel"], t["tray.quit"]], defaultId: 0, cancelId: 0,
+	});
+	return response === 1;
+}
+
 async function shutdownDaemonForDesktopQuit(): Promise<void> {
 	const accepted = await requestDesktopShutdown({
 		keepAlive: keepDaemonAlive(process.env),
@@ -3105,12 +3140,16 @@ async function shutdownDaemonForDesktopQuit(): Promise<void> {
 			if (!handshakePath) throw new Error("Daemon ownership record is unavailable");
 			return parseRunFile(await readFile(handshakePath, "utf8"));
 		},
-		requestShutdown: (port, body) => fetch(`http://127.0.0.1:${port}/shutdown`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify(body),
-			signal: AbortSignal.timeout(3000),
-		}),
+		requestShutdown: async (port, body) => {
+			const response = await fetch(`http://127.0.0.1:${port}/shutdown`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+				signal: AbortSignal.timeout(3000),
+			});
+			daemonOwnsSideRetirement = response.ok && body.stopAgents;
+			return response;
+		},
 	});
 	lifecycleLog("daemon_quit_shutdown", { accepted, daemonPid: daemonProcess?.pid ?? daemonStatus.pid ?? null, updateRestart: isUpdateRestartRequested() });
 	if (!accepted) return;
@@ -4981,7 +5020,7 @@ app.whenReady().then(async () => {
 	// when the daemon is already ready by the time the window exists. Windows
 	// keeps the old order until this path has been tried there.
 	const daemonStartsWithWindow = process.platform !== "win32";
-	if (daemonStartsWithWindow) void startDaemon();
+	const bootDaemon = daemonStartsWithWindow ? startDaemon() : undefined;
 	await createWindow();
 	if (browserQuitRequested) return;
 	// Not awaited: launch must not wait on this network fetch (up to 10 s). It
@@ -4997,7 +5036,12 @@ app.whenReady().then(async () => {
 				}))
 			.catch((err) => console.warn("desktop version floor check failed:", err));
 	}
-	if (!daemonStartsWithWindow) void startDaemon();
+	void (bootDaemon ?? startDaemon()).then(async (status) => {
+		// A ready daemon holds the data lock. Its predecessor cannot still be finalizing the receipt.
+		if (status.state !== "ready" || browserQuitRequested) return;
+		const detail = await previousQuit(desktopDataDir, initialUiSettings.locale);
+		if (detail && !browserQuitRequested) await dialog.showMessageBox({ type: "info", message: trayCatalogs[initialUiSettings.locale]["tray.quitReceipt"], detail });
+	}).catch(() => undefined);
 	initAutoUpdates();
 
 	// Windows/Linux: on first launch, the deep-link URL may arrive as a
@@ -5033,7 +5077,7 @@ setUpdateRestartFailureHandler(() => {
 
 let updateQuitDeadlineArmed = false;
 app.on("before-quit", (event) => {
-	if (desktopQuit.handleBeforeQuit(event)) return;
+	if (!agentQuitCleanupPromise && !agentQuitCleanupComplete && desktopQuit.handleBeforeQuit(event)) return;
 	if (chatDraftRisks.length > 0 && !chatDraftQuitConfirmed) {
 		event.preventDefault();
 		if (confirmUnsafeChatDraftLeave(
@@ -5087,6 +5131,8 @@ app.on("before-quit", (event) => {
 		event.preventDefault();
 		if (!browserQuitCleanupPromise) {
 			const retireSides = async () => {
+				// The accepted full shutdown owns side retirement and its receipt.
+				if (daemonOwnsSideRetirement) return;
 				if (daemonStatus.state !== "ready" || !daemonStatus.port) return;
 				try {
 					const response = await fetch(`http://127.0.0.1:${daemonStatus.port}/api/v1/side-chats/launch/retire`, {

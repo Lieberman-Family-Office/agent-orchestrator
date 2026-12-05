@@ -69,6 +69,11 @@ vi.mock("../../lib/bridge", () => ({
 			// The board and session actions subscribe to the open-orchestrator shortcut.
 			onShortcut: () => () => undefined,
 		},
+		appState: {
+			getFirstRunProjectPrompt: vi.fn(async () => "pending"),
+			markFirstRunProjectPromptSeen: vi.fn(async () => undefined),
+			getMigration: async () => ({ status: "declined" }),
+		},
 		clipboard: { writeText: clipboardWriteMock },
 		// CreateProjectFlow reads the cloud session (Local | Cloud gating);
 		// signed-out keeps these tests on the local-only flow.
@@ -91,6 +96,9 @@ vi.mock("@tanstack/react-router", async (importOriginal) => {
 	};
 });
 
+import { HomePage } from "../../components/HomePage";
+import { FirstRunOnboarding } from "../../components/onboarding/FirstRunOnboarding";
+import { agentReadinessQueryKey } from "../../hooks/useAgentReadinessQuery";
 import { SessionsBoard } from "../../components/SessionsBoard";
 import { GitHubSetupPanel } from "../../components/FirstRunSteps";
 import { workspaceQueryKey } from "../../hooks/useWorkspaceQuery";
@@ -229,6 +237,81 @@ beforeEach(() => {
 		provisioningProjectIds: new Set(),
 		restartingProjectIds: new Set(),
 		settingsModal: null,
+	});
+});
+
+describe("skipped agent setup on Home", () => {
+	const reminder = { name: "Finish agent setup" };
+	const snapshot = (effectiveReadiness = "not_ready", freshness = "fresh") => ({ agents: [{
+		id: "codex", label: "Codex", effectiveReadiness,
+		installation: { state: "installed", freshness },
+		authentication: { state: effectiveReadiness === "ready" ? "authorized" : "unauthorized", freshness },
+	}] });
+
+	beforeEach(() => {
+		window.localStorage.clear();
+		respondWith([], []);
+		const get = getMock.getMockImplementation()!;
+		getMock.mockImplementation(async (url: string) => url === "/api/v1/agents/readiness"
+			? { data: snapshot() } : get(url));
+		postMock.mockImplementation(async (url: string) => url === "/api/v1/agents/readiness/ensure"
+			? { data: snapshot() } : { data: {} });
+	});
+
+	async function confirmToolsSkip() {
+		window.localStorage.setItem("ao.firstRun.step", "tools");
+		const view = renderBoard(<><HomePage /><FirstRunOnboarding /></>);
+		await userEvent.click(await screen.findByRole("button", { name: "Skip setup" }));
+		const dialog = await screen.findByRole("dialog", { name: "Skip setup?" });
+		await userEvent.click(within(dialog).getByRole("button", { name: "Skip setup" }));
+		return view;
+	}
+
+	it("reminds after a confirmed Tools skip, opens local agent settings and remembers dismissal across remounts", async () => {
+		const first = await confirmToolsSkip();
+		expect(await screen.findByRole("link", reminder)).toBeVisible();
+		first.unmount();
+		const home = renderBoard(<HomePage />);
+		const link = await screen.findByRole("link", reminder);
+		expect(screen.getAllByRole("link", reminder)).toHaveLength(1);
+		postMock.mockClear();
+		await userEvent.click(link);
+		expect(useUiStore.getState().settingsModal).toMatchObject({ scope: "global", section: "harness", harnessView: "local" });
+		act(() => useUiStore.getState().closeSettings());
+		await userEvent.click(screen.getByRole("button", { name: "Dismiss setup reminder" }));
+		home.unmount();
+		renderBoard(<HomePage />);
+		await screen.findByText("Get started");
+		expect(screen.queryByRole("link", reminder)).toBeNull();
+		expect(postMock).not.toHaveBeenCalled();
+	});
+
+	it("does not interpret loading, checking or unknown readiness as zero, and clears on first ready agent", async () => {
+		(await confirmToolsSkip()).unmount();
+		const get = getMock.getMockImplementation()!;
+		getMock.mockImplementation((url: string) => url === "/api/v1/agents/readiness" ? new Promise(() => {}) : get(url));
+		const home = renderBoard(<HomePage />);
+		await screen.findByText("Get started");
+		expect(screen.queryByRole("link", reminder)).toBeNull();
+		for (const state of [snapshot("not_ready", "checking"), snapshot("unknown"), snapshot("ready", "stale")]) {
+			await act(async () => { lastQueryClient!.setQueryData(agentReadinessQueryKey, state); });
+			expect(screen.queryByRole("link", reminder)).toBeNull();
+		}
+		act(() => { lastQueryClient!.setQueryData(agentReadinessQueryKey, snapshot()); });
+		expect(await screen.findByRole("link", reminder)).toBeVisible();
+		act(() => { lastQueryClient!.setQueryData(agentReadinessQueryKey, snapshot("ready")); });
+		await waitFor(() => expect(screen.queryByRole("link", reminder)).toBeNull());
+		home.unmount();
+		getMock.mockImplementation(get);
+		renderBoard(<HomePage />);
+		await screen.findByText("Get started");
+		expect(screen.queryByRole("link", reminder)).toBeNull();
+	});
+
+	it("leaves a profile that never skipped unchanged", async () => {
+		renderBoard(<HomePage />);
+		await screen.findByText("Get started");
+		expect(screen.queryByRole("link", reminder)).toBeNull();
 	});
 });
 

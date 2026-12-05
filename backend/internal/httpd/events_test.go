@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -101,6 +102,65 @@ func TestEventsStreamSubscribesBeforeReplayAndDrainsBufferedLive(t *testing.T) {
 	}
 	if !src.sawSubscriptionOnReplay {
 		t.Fatal("replay started before live subscription was installed")
+	}
+}
+
+// Overflow while replay owns the writer, so the live queue cannot drain.
+// A reconnect must still recover the entire committed interval in order.
+type overflowSource struct {
+	live *fakeEventSubscriber
+	head int64
+}
+
+func (s *overflowSource) LatestSeq(context.Context) (int64, error) { return s.head, nil }
+func (s *overflowSource) EventsAfter(ctx context.Context, after int64, limit int) ([]cdc.Event, error) {
+	if s.head == 0 {
+		s.head = eventsLiveBuffer + 1
+		for seq := int64(1); seq <= s.head; seq++ {
+			s.live.publish(testCDCEvent(seq))
+		}
+		return nil, ctx.Err()
+	}
+	var events []cdc.Event
+	for seq := after + 1; seq <= s.head && len(events) < limit; seq++ {
+		events = append(events, testCDCEvent(seq))
+	}
+	return events, nil
+}
+
+func TestEventsStreamOverflowResubscribesFromLastCursor(t *testing.T) {
+	live := &fakeEventSubscriber{}
+	src := &overflowSource{live: live}
+	ts := httptest.NewServer(NewRouterWithControl(config.Config{}, discardLogger(), nil, APIDeps{CDC: src, Events: live}, ControlDeps{}))
+	defer ts.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	connect := func(cursor string) *http.Response {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events?after=latest", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cursor != "" {
+			req.Header.Set("Last-Event-ID", cursor)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+	first := connect("")
+	body, err := io.ReadAll(first.Body)
+	if err != nil || string(body) != "id: 0\nevent: cursor\ndata: {}\n\n" {
+		t.Fatalf("overflow did not close at cursor 0: bytes=%d err=%v", len(body), err)
+	}
+	second := connect("0")
+	defer second.Body.Close()
+	for i, id := range readSSEIDs(t, second.Body, eventsLiveBuffer+1) {
+		if id != strconv.Itoa(i+1) {
+			t.Fatalf("replay item %d has id %s", i, id)
+		}
 	}
 }
 

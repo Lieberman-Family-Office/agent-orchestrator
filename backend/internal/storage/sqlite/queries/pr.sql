@@ -71,9 +71,10 @@ ON CONFLICT (url) DO UPDATE SET
     -- fetch review threads passes a NULL review_observed_at, and must keep the
     -- stored pair untouched instead of manufacturing a complete-looking
     -- observation (NULL timestamp, stale certainty kept).
-    review_observed_at = COALESCE(excluded.review_observed_at, pr.review_observed_at),
+    review_observed_at = CASE WHEN pr.head_sha = excluded.head_sha
+        THEN COALESCE(excluded.review_observed_at, pr.review_observed_at) ELSE excluded.review_observed_at END,
     review_partial = CASE
-        WHEN excluded.review_observed_at IS NULL THEN pr.review_partial
+        WHEN excluded.review_observed_at IS NULL AND pr.head_sha = excluded.head_sha THEN pr.review_partial
         ELSE excluded.review_partial
     END,
     merge_queue_required = excluded.merge_queue_required,
@@ -111,6 +112,11 @@ ON CONFLICT (url) DO UPDATE SET
         WHEN excluded.review_observed_at IS NULL THEN pr.review_partial
         ELSE excluded.review_partial
     END;
+
+-- name: SetPREvidenceStale :exec
+UPDATE pr SET evidence_stale = sqlc.arg(stale)
+WHERE url = COALESCE((SELECT canonical_url FROM pr_url_alias WHERE alias_url = sqlc.arg(url)), sqlc.arg(url))
+  AND evidence_stale <> sqlc.arg(stale);
 
 -- name: GetPR :one
 SELECT * FROM pr WHERE url = ?;

@@ -316,6 +316,18 @@ jobs:
           test -x "$electron_binary"
           AO_MOBILE_CONTROL_ELECTRON="$electron_binary" xvfb-run -a go test -count=1 -run '^TestMobileControlOriginElectron$' ./internal/httpd
 
+      - name: Install product UI dependencies for the desktop boundary
+        working-directory: packages/product-ui
+        run: npm ci
+
+      - name: Verify first task after skipped setup in Electron and the real daemon
+        working-directory: backend
+        run: |
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+          export AO_E2E_ELECTRON_PATH="$(node -p "require('../frontend/node_modules/electron')")"
+          test -x "$AO_E2E_ELECTRON_PATH"
+          xvfb-run -a go test -tags desktopboundary -count=1 -timeout=6m -run '^TestSkippedSetupFirstTask$' -v ./e2e
+
   postcondition:
     if: contains(fromJSON(inputs.lanes), 'frontend')
     runs-on: ubuntu-latest

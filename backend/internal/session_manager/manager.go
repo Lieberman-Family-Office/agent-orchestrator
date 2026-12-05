@@ -4037,6 +4037,10 @@ func (m *Manager) ResumeAgentWithMode(ctx context.Context, id domain.SessionID) 
 // resumeAgentWithMode preserves strict native-history intent for automatic
 // retries, including update stops that have no stale-binary failure marker.
 func (m *Manager) resumeAgentWithMode(ctx context.Context, id domain.SessionID, requireNativeHistory bool) (result RestoreResult, err error) {
+	return m.resumeAgentGuarded(ctx, id, requireNativeHistory, nil)
+}
+
+func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, requireNativeHistory bool, selection *interruptedSelection) (result RestoreResult, err error) {
 	defer func() { m.logRelaunchFailure("resume agent", id, err) }()
 	if err := m.beginAgentResume(ctx, id); err != nil {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, err)
@@ -4058,6 +4062,14 @@ func (m *Manager) resumeAgentWithMode(ctx context.Context, id domain.SessionID, 
 	}
 	if !ok {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrNotFound)
+	}
+	if selection != nil {
+		if err := m.checkInterruptedSelection(ctx, rec, selection); err != nil {
+			return RestoreResult{}, err
+		}
+		if selection.already {
+			return RestoreResult{Session: rec}, nil
+		}
 	}
 	if rec.HibernatedAt != nil && m.persistentHostReconcileDone != nil {
 		select {
@@ -4091,7 +4103,7 @@ func (m *Manager) resumeAgentWithMode(ctx context.Context, id domain.SessionID, 
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrWorkspaceWriterStopUnproven)
 	}
 	if rec.ProvisionState == domain.SessionProvisionFailed {
-		result, handedOff, err := m.retryFailedChatSpawn(ctx, rec, releaseHarness)
+		result, handedOff, err := m.retryFailedChatSpawn(ctx, rec, releaseHarness, selection)
 		if handedOff {
 			releaseHarness = nil
 			resumeHandedOff = true

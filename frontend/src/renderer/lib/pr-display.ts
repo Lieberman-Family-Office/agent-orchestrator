@@ -119,6 +119,7 @@ function canonicalURL(rawUrl: string): string | undefined {
 export function sessionPRDisplaySummaries(
 	session: WorkspaceSession,
 	summaries: SessionPRSummary[] = [],
+	refreshFailed = false,
 ): SessionPRSummary[] {
 	// Key by canonical web URL so a GitHub PR #7 and a GitLab MR #7 (or any
 	// same-numbered PRs across providers/repos) both appear instead of one
@@ -142,7 +143,8 @@ export function sessionPRDisplaySummaries(
 		}
 	}
 	const summaryOnly = [...summariesByUrl.values()].filter((s) => !seen.has(canonicalKey(s.url, s.number)));
-	return [...fromFactsMap.values(), ...summaryOnly].sort(comparePRDisplaySummaries);
+	const prs = [...fromFactsMap.values(), ...summaryOnly].sort(comparePRDisplaySummaries);
+	return refreshFailed ? prs.map(pr => ({ ...pr, evidenceStale: true })) : prs;
 }
 
 /**
@@ -205,9 +207,6 @@ function sessionPRFactToSummary(session: WorkspaceSession, pr: PullRequestFacts)
 			conflictFiles: [],
 		},
 		updatedAt: pr.updatedAt,
-		observedAt: pr.updatedAt,
-		ciObservedAt: pr.updatedAt,
-		reviewObservedAt: pr.updatedAt,
 	};
 }
 
@@ -589,7 +588,7 @@ function ciCancelled(pr: SessionPRSummary): boolean {
  */
 export function prCanMerge(pr: SessionPRSummary, options: { noChecks?: boolean } = {}): boolean {
 	return (
-		pr.state === "open" &&
+		pr.state === "open" && !pr.evidenceStale &&
 		// A queued PR is already on its way; merging it again can only be refused.
 		!pr.mergeQueue &&
 		(pr.ci.state === "passing" || (pr.ci.state === "unknown" && options.noChecks === true)) &&

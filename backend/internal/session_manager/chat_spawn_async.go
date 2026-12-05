@@ -27,6 +27,7 @@ type asyncChatSpawn struct {
 	preparation       *taskPreparation
 	releaseHarness    func()
 	retry             bool
+	selection         *interruptedSelection
 }
 
 type asyncChatSpawnRun struct {
@@ -50,7 +51,13 @@ func (m *Manager) beginAsyncChatSpawn(ctx context.Context, in asyncChatSpawn) (d
 		m.discardClaimedTaskPreparation(cleanupCtx, in.preparation)
 		cancel()
 	}
-	rec, err := m.setProvisionState(ctx, id, domain.SessionProvisionProvisioning, "")
+	var rec domain.SessionRecord
+	var err error
+	if in.selection != nil {
+		rec, err = m.claimInterruptedStart(ctx, in.record)
+	} else {
+		rec, err = m.setProvisionState(ctx, id, domain.SessionProvisionProvisioning, "")
+	}
 	if err != nil {
 		rollback()
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCreate, err)
@@ -87,6 +94,9 @@ func (m *Manager) beginAsyncChatSpawn(ctx context.Context, in asyncChatSpawn) (d
 	m.asyncChatSpawns[id] = run
 	m.asyncChatSpawnsMu.Unlock()
 	m.runInBackground(func() {
+		if in.selection != nil {
+			defer close(in.selection.done)
+		}
 		if in.retry {
 			defer m.endAgentResume(id)
 		}
@@ -284,6 +294,7 @@ func (m *Manager) completeAsyncChatSpawn(ctx context.Context, in asyncChatSpawn)
 		// The opening prompt is already a queued turn; the drain below delivers
 		// it together with anything typed while this was starting.
 		promptQueued: true,
+		selection:    in.selection,
 	}); err != nil {
 		started(err)
 		m.failAsyncChatSpawn(ctx, id, err)
@@ -301,7 +312,12 @@ func (m *Manager) completeAsyncChatSpawn(ctx context.Context, in asyncChatSpawn)
 	m.logAsyncChatSpawnStage(id, "queue_drain", stageStarted)
 	taskName, cancelNaming = m.startTaskNaming(in.cfg, in.record, in.project.Config)
 	stageStarted = time.Now()
-	if _, err := m.setProvisionState(ctx, id, domain.SessionProvisionReady, ""); err != nil {
+	if in.selection != nil {
+		err = m.completeInterruptedStart(ctx, id, in.selection)
+	} else {
+		_, err = m.setProvisionState(ctx, id, domain.SessionProvisionReady, "")
+	}
+	if err != nil {
 		m.failAsyncChatSpawn(ctx, id, err)
 		return
 	}
@@ -439,11 +455,14 @@ func (m *Manager) failAsyncChatSpawn(ctx context.Context, id domain.SessionID, c
 
 // retryFailedChatSpawn reuses the published session and durable turn queue.
 // Queueing the opening brief again would send the user's task twice.
-func (m *Manager) retryFailedChatSpawn(ctx context.Context, rec domain.SessionRecord, releaseHarness func()) (RestoreResult, bool, error) {
+func (m *Manager) retryFailedChatSpawn(ctx context.Context, rec domain.SessionRecord, releaseHarness func(), selection *interruptedSelection) (RestoreResult, bool, error) {
 	if (rec.Kind != domain.KindWorker && rec.Kind != domain.KindOrchestrator) || domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeChat || m.chat == nil {
 		return RestoreResult{}, false, fmt.Errorf("retry start %s: %w", rec.ID, ports.ErrChatUnsupported)
 	}
-	if m.chat.HasLiveChatController(rec.ID) {
+	if selection != nil && m.chat.HasLiveChatController(rec.ID) {
+		return RestoreResult{}, false, ErrWorkspaceWriterStopUnproven
+	}
+	if selection == nil && m.chat.HasLiveChatController(rec.ID) {
 		if _, err := m.setProvisionState(ctx, rec.ID, domain.SessionProvisionProvisioning, ""); err != nil {
 			return RestoreResult{}, false, err
 		}
@@ -505,6 +524,9 @@ func (m *Manager) retryFailedChatSpawn(ctx context.Context, rec domain.SessionRe
 	if err != nil {
 		return RestoreResult{}, false, err
 	}
+	if selection != nil && len(project.Config.PostCreate) > 0 {
+		return RestoreResult{}, false, ErrInterruptedSetup
+	}
 	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, true)
 	if err != nil {
 		return RestoreResult{}, false, err
@@ -554,7 +576,7 @@ func (m *Manager) retryFailedChatSpawn(ctx context.Context, rec domain.SessionRe
 	retried, _, _, err := m.beginAsyncChatSpawn(ctx, asyncChatSpawn{
 		cfg: cfg, project: project, projectKind: projectKind,
 		record: rec, branch: branch, systemPrompt: systemPrompt, systemPromptFile: systemPromptFile,
-		retry: true, releaseHarness: releaseHarness,
+		retry: true, releaseHarness: releaseHarness, selection: selection,
 	})
 	if err != nil {
 		return RestoreResult{}, false, err

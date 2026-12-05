@@ -86,6 +86,8 @@ type Store interface {
 	MarkTurnDispatching(ctx context.Context, turnID string) error
 	MarkTurnInterruptDelivered(ctx context.Context, turnID string) error
 	HasAcceptedInterrupt(ctx context.Context, conversationID, providerTurnID string) (bool, error)
+	RecordSnapshotCoverage(ctx context.Context, conversation string, ids []string, state, reason string) error
+	GetProject(ctx context.Context, id string) (domain.ProjectRecord, bool, error)
 	RecordProviderInput(ctx context.Context, turnID, text string) error
 	BindTurnToProvider(ctx context.Context, turnID, providerTurnID string, now time.Time) error
 	SettleTurn(ctx context.Context, conversationID, providerTurnID string, state domain.TurnState, errMessage string, now time.Time) error
@@ -2331,7 +2333,23 @@ func (c *Controller) dispatch(
 		}
 	}
 
-	c.snapshotFiles(ctx, append([]string{turnID}, followers...))
+	ids := append([]string{turnID}, followers...)
+	coverage, reason := c.snapshotFiles(ctx, ids)
+	captureErr := c.store.RecordSnapshotCoverage(context.WithoutCancel(ctx), c.conversation.ID, ids, coverage, reason)
+	if captureErr == nil && coverage != "captured" && c.conversation.ProjectID != "" {
+		project, found, err := c.store.GetProject(ctx, string(c.conversation.ProjectID))
+		switch {
+		case err != nil:
+			captureErr = fmt.Errorf("read file snapshot policy: %w", err)
+		case !found:
+			captureErr = errors.New("project file snapshot policy unavailable")
+		case project.Config.RequireFileSnapshot:
+			captureErr = fmt.Errorf("%w: %s", ErrSnapshotRequired, reason)
+		}
+	}
+	if captureErr != nil {
+		return domain.ConversationTurn{}, errors.Join(captureErr, c.store.FailQueuedBatch(context.WithoutCancel(ctx), c.conversation.ID, ids, captureErr.Error(), c.now(), false))
+	}
 	// Before the provider has the prompt, so nothing the turn writes predates it.
 	c.captureArtifactBaseline(ctx, true)
 	c.mu.Lock()
@@ -3614,14 +3632,23 @@ func (c *Controller) Rollback(ctx context.Context, turnID, filePlanID string) (i
 	}
 
 	if err := rollbacker.Rollback(ctx, turn.ProviderTurnID); err != nil {
-		return 0, c.undoFileRestore(ctx, restore, classify(fmt.Errorf("roll back turn %s: %w", turnID, err)))
+		cause := classify(fmt.Errorf("roll back turn %s: %w", turnID, err))
+		provider := "unconfirmed"
+		if errors.Is(cause, ErrProviderRefused) {
+			provider = "refused"
+		}
+		return 0, c.undoFileRestore(ctx, restore, provider, cause)
 	}
 
 	discarded, err := c.store.RollbackTurns(ctx, c.conversation.ID, turnID, c.now())
 	if err != nil {
 		c.log.Error("chat rollback: provider discarded history but AO rows did not follow",
 			"session", c.sessionID, "turn", turnID, "error", err)
-		return 0, fmt.Errorf("record rollback of %s: %w", turnID, err)
+		files := "unchanged"
+		if len(restore.Changes) != 0 {
+			files = "restored"
+		}
+		return 0, &RollbackSplit{Files: files, Provider: "rolled_back", Database: "unconfirmed", Cause: err}
 	}
 	return discarded, nil
 }

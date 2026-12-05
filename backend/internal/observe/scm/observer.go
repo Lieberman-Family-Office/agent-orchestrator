@@ -97,6 +97,7 @@ type Store interface {
 	PRDetailsUpdatedAt(ctx context.Context, prURL string) (time.Time, bool, error)
 	WriteSCMObservation(ctx context.Context, pr domain.PullRequest, checks []domain.PullRequestCheck, reviews []domain.PullRequestReview, threads []domain.PullRequestReviewThread, comments []domain.PullRequestComment, reviewMode ports.ReviewWriteMode) error
 	RecordRepositoryRename(ctx context.Context, r domain.RepositoryRename) error
+	SetPREvidenceStale(ctx context.Context, prURL string, stale bool) error
 }
 
 // Lifecycle is the provider-neutral lifecycle notification sink.
@@ -561,7 +562,8 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		return err
 	}
 	forced := o.takeForcedReviews()
-	selection := o.selectRefreshCandidates(ctx, subjects, repoGuards, listedPRs, forced, forcedSessions, markRepoRefreshFailed, now)
+	failedEvidence := map[string]bool{}
+	selection := o.selectRefreshCandidates(ctx, subjects, repoGuards, listedPRs, forced, forcedSessions, markRepoRefreshFailed, failedEvidence, now)
 	// Item 2 — terminal-state reconciliation for GitHub: tracked open PRs
 	// not in the current state=open listing may have transitioned to
 	// merged/closed. Run a reconciliation pass that issues a full detail
@@ -681,10 +683,16 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		observations[key] = obs
 	}
 
+	// Capture missing full observations before refreshReviews can synthesize one
+	// from cached metadata and CI for a review-only update.
+	for key := range selection.candidateKeys {
+		obs, fetched := observations[key]
+		failedEvidence[key] = !fetched || obs.CI.Partial || obs.PR.DetailsPending
+	}
 	reviewModes := map[string]ports.ReviewWriteMode{}
 	localOnlyObservations := map[string]bool{}
 	reviewStale := map[string]bool{}
-	o.refreshReviews(ctx, subjects, observations, selection.subjectsByPR, forced, reviewModes, localOnlyObservations, reviewStale, now)
+	o.refreshReviews(ctx, subjects, observations, selection.subjectsByPR, forced, reviewModes, localOnlyObservations, reviewStale, failedEvidence, now)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -792,6 +800,20 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			// repo stays refresh-incomplete and the ETag/cursor stay pinned.
 			markRepoRefreshOK(selection.subjectsByPR[key].repo)
 			prRefreshOK[key] = !observations[key].PR.DetailsPending
+		}
+	}
+	for key, failed := range failedEvidence {
+		s := selection.subjectsByPR[key]
+		if s == nil || failed == s.known.EvidenceStale {
+			continue
+		}
+		// Only a full provider refresh whose facts were successfully processed
+		// can clear a previous failure. Cached or review-only reads cannot.
+		if !failed && !prRefreshOK[key] {
+			continue
+		}
+		if err := o.store.SetPREvidenceStale(ctx, s.known.URL, failed); err != nil {
+			return fmt.Errorf("persist PR refresh state: %w", err)
 		}
 	}
 	for key, ok := range prRefreshOK {
@@ -1544,7 +1566,7 @@ func (o *Observer) trackedPRRef(ctx context.Context, s *subject) ports.SCMPRRef 
 	return ref
 }
 
-func (o *Observer) selectRefreshCandidates(ctx context.Context, subjects map[string]*subject, guards map[string]repoGuardState, listedPRs, forced map[string]bool, forcedSessions map[domain.SessionID]bool, markRepoFailed func(ports.SCMRepo), now time.Time) refreshSelection {
+func (o *Observer) selectRefreshCandidates(ctx context.Context, subjects map[string]*subject, guards map[string]repoGuardState, listedPRs, forced map[string]bool, forcedSessions map[domain.SessionID]bool, markRepoFailed func(ports.SCMRepo), failedEvidence map[string]bool, now time.Time) refreshSelection {
 	selection := refreshSelection{
 		subjectsByPR:  map[string]*subject{},
 		commitETags:   map[string]pendingCacheString{},
@@ -1557,11 +1579,14 @@ func (o *Observer) selectRefreshCandidates(ctx context.Context, subjects map[str
 		key := keyForTrackedPR(s.known, s.repo)
 		selection.subjectsByPR[key] = s
 		// A forced session's terminal PRs stay terminal; only open ones can move.
-		candidate := missingLocalState(s.known) || forcedFor(forced, s.known) ||
+		candidate := s.known.EvidenceStale || missingLocalState(s.known) || forcedFor(forced, s.known) ||
 			(forcedSessions[s.session.ID] && !s.known.Merged && !s.known.Closed)
 		repoCursor := o.Cache.LastSyncCursor[prKey(s.repo, 0)]
 		hasCursor := !repoCursor.IsZero()
 		g := guards[prKey(s.repo, 0)]
+		if g.err != nil {
+			failedEvidence[key] = true
+		}
 		if g.err == nil && !g.result.NotModified {
 			// Incremental discovery: on polls after the first (hasCursor), only
 			// refresh MRs that appeared in the updated set. On the first poll
@@ -1584,6 +1609,7 @@ func (o *Observer) selectRefreshCandidates(ctx context.Context, subjects map[str
 			res, err := o.provider.CommitChecksGuard(ctx, s.repo, s.known.HeadSHA, prev)
 			o.logProviderRequest("commit_checks_guard", repoFullName(s.repo), started, err)
 			if err != nil {
+				failedEvidence[key] = true
 				o.logger.Error("scm observer: commit check-runs guard failed", "pr", s.known.URL, "sha", s.known.HeadSHA, "err", err)
 				if markRepoFailed != nil {
 					markRepoFailed(s.repo)
@@ -1719,6 +1745,8 @@ func (o *Observer) reconcileTerminalGitHubPRs(ctx context.Context, subjects map[
 		if selection.candidateKeys[key] {
 			continue
 		}
+		// Include missing or failed reconciliation results in the evidence check.
+		selection.candidateKeys[key] = true
 		refs = append(refs, pendingReconcile{
 			ref: o.trackedPRRef(ctx, s),
 			s:   s,
@@ -1797,13 +1825,6 @@ func (o *Observer) reconcileTerminalGitHubPRs(ctx context.Context, subjects map[
 			obs.ObservedAt = now
 			key := keyForTrackedPR(r.s.known, r.s.repo)
 			out[key] = obs
-			// Register the reconciled PR in selection.subjectsByPR and
-			// candidateKeys so the persistence loop processes it. Marking
-			// candidateKeys also ensures prRefreshOK is initialized for this
-			// key so the commit-ETag cache does not advance unless the
-			// persistence succeeds.
-			selection.subjectsByPR[key] = r.s
-			selection.candidateKeys[key] = true
 			// Pre-mark the repo refresh-incomplete for every reconciled
 			// observation. A "still open" result is a no-op persistence that
 			// must NOT advance the repo ETag or sync cursor (cross-cutting
@@ -1869,7 +1890,7 @@ func checkProviderKey(ch ports.SCMCheckObservation) string {
 	return ch.Name + "\x00" + ch.ProviderID
 }
 
-func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subject, observations map[string]ports.SCMObservation, subjectsByPR map[string]*subject, forced map[string]bool, reviewModes map[string]ports.ReviewWriteMode, localOnlyObservations, reviewStale map[string]bool, now time.Time) {
+func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subject, observations map[string]ports.SCMObservation, subjectsByPR map[string]*subject, forced map[string]bool, reviewModes map[string]ports.ReviewWriteMode, localOnlyObservations, reviewStale, failedEvidence map[string]bool, now time.Time) {
 	for _, s := range subjects {
 		if !s.hasPR || s.known.Number <= 0 {
 			continue
@@ -1884,12 +1905,14 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 			decision = obs.Review.Decision
 		}
 		updatedAtProvider := obs.PR.UpdatedAtProvider
-		if !forcedFor(forced, s.known) && !o.needsReviewRefresh(pkey, s.known, decision, hasObs, updatedAtProvider, now) {
+		headChanged := hasObs && obs.PR.HeadSHA != s.known.HeadSHA
+		if !s.known.EvidenceStale && !headChanged && !forcedFor(forced, s.known) && !o.needsReviewRefresh(pkey, s.known, decision, hasObs, updatedAtProvider, now) {
 			continue
 		}
 		// A rate-limited provider gets no calls until its cooldown ends, a forced
 		// refresh included; the regular poll fetches the threads afterwards.
 		if o.inRateLimitCooldown(now, s.repo.Provider) {
+			failedEvidence[pkey] = true
 			continue
 		}
 		started := time.Now()
@@ -1897,8 +1920,9 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 		o.logProviderRequest("fetch_review_threads", repoFullName(s.repo), started, err)
 		if err != nil {
 			o.logger.Error("scm observer: review refresh failed", "pr", s.known.URL, "err", err)
+			failedEvidence[pkey] = true
 			o.cacheSetBool(o.Cache.ReviewRefreshFailed, &o.Cache.reviewFailedOrder, pkey, true)
-			if hasObs {
+			if hasObs && !headChanged {
 				obs.Review.Decision = string(s.known.Review)
 				obs.Review.Threads = nil
 				observations[pkey] = obs
@@ -2058,8 +2082,12 @@ func domainFromObservation(sessionID domain.SessionID, sessionRecord domain.Sess
 	if !obs.Changed.Metadata && !obs.Changed.CI && !local.ObservedAt.IsZero() {
 		observedAt = local.ObservedAt
 	}
+	headChanged := obs.PR.HeadSHA != local.HeadSHA
 	ciObservedAt := local.CIObservedAt
-	if obs.Changed.CI || ciObservedAt.IsZero() {
+	if headChanged {
+		ciObservedAt = time.Time{}
+	}
+	if !obs.CI.Partial && (obs.Changed.CI || (ciObservedAt.IsZero() && !opts.preserveLocalCIHash)) {
 		ciObservedAt = obs.ObservedAt
 	}
 	// Only a successful review-thread fetch establishes a review observation:
@@ -2067,6 +2095,9 @@ func domainFromObservation(sessionID domain.SessionID, sessionRecord domain.Sess
 	// not manufacture one, or a never-fetched review storage would look
 	// complete to the summary gate and publish a known-looking zero.
 	reviewObservedAt := local.ReviewObservedAt
+	if headChanged {
+		reviewObservedAt = time.Time{}
+	}
 	if opts.reviewFetched {
 		reviewObservedAt = obs.ObservedAt
 	}

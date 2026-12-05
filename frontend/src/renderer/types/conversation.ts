@@ -158,6 +158,8 @@ export interface ConversationTurn {
 	 * appearing to have lost some history.
 	 */
 	rolledBack?: boolean;
+	snapshotCoverage?: "captured" | "unavailable" | "not_applicable" | "unknown";
+	snapshotReason?: string;
 	providerTurnId?: string;
 	/** Failed source whose durable prompt created this retry attempt. */
 	retryOfTurnId?: string;

@@ -581,8 +581,10 @@ type ConversationSettings struct {
 // ConversationTurn is one user or automation request plus the agent work it
 // caused.
 type ConversationTurn struct {
-	ID             string `json:"id"`
-	ConversationID string `json:"conversationId"`
+	SnapshotCoverage string `json:"snapshotCoverage,omitempty"`
+	SnapshotReason   string `json:"snapshotReason,omitempty"`
+	ID               string `json:"id"`
+	ConversationID   string `json:"conversationId"`
 	// BranchID is durable provider-lineage metadata used to keep opaque turn ids
 	// inside the provider ownership epoch that created them.
 	BranchID string `json:"-"`

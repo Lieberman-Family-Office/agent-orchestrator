@@ -1526,6 +1526,7 @@ export function useConversationCommands(
 	});
 
 	const rollback = useMutation({
+		retry: false, // A failed acknowledgement does not prove the provider left history intact.
 		mutationFn: async ({ turnId, filePlanId }: { turnId: string; filePlanId?: string }) => {
 			const { data, error } = await clientForSessionHost(hostId).POST(
 				"/api/v1/sessions/{sessionId}/conversation/turns/{turnId}/rollback",
@@ -2583,6 +2584,8 @@ export function toSnapshot(wire: WireSnapshot): ConversationSnapshot {
 			id: turn.id,
 			state: turn.state as TurnState,
 			providerTurnId: turn.providerTurnId,
+			snapshotCoverage: turn.snapshotCoverage ?? "unknown",
+			snapshotReason: turn.snapshotReason,
 			retryOfTurnId: turn.retryOfTurnId,
 			hasRetryAttempt: turn.hasRetryAttempt,
 			hasHumanPrompt: turn.hasHumanPrompt,

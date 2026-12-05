@@ -79,6 +79,42 @@ func (q *Queries) ClaimChatControllerGeneration(ctx context.Context, arg ClaimCh
 	return result.RowsAffected()
 }
 
+const claimInterruptedStart = `-- name: ClaimInterruptedStart :execrows
+UPDATE sessions SET provision_state = 'provisioning', provision_error = '', updated_at = ?1
+WHERE sessions.id = ?2 AND sessions.project_id = ?3 AND sessions.created_at = ?4
+  AND sessions.revision = ?5 AND sessions.is_terminated = 0
+  AND provision_state = 'failed' AND provision_error = ?6
+  AND EXISTS (SELECT 1 FROM session_opening_turns o
+      JOIN conversation_turns t ON t.id = o.turn_id
+      JOIN conversations c ON c.id = t.conversation_id
+      WHERE o.session_id = sessions.id AND c.current_session_id = sessions.id
+        AND t.state = 'queued' AND t.promotion_started_at IS NULL AND t.rolled_back_at IS NULL)
+`
+
+type ClaimInterruptedStartParams struct {
+	UpdatedAt        time.Time
+	ID               domain.SessionID
+	ProjectID        *domain.ProjectID
+	CreatedAt        time.Time
+	ExpectedRevision int64
+	ProvisionError   string
+}
+
+func (q *Queries) ClaimInterruptedStart(ctx context.Context, arg ClaimInterruptedStartParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, claimInterruptedStart,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.ProjectID,
+		arg.CreatedAt,
+		arg.ExpectedRevision,
+		arg.ProvisionError,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const clearSessionBranchNaming = `-- name: ClearSessionBranchNaming :exec
 UPDATE sessions SET branch_naming = FALSE WHERE branch_naming
 `
@@ -609,6 +645,24 @@ func (q *Queries) GetSessionNumFloor(ctx context.Context, idPrefix string) (int6
 	var max_num int64
 	err := row.Scan(&max_num)
 	return max_num, err
+}
+
+const hasInterruptedResumeReceipt = `-- name: HasInterruptedResumeReceipt :one
+SELECT EXISTS (SELECT 1 FROM session_opening_turns
+    WHERE session_id = ? AND resumed_revision = ? AND resumed_generation = ?)
+`
+
+type HasInterruptedResumeReceiptParams struct {
+	SessionID         domain.SessionID
+	ResumedRevision   int64
+	ResumedGeneration string
+}
+
+func (q *Queries) HasInterruptedResumeReceipt(ctx context.Context, arg HasInterruptedResumeReceiptParams) (bool, error) {
+	row := q.db.QueryRowContext(ctx, hasInterruptedResumeReceipt, arg.SessionID, arg.ResumedRevision, arg.ResumedGeneration)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const insertSession = `-- name: InsertSession :exec
@@ -1604,6 +1658,30 @@ func (q *Queries) PromoteTaskPreparation(ctx context.Context, arg PromoteTaskPre
 	return result.RowsAffected()
 }
 
+const recordInterruptedResume = `-- name: RecordInterruptedResume :execrows
+UPDATE session_opening_turns SET resumed_revision = ?1, resumed_generation = ?2
+WHERE session_id = ?3 AND EXISTS (SELECT 1 FROM sessions s
+    WHERE s.id = session_opening_turns.session_id AND s.is_terminated = 0
+      AND s.provision_state = 'provisioning' AND s.controller_generation = ?2
+      AND s.provider_conversation_id <> '')
+  AND EXISTS (SELECT 1 FROM conversation_turns t WHERE t.id = session_opening_turns.turn_id
+      AND t.provider_turn_id <> '' AND t.rolled_back_at IS NULL)
+`
+
+type RecordInterruptedResumeParams struct {
+	ResumedRevision int64
+	Generation      string
+	SessionID       domain.SessionID
+}
+
+func (q *Queries) RecordInterruptedResume(ctx context.Context, arg RecordInterruptedResumeParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, recordInterruptedResume, arg.ResumedRevision, arg.Generation, arg.SessionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const recordSessionHumanMessage = `-- name: RecordSessionHumanMessage :execrows
 UPDATE sessions SET
     latest_user_prompt = ?1,
@@ -1663,6 +1741,20 @@ func (q *Queries) RecordSessionLatestUserPrompt(ctx context.Context, arg RecordS
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const recordSessionOpeningTurn = `-- name: RecordSessionOpeningTurn :exec
+INSERT INTO session_opening_turns (session_id, turn_id) VALUES (?, ?)
+`
+
+type RecordSessionOpeningTurnParams struct {
+	SessionID domain.SessionID
+	TurnID    string
+}
+
+func (q *Queries) RecordSessionOpeningTurn(ctx context.Context, arg RecordSessionOpeningTurnParams) error {
+	_, err := q.db.ExecContext(ctx, recordSessionOpeningTurn, arg.SessionID, arg.TurnID)
+	return err
 }
 
 const renameSession = `-- name: RenameSession :execrows

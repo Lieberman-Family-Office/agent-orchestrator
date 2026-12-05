@@ -6396,6 +6396,21 @@ func TestServiceStopAllReturnsByDeadlineWhenControllerGateIsHeld(t *testing.T) {
 	t.Fatal("healthy controller remained registered after StopAll initiated detach")
 }
 
+func TestShutdownReceiptReplacementDetach(t *testing.T) {
+	provider := &recoveryDetachedConversation{terminatingConversation: &terminatingConversation{fakeConversation: newFakeConversation()}}
+	provider.retained.Store(true)
+	h := newHarnessWithConversation(t, provider)
+	got := ""
+	h.svc.StopAllObserved(context.Background(), func(kind, id, state string) {
+		if kind == "provider:session" && id == string(testSession) {
+			got = state
+		}
+	})
+	if got != "preserved" || provider.terminated.Load() {
+		t.Fatalf("detach outcome=%q terminated=%v", got, provider.terminated.Load())
+	}
+}
+
 func TestServiceStopAllOnlyDetachesPersistentConversation(t *testing.T) {
 	provider := &terminatingConversation{fakeConversation: newFakeConversation()}
 	h := newHarnessWithConversation(t, provider)
@@ -6673,7 +6688,7 @@ func testAdapterRecoveryDetachPreservesRunningTurnForAdoption(t *testing.T, stop
 	adopted.emit(ports.ChatEvent{Kind: ports.ChatEventTurnCompleted, ProviderTurnID: running.ProviderTurnID, TurnState: domain.TurnStateCompleted})
 	awaitStoreSnapshot(t, h.st, ctrl.ConversationID(), func(s store.ConversationSnapshot) bool {
 		states := turnStateByText(t, s)
-		return states["keep running"] == domain.TurnStateCompleted && states["after recovery"] == domain.TurnStateRunning
+		return states["keep running"] == domain.TurnStateCompleted && states["after recovery"] == domain.TurnStateRunning && adopted.sendCallCount() > 0
 	})
 	if sent := adopted.sentTexts(); !reflect.DeepEqual(sent, []string{"after recovery"}) {
 		t.Fatalf("retained queue delivery: %v", sent)
@@ -7575,8 +7590,8 @@ func TestInterruptAndSendRecoversAcceptedPromptAcrossControllerRestart(t *testin
 			}
 			h := &harness{st: st, ctrl: secondController}
 			snapshot := h.awaitSnapshot(t, func(s store.ConversationSnapshot) bool {
-				turn, _ := turnByID(s, pending.ID)
-				return turn.State == domain.TurnStateRunning
+				turn, ok := turnByID(s, pending.ID)
+				return ok && turn.State == domain.TurnStateRunning && turn.ProviderTurnID != ""
 			})
 			states := turnStateByText(t, snapshot)
 			if states["older"] != domain.TurnStateQueued || !reflect.DeepEqual(secondProvider.sentTexts(), []string{"priority"}) {

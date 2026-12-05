@@ -24,7 +24,7 @@ func TestPRReviewCompletenessPairContract(t *testing.T) {
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	base := domain.PullRequest{
-		URL: "https://gh/pr/9", SessionID: r.ID, Number: 9,
+		URL: "https://gh/pr/9", SessionID: r.ID, Number: 9, HeadSHA: "old-head",
 		Review: domain.ReviewRequired, UpdatedAt: now, StateChangedAt: now,
 	}
 
@@ -58,6 +58,21 @@ func TestPRReviewCompletenessPairContract(t *testing.T) {
 			got.ReviewObservedAt, got.ReviewPartial, partial.ReviewObservedAt)
 	}
 
+	// A successful cache read (or unrelated PR write) cannot clear a provider failure.
+	if err := s.SetPREvidenceStale(ctx, base.URL, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteSCMObservation(ctx, preserve, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	cached, err := s.ListPRsBySession(ctx, r.ID)
+	if err != nil || len(cached) != 1 || !cached[0].EvidenceStale || !cached[0].ReviewObservedAt.Equal(partial.ReviewObservedAt) {
+		t.Fatalf("cached PR after provider failure = %+v, err %v", cached, err)
+	}
+	if err := s.SetPREvidenceStale(ctx, base.URL, false); err != nil {
+		t.Fatal(err)
+	}
+
 	// A full review observation replaces the pair.
 	full := preserve
 	full.ReviewObservedAt = now.Add(3 * time.Minute)
@@ -72,6 +87,18 @@ func TestPRReviewCompletenessPairContract(t *testing.T) {
 	if !got.ReviewObservedAt.Equal(full.ReviewObservedAt) || got.ReviewPartial {
 		t.Fatalf("full observation did not replace the pair: got (%v, %t), want (%v, false)",
 			got.ReviewObservedAt, got.ReviewPartial, full.ReviewObservedAt)
+	}
+
+	// A timestamp from another head is not evidence for the new head.
+	newHead := full
+	newHead.HeadSHA = "new-head"
+	newHead.ReviewObservedAt = time.Time{}
+	if err := s.WriteSCMObservation(ctx, newHead, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = s.GetPR(ctx, base.URL)
+	if err != nil || !ok || !got.ReviewObservedAt.IsZero() {
+		t.Fatalf("new head inherited review timestamp: %v ok=%v err=%v", got.ReviewObservedAt, ok, err)
 	}
 
 	// The legacy writer keeps the same contract on insert: no review

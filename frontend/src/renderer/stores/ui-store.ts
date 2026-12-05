@@ -277,6 +277,8 @@ export type UiState = {
 	// Full-window first-run onboarding is showing; transient shell notices wait.
 	firstRunOnboardingOpen: boolean;
 	setFirstRunOnboardingOpen: (open: boolean) => void;
+	agentSetupSkipped: boolean;
+	setAgentSetupSkipped: (skipped: boolean) => void;
 	/** Bumped by Developer mode's Replay onboarding; the flow reopens on each change. */
 	onboardingReplayRequest: number;
 	requestOnboardingReplay: () => void;
@@ -430,6 +432,7 @@ export type OrchestratorReplacementFailure = {
 	details?: Record<string, unknown>;
 };
 
+const agentSetupSkippedKey = "ao.firstRun.agentSetupSkipped";
 const sidebarStorageKey = "ao.sidebar.open";
 const remoteHostsStorageKey = "ao.remoteHosts";
 const diagnosticsStorageKey = "ao.diagnostics";
@@ -639,6 +642,14 @@ export const useUiStore = create<UiState>((set, get) => ({
 	provisioningProjectIds: new Set<string>(),
 	firstRunOnboardingOpen: false,
 	setFirstRunOnboardingOpen: (open) => set({ firstRunOnboardingOpen: open }),
+	agentSetupSkipped: getLocalStorage()?.getItem(agentSetupSkippedKey) === "true",
+	setAgentSetupSkipped: (skipped) => {
+		try {
+			if (skipped) getLocalStorage()?.setItem(agentSetupSkippedKey, "true");
+			else getLocalStorage()?.removeItem(agentSetupSkippedKey);
+		} catch { /* The preference still works in this window. */ }
+		set({ agentSetupSkipped: skipped });
+	},
 	onboardingReplayRequest: 0,
 	requestOnboardingReplay: () => set((state) => ({ onboardingReplayRequest: state.onboardingReplayRequest + 1 })),
 	projectCreationPending: false,

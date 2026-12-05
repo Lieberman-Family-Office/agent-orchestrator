@@ -32,6 +32,12 @@ function idleSnapshot(): ConversationSnapshot {
 }
 
 describe("ChatWorkspace rollback", () => {
+	it("shows snapshot coverage at capture failure without opening a preview", () => {
+		const snapshot = idleSnapshot();
+		snapshot.turns = snapshot.turns.map((turn, i) => i ? turn : { ...turn, snapshotCoverage: "unavailable" });
+		render(<ChatWorkspace snapshot={snapshot} />);
+		expect(screen.getByText("Conversation only — file snapshot unavailable")).toBeVisible();
+	});
 	it("offers an undo on each settled turn and reports the clicked turn", async () => {
 		const onRollback = vi.fn();
 		render(<ChatWorkspace snapshot={idleSnapshot()} onRollback={onRollback} />);
@@ -113,6 +119,25 @@ describe("ChatWorkspace rollback", () => {
 		expect(onPreviewRollback).toHaveBeenCalledTimes(2);
 		await userEvent.click(within(dialog).getByRole("button", { name: "Roll back" }));
 		expect(onRollback).toHaveBeenLastCalledWith("turn-1", "plan-2");
+	});
+
+	it("reports a partial rollback without reopening a confirmation or requesting another preview", async () => {
+		const message = "Rollback needs reconciliation: files restored, provider rolled_back, AO history unconfirmed. Do not repeat the rollback.";
+		const onRollback = vi.fn().mockRejectedValue({ error: "conflict", code: "CHAT_ROLLBACK_RECONCILE", message });
+		const onPreviewRollback = vi.fn(async (): Promise<RollbackPreview> => ({
+			filesRestorable: true, files: [{ path: "a.ts", change: "reverted" }], totalFiles: 1, commitsSince: 0, planId: "plan-1",
+		}));
+		render(<ChatWorkspace snapshot={idleSnapshot()} onRollback={onRollback} onPreviewRollback={onPreviewRollback} />);
+
+		await userEvent.click(screen.getAllByRole("button", { name: "Roll back to here" })[0]!);
+		const dialog = screen.getByRole("dialog");
+		await within(dialog).findByText("a.ts");
+		await userEvent.click(within(dialog).getByRole("button", { name: "Roll back" }));
+		expect(await screen.findByText(message)).toBeVisible();
+		expect(screen.queryByRole("dialog")).toBeNull();
+		for (const button of screen.getAllByRole("button", { name: "Roll back to here" })) expect(button).toBeDisabled();
+		expect(onPreviewRollback).toHaveBeenCalledTimes(1);
+		expect(onRollback).toHaveBeenCalledTimes(1);
 	});
 
 	it("says why files stay as they are when they cannot be restored", async () => {

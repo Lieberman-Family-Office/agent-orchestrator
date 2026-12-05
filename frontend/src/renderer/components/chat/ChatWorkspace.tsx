@@ -1643,6 +1643,7 @@ function ChatWorkspaceContent({
 	// The turn a confirmation is open for. Undo is not reversible and it changes what
 	// the agent knows, so it is never one click.
 	const [confirming, setConfirming] = useState<string | undefined>(undefined);
+	const [rollbackReconciliation, setRollbackReconciliation] = useState<string>();
 	const previewRollback = useStableCallback(onPreviewRollback);
 	const surfaceRef = useRef<HTMLElement | null>(null);
 	const ownComposerRef = useRef<ChatComposerHandle>(null);
@@ -2394,7 +2395,7 @@ function ChatWorkspaceContent({
 									activateBranchTarget={activateBranchTarget}
 									activateBranchError={activateBranchError}
 									newWorkDisabled={newWorkDisabled}
-									rollbackDisabled={Boolean(durableTurn || rollbackPending || newWorkDisabled)}
+									rollbackDisabled={Boolean(durableTurn || rollbackPending || rollbackReconciliation || newWorkDisabled)}
 									localEchos={localEchos}
 									composerSends={composerSends}
 									startup={sessionRole === "orchestrator" ? undefined : startup}
@@ -2418,6 +2419,7 @@ function ChatWorkspaceContent({
 								data-empty={conversationEmpty || undefined}
 								className="mx-auto flex w-full max-w-3xl flex-col gap-2 transition-[max-width] duration-500 ease-out data-[empty]:max-w-2xl"
 							>
+								{rollbackReconciliation ? <p role="alert" className="text-xs text-destructive">{rollbackReconciliation}</p> : null}
 								{discarded > 0 ? <RolledBackNotice count={discarded} /> : null}
 								{limitedTurn?.usageLimit && retryControl ? (
 									<UsageLimitNotice
@@ -2631,8 +2633,12 @@ function ChatWorkspaceContent({
 				onPreview={onPreviewRollback ? previewRollback : undefined}
 				onConfirm={(turnId, filePlanId) => {
 					setConfirming(undefined);
-					void Promise.resolve(onRollback?.(turnId, filePlanId)).catch(() => {
-						// Open it again so the error shows; this also reads the file list fresh.
+					void Promise.resolve(onRollback?.(turnId, filePlanId)).catch((cause: unknown) => {
+						if (apiErrorCode(cause) === "CHAT_ROLLBACK_RECONCILE") {
+							setRollbackReconciliation(apiErrorMessage(cause));
+							return;
+						}
+						// A refusal can be reconsidered against a fresh file list.
 						setConfirming(turnId);
 					});
 				}}
@@ -6677,6 +6683,7 @@ const TurnGroup = memo(function TurnGroup({
 		// settles fades where it was rather than against some outer ancestor.
 		<div className="relative flex min-w-0 flex-col gap-2.5">
 			{body}
+			{group.snapshotUnavailable && <p className="text-xs text-muted-foreground">{t("chat.snapshot.unavailable")}</p>}
 			{/* The live row comes straight after the steps, so the step it names sits
 			    under the work it continues, and the plan reads below it. Once the turn
 			    settles the row fades away and "Worked for" takes over at the top of the
@@ -7079,6 +7086,7 @@ function sameGroup(a: TimelineGroup, b: TimelineGroup): boolean {
 	return (
 		a.anchor === b.anchor &&
 		a.turnId === b.turnId &&
+		a.snapshotUnavailable === b.snapshotUnavailable &&
 		a.live === b.live &&
 		a.liveStartupLabel === b.liveStartupLabel &&
 		a.rollbackable === b.rollbackable &&
@@ -7184,6 +7192,7 @@ const LOGIN_RETRY_WINDOW_MS = 60_000;
 
 type TimelineGroup = {
 	key: string;
+	snapshotUnavailable?: boolean;
 	turnId?: string;
 	/** Where this group sits in the timeline: the lowest sequence it contains. */
 	anchor: number;
@@ -7750,6 +7759,7 @@ function groupByTurn(snapshot: ConversationSnapshot, { controllerStopped = false
 			// A turn opened by a keyed human message keeps the key its echo had.
 			key: existing ? `${turnId}:after:${looseSequence}` : itemKey(item) === item.id ? byTurn.get(turnId)?.groupKey ?? `${turnId}-${item.sequence}` : itemKey(item),
 			turnId,
+			snapshotUnavailable: !existing && byTurn.get(turnId)?.snapshotCoverage === "unavailable",
 			// A partial-history anchor must not pull an answer across loose output.
 			anchor: existing || anchor < looseSequence ? item.sequence : anchor,
 			items: [item],

@@ -33,6 +33,9 @@ type Server struct {
 	shutdownRequested chan struct{}
 	shutdownOnce      sync.Once
 	stopAgents        atomic.Bool
+	prepareMu         sync.Mutex
+	prepared          bool
+	beginShutdown     func(bool) error
 }
 
 // NewWithDeps constructs a Server with API dependencies supplied by the daemon
@@ -74,6 +77,7 @@ func NewWithDeps(cfg config.Config, log *slog.Logger, termMgr *terminal.Manager,
 	srv.http = &http.Server{
 		Handler: NewRouterWithControl(cfg, log, termMgr, deps, ControlDeps{
 			RequestShutdown:      srv.requestShutdown,
+			PrepareReplacement:   func() error { return srv.prepareShutdown(false) },
 			RequestAgentShutdown: srv.requestAgentShutdown,
 			IPv6Loopback:         srv.listen6 != nil,
 		}),
@@ -223,8 +227,31 @@ func (s *Server) boundPort() int {
 	return s.cfg.Port
 }
 
+// SetShutdownRecorder installs the local journal before the server starts serving.
+func (s *Server) SetShutdownRecorder(begin func(bool) error) { s.beginShutdown = begin }
+
+func (s *Server) prepareShutdown(stopAgents bool) error {
+	s.prepareMu.Lock()
+	defer s.prepareMu.Unlock()
+	if s.prepared {
+		if stopAgents != s.stopAgents.Load() {
+			return errors.New("shutdown mode already selected")
+		}
+		return nil
+	}
+	if s.beginShutdown != nil {
+		if err := s.beginShutdown(stopAgents); err != nil {
+			return err
+		}
+	}
+	s.prepared = true
+	s.stopAgents.Store(stopAgents)
+	return nil
+}
+
 func (s *Server) requestShutdown() {
 	s.shutdownOnce.Do(func() {
+		_ = s.prepareShutdown(false) // An already prepared full quit keeps its mode.
 		close(s.shutdownRequested)
 	})
 }
@@ -237,8 +264,8 @@ func (s *Server) RequestShutdown() { s.requestShutdown() }
 // including Force Quit. A shutdown already requested for replacement wins.
 func (s *Server) RequestShutdownAfterDesktopExit() {
 	s.shutdownOnce.Do(func() {
-		if os.Getenv("AO_OWNER") == "app" && s.cfg.AppRunID != "" {
-			s.stopAgents.Store(true)
+		if err := s.prepareShutdown(os.Getenv("AO_OWNER") == "app" && s.cfg.AppRunID != ""); err != nil && s.log != nil {
+			s.log.Warn("desktop shutdown preparation unavailable", "err", err)
 		}
 		close(s.shutdownRequested)
 	})
@@ -248,8 +275,7 @@ func (s *Server) requestAgentShutdown(appRunID string) bool {
 	if appRunID == "" || appRunID != s.cfg.AppRunID || os.Getenv("AO_OWNER") != "app" {
 		return false
 	}
-	s.stopAgents.Store(true)
-	return true
+	return s.prepareShutdown(true) == nil
 }
 
 // StopAgentsRequested distinguishes desktop exit from daemon replacement.

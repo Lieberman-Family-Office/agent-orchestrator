@@ -23,6 +23,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/browser"
+	"github.com/aoagents/agent-orchestrator/backend/internal/shutdownreceipt"
 )
 
 // ShellRuntime is the slice of the runtime adapter a shell terminal needs:
@@ -1374,6 +1375,14 @@ func (s *Service) SuspendSessionShells(ctx context.Context, sessionID domain.Ses
 		} else {
 			alive, destroyErr = s.destroyConfirmed(ctx, rec)
 		}
+		status := shutdownreceipt.Stopped
+		if alive {
+			status = shutdownreceipt.Outcome(destroyErr)
+			if status == shutdownreceipt.Stopped {
+				status = shutdownreceipt.Unverified
+			}
+		}
+		shutdownreceipt.Observe(ctx, "shell", rec.HandleID, status)
 		if alive {
 			s.log.Warn("suspend shell terminal for quit: runtime still alive after destroy",
 				"sessionID", sessionID, "handleId", rec.HandleID, "error", destroyErr)

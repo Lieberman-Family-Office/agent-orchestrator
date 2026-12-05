@@ -501,9 +501,9 @@ func TestSteerRefusalFallsBackWithPendingBatch(t *testing.T) {
 	}
 	provider.emit(ports.ChatEvent{Kind: ports.ChatEventTurnCompleted,
 		ProviderTurnID: "provider-turn-2", TurnState: domain.TurnStateCompleted})
-	h.awaitSnapshot(t, func(store.ConversationSnapshot) bool {
-		turn, err := h.st.TurnByID(ctx, result.Turn.ID)
-		return err == nil && turn.State == domain.TurnStateRunning
+	h.awaitSnapshot(t, func(s store.ConversationSnapshot) bool {
+		turn, ok := turnByID(s, result.Turn.ID)
+		return ok && turn.State == domain.TurnStateRunning && turn.ProviderTurnID != ""
 	})
 	if sent := provider.sentMessages(); len(sent) != 3 || sent[2].Text != msg.Text || sent[2].ClientMessageID != msg.ClientMessageID {
 		t.Fatalf("human fallback must have its own provider turn: %+v", sent)

@@ -18,7 +18,9 @@ export default defineConfig({
 		// launch, which is all the browser-based e2e suite needs.
 		command: process.env.AO_PERF_PRODUCTION === "1"
 			? "node scripts/performance-web.mjs"
-			: `npm run dev:web -- --port ${port} --host 127.0.0.1`,
+			: process.env.AO_FIRST_TASK_DAEMON_PORT
+				? `npx --no-install vite --config vite.renderer.config.ts --port ${port} --host 127.0.0.1 --strictPort`
+				: `npm run dev:web -- --port ${port} --host 127.0.0.1`,
 		port,
 		reuseExistingServer: !process.env.CI,
 	},

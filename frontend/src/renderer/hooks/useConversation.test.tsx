@@ -1256,6 +1256,17 @@ describe("conversation branching commands", () => {
 		);
 	});
 
+	it("propagates the rollback conflict without replaying the POST even when mutations default to retry", async () => {
+		const split = { code: "CHAT_ROLLBACK_RECONCILE", details: { files: "restored", provider: "rolled_back", database: "unconfirmed" } };
+		postMock.mockResolvedValue({ error: split });
+		const client = new QueryClient({ defaultOptions: { mutations: { retry: 1, retryDelay: 0 } } });
+		const { result } = renderHook(() => useConversationCommands("ao-1"), {
+			wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+		});
+		await act(async () => { await expect(result.current.rollback("turn-2", "plan-1")).rejects.toBe(split); });
+		expect(postMock).toHaveBeenCalledTimes(1);
+	});
+
 	it("returns a typed non-acceptance for a durably rejected inline edit", async () => {
 		apiErrorCodeMock.mockReturnValue("CHAT_EDIT_REJECTED");
 		apiErrorMessageMock.mockReturnValue("provider rejected edited prompt");

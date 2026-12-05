@@ -21,7 +21,9 @@ export function hideWindowsForQuit(windows: readonly HideableWindow[]): void {
 export function createDesktopQuitController(options: {
 	platform: NodeJS.Platform;
 	hasTray(): boolean;
-	isUpdateRestartRequested(): boolean;
+	preserveAgents(): boolean;
+	confirmAgentQuit(): Promise<boolean>;
+	quitCanceled(): void;
 	hasWindow(): boolean;
 	closeWindow(): void;
 	hideDock(): void;
@@ -29,15 +31,36 @@ export function createDesktopQuitController(options: {
 }) {
 	let quitCompletelyRequested = false;
 	let hideDockOnWindowClosed = false;
+	let preview: Promise<boolean> | null = null;
+	let previewAccepted = false;
 
 	return {
 		handleBeforeQuit(event: QuitEvent): boolean {
-			if (
-				options.platform !== "darwin" ||
-				!options.hasTray() ||
-				quitCompletelyRequested ||
-				options.isUpdateRestartRequested()
-			) return false;
+			if (options.preserveAgents()) {
+				preview = null; // An updater that takes over invalidates the pending dialog.
+				return false;
+			}
+			if (previewAccepted) return false;
+			if (quitCompletelyRequested || options.platform !== "darwin" || !options.hasTray()) {
+				event.preventDefault();
+				if (!preview) {
+					const pending = options.confirmAgentQuit();
+					preview = pending;
+					void pending.catch(() => false).then((confirmed) => {
+						if (preview !== pending) return;
+						preview = null;
+						if (options.preserveAgents()) return;
+						if (confirmed) {
+							previewAccepted = true;
+							options.quit();
+						} else {
+							quitCompletelyRequested = false;
+							options.quitCanceled();
+						}
+					});
+				}
+				return true;
+			}
 
 			event.preventDefault();
 			if (options.hasWindow()) {
@@ -64,6 +87,8 @@ export function createDesktopQuitController(options: {
 			options.quit();
 		},
 		cancelQuit(): void {
+			preview = null;
+			previewAccepted = false;
 			quitCompletelyRequested = false;
 		},
 	};

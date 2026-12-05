@@ -447,6 +447,8 @@ type ConversationTurn struct {
 	BatchDeliveryKind             string
 	BatchDeliverySteerID          string
 	ArtifactsJson                 string
+	SnapshotCoverage              string
+	SnapshotReason                string
 }
 
 type Cue struct {
@@ -581,6 +583,7 @@ type PR struct {
 	HeadIsDefaultBranch      bool
 	MergeQueueRequired       bool
 	MergeQueueEntry          string
+	EvidenceStale            bool
 }
 
 type PRCheck struct {
@@ -952,6 +955,13 @@ type SessionInterfaceTransitionMessage struct {
 type SessionNumFloor struct {
 	IDPrefix string
 	MaxNum   int64
+}
+
+type SessionOpeningTurn struct {
+	SessionID         domain.SessionID
+	TurnID            string
+	ResumedRevision   int64
+	ResumedGeneration string
 }
 
 type SessionSearchDeleted struct {

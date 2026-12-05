@@ -456,6 +456,7 @@ function OnboardingFlow({ runKind, onFinish }: { runKind: OnboardingRunKind; onF
 								<ToolsStep
 									onNext={() => goNext()}
 									onSkip={() => {
+										if (runKind === "first_run") useUiStore.getState().setAgentSetupSkipped(true);
 										skipOnboardingStep("tools", "user");
 										onFinish({ tour: false });
 									}}

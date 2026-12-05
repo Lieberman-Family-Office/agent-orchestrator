@@ -343,6 +343,23 @@ func (d *daemon) callExpectingError(method, path string, body any) (int, apiErro
 // fixed fixture name collides with its own leftovers from an earlier run.
 func seedProject(t *testing.T, d *daemon, name string) string {
 	t.Helper()
+	dir := newProjectRepo(t, name)
+	var out struct {
+		Project struct{ ID string } `json:"project"`
+	}
+	d.mustCall("POST", "/projects", http.StatusCreated, map[string]any{"path": dir}, &out)
+	if out.Project.ID == "" {
+		// Some builds answer 200 for an already-registered path; re-read to get the id.
+		d.mustCall("POST", "/projects", http.StatusOK, map[string]any{"path": dir}, &out)
+	}
+	if out.Project.ID == "" {
+		t.Fatalf("project registration returned no id for %s", dir)
+	}
+	return out.Project.ID
+}
+
+func newProjectRepo(t *testing.T, name string) string {
+	t.Helper()
 	dir := filepath.Join(t.TempDir(), fmt.Sprintf("%s%d", name, uniqueSuffix()))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("mkdir project: %v", err)
@@ -369,19 +386,7 @@ func seedProject(t *testing.T, d *daemon, name string) string {
 	run("git", "remote", "add", "origin", dir)
 	run("git", "fetch", "origin", "main")
 	run("git", "remote", "set-head", "origin", "main")
-
-	var out struct {
-		Project struct{ ID string } `json:"project"`
-	}
-	d.mustCall("POST", "/projects", http.StatusCreated, map[string]any{"path": dir}, &out)
-	if out.Project.ID == "" {
-		// Some builds answer 200 for an already-registered path; re-read to get the id.
-		d.mustCall("POST", "/projects", http.StatusOK, map[string]any{"path": dir}, &out)
-	}
-	if out.Project.ID == "" {
-		t.Fatalf("project registration returned no id for %s", dir)
-	}
-	return out.Project.ID
+	return dir
 }
 
 // setPermissions sets the project's agent permission mode. Approvals are only

@@ -93,6 +93,7 @@ import { sanitizeWorkerMessagePart } from "../lib/worker-message";
 import { pendingMergeRequestFor, useMergeRequestActions, useProjectMergeRequests } from "../hooks/useProjectMergeRequests";
 import { useSessionBrowserLink } from "../hooks/useSessionBrowserLink";
 import { clearTerminateSessionState, useTerminateSession } from "../hooks/useTerminateSession";
+import { PREvidence } from "./PREvidence";
 import { prBrowserUrl, prCanMerge, prCardPresentation, prHasNoChecks, prNounKeys, prRepositoryFromUrl, prsSpanRepositories, sessionBranchPR, sessionPRDisplaySummaries, prRepositoryShortName } from "../lib/pr-display";
 import type { SessionArtifact, WorkspaceSession, WorkspaceSummary } from "../types/workspace";
 import {
@@ -476,7 +477,7 @@ const SummaryView = memo(function SummaryView({
 		},
 	});
 	const projectRepositories = session.cloud ? cloudProjectQuery.data : projectRepositoryUrls(projectQuery.data);
-	const prSummaries = sessionPRDisplaySummaries(session, query.data?.prs);
+	const prSummaries = sessionPRDisplaySummaries(session, query.data?.prs, query.isError);
 	const prCount = prSummaries.length + linkedPRs.length;
 	const hasPRs = prCount > 0;
 	const artifacts = sessionDeliverables(session);
@@ -1239,6 +1240,7 @@ function PRViewSummaryCard({
 					</Button>
 				) : undefined
 			}
+			statusNotice={<PREvidence pr={pr} />}
 			mergeError={mergeError}
 			openLabel={t("inspector.openPR", { number: pr.number })}
 			openedViaLabel={t("pr.openedVia")}
@@ -1471,6 +1473,7 @@ function ClassicPRSummaryCard({
 					</Button>
 				) : undefined
 			}
+			statusNotice={<PREvidence pr={pr} />}
 			mergeError={mergeError}
 			openLabel={t("inspector.openPR", { number: pr.number })}
 			openedViaLabel={t("pr.openedVia")}
