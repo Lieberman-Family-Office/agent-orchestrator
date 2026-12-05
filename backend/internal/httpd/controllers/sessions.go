@@ -284,6 +284,7 @@ func (c *SessionsController) Register(r chi.Router) {
 	r.Post("/sessions/{sessionId}/restore", c.restore)
 	r.Post("/sessions/{sessionId}/exit-agent", c.exitAgent)
 	r.Post("/sessions/{sessionId}/resume-agent", c.resumeAgent)
+	r.Post("/sessions/{sessionId}/resume-interrupted", c.resumeInterrupted)
 	r.Get("/sessions/{sessionId}/interface-transition", c.interfaceTransitionStatus)
 	r.Post("/sessions/{sessionId}/interface-transition", c.startInterfaceTransition)
 	r.Delete("/sessions/{sessionId}/interface-transition", c.cancelInterfaceTransition)
@@ -2313,6 +2314,28 @@ func (c *SessionsController) unpin(w http.ResponseWriter, r *http.Request) {
 	envelope.WriteJSON(w, http.StatusOK, SessionResponse{Session: sessionView(r, sess)})
 }
 
+func (c *SessionsController) resumeInterrupted(w http.ResponseWriter, r *http.Request) {
+	var in ResumeInterruptedRequest
+	if err := decodeJSON(r, &in); err != nil || in.ExpectedRevision == nil || *in.ExpectedRevision < 0 || in.CreatedAt.IsZero() || in.ProjectID == "" {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_SELECTION", "Expected a project, creation time and revision", nil)
+		return
+	}
+	svc, ok := c.Svc.(interface {
+		ResumeInterrupted(context.Context, domain.SessionID, domain.ProjectID, time.Time, int64) (string, error)
+	})
+	if !ok {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/sessions/{sessionId}/resume-interrupted")
+		return
+	}
+	id := sessionID(r)
+	outcome, err := svc.ResumeInterrupted(r.Context(), id, in.ProjectID, in.CreatedAt, *in.ExpectedRevision)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, ResumeInterruptedResponse{SessionID: id, Outcome: outcome})
+}
+
 func (c *SessionsController) resumeAgent(w http.ResponseWriter, r *http.Request) {
 	if c.Svc == nil {
 		apispec.NotImplemented(w, r, "POST", "/api/v1/sessions/{sessionId}/resume-agent")
@@ -3270,13 +3293,14 @@ func previewFileURL(r *http.Request, id domain.SessionID, entry string) (string,
 func sessionView(r *http.Request, s domain.Session) SessionView {
 	terminalGeneration := s.Metadata.RuntimeLaunchID
 	view := SessionView{
-		Session:            s,
-		Branch:             s.Metadata.Branch,
-		TerminalGeneration: terminalGeneration,
-		PreviewURL:         s.Metadata.PreviewURL,
-		PreviewRevision:    s.Metadata.PreviewRevision,
-		Model:              s.Metadata.Model,
-		RoleAgent:          s.Metadata.RoleAgent,
+		Session:                  s,
+		Branch:                   s.Metadata.Branch,
+		TerminalGeneration:       terminalGeneration,
+		InterruptedStartRevision: sessionmanager.InterruptedStartRevision(s.SessionRecord),
+		PreviewURL:               s.Metadata.PreviewURL,
+		PreviewRevision:          s.Metadata.PreviewRevision,
+		Model:                    s.Metadata.Model,
+		RoleAgent:                s.Metadata.RoleAgent,
 		LastUserMessageAt: func() *time.Time {
 			if s.Metadata.LatestUserPromptAt.IsZero() {
 				return nil

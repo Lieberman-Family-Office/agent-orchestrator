@@ -210,6 +210,25 @@ beforeEach(() => {
 });
 
 describe("SessionsBoard", () => {
+	it("resumes selected interrupted starts serially without retrying a lost acknowledgement", async () => {
+		const rows = ["first", "second", "third", "old-daemon"].map((id) => ({ ...boardSession({ id, title: id, status: "idle", mode: "chat", kind: "worker", provisionState: "failed" }), createdAt: "2026-01-01T00:00:00Z", interruptedStartRevision: id === "old-daemon" ? undefined : 7 }));
+		workspaceQueryMock.mockReturnValue({ data: [workspaceWithSessions(rows)], isSuccess: true });
+		let finish!: () => void;
+		postMock.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ data: { sessionId: "first", outcome: "resumed" } }); })).mockRejectedValueOnce(new Error("lost response"));
+		renderBoard("p1");
+		await userEvent.click(screen.getByRole("button", { name: "Resume interrupted starts" }));
+		const dialog = within(screen.getByRole("dialog"));
+		expect(dialog.queryByRole("checkbox", { name: "old-daemon" })).toBeNull();
+		for (const id of ["first", "second", "third"]) await userEvent.click(dialog.getByRole("checkbox", { name: id }));
+		expect(postMock).not.toHaveBeenCalled();
+		await userEvent.click(dialog.getByRole("button", { name: "Resume selected" }));
+		expect(postMock).toHaveBeenCalledTimes(1);
+		await act(async () => finish());
+		expect(await dialog.findByText("Unconfirmed")).toBeInTheDocument();
+		expect(dialog.getByText("Resumed")).toBeInTheDocument();
+		expect(dialog.getByText("Not attempted")).toBeInTheDocument();
+		expect(postMock.mock.calls.map(([path, opts]) => [path, opts.params.path.sessionId, opts.body])).toEqual(["first", "second"].map(id => ["/api/v1/sessions/{sessionId}/resume-interrupted", id, { projectId: "p1", createdAt: rows[0].createdAt, expectedRevision: 7 }]));
+	});
 	it("leaves a Cloud standalone agent's project for Home: it has no board", async () => {
 		workspaceQueryMock.mockReturnValue({
 			data: [{ id: "agent-1", name: "Fix the flake", kind: "cloud", standaloneAgent: true, path: "", sessions: [] }],

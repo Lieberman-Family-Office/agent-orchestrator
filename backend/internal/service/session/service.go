@@ -1216,6 +1216,20 @@ func (s *Service) ExitAgent(ctx context.Context, id domain.SessionID) (ExitAgent
 	return ExitAgentOutcome{Session: session}, nil
 }
 
+func (s *Service) ResumeInterrupted(ctx context.Context, id domain.SessionID, project domain.ProjectID, created time.Time, revision int64) (string, error) {
+	m, ok := s.manager.(interface {
+		ResumeInterrupted(context.Context, domain.SessionID, domain.ProjectID, time.Time, int64) (string, error)
+	})
+	if !ok {
+		return "", apierr.Unavailable("RESUME_UNAVAILABLE", "Guarded Resume is unavailable")
+	}
+	out, err := m.ResumeInterrupted(ctx, id, project, created, revision)
+	if err != nil {
+		return "", toAPIError(err)
+	}
+	return out, nil
+}
+
 // ResumeAgent relaunches an exited agent without restoring a terminated
 // session or recreating its workspace.
 func (s *Service) ResumeAgent(ctx context.Context, id domain.SessionID) (ResumeAgentOutcome, error) {
@@ -2139,6 +2153,10 @@ func mapSessionError(err error) error {
 			"The agent is still running; only exited agents can be resumed", nil)
 	case errors.Is(err, sessionmanager.ErrSessionOpenElsewhere):
 		return apierr.Conflict("SESSION_OPEN_ELSEWHERE", sessionmanager.ErrSessionOpenElsewhere.Error(), nil)
+	case errors.Is(err, sessionmanager.ErrInterruptedStartChanged):
+		return apierr.Conflict("INTERRUPTED_START_CHANGED", err.Error(), nil)
+	case errors.Is(err, sessionmanager.ErrInterruptedSetup):
+		return apierr.Conflict("INTERRUPTED_SETUP", err.Error(), nil)
 	case errors.Is(err, sessionmanager.ErrResumeInProgress):
 		return apierr.Conflict("AGENT_RESUME_IN_PROGRESS",
 			"The agent is already being resumed", nil)

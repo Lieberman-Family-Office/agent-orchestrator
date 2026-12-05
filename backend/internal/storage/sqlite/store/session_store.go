@@ -234,6 +234,13 @@ func (s *Store) SetTaskPreparationBase(ctx context.Context, id domain.SessionID,
 	return rows > 0, nil
 }
 
+func (s *Store) ClaimInterruptedStart(ctx context.Context, rec domain.SessionRecord, now time.Time) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	n, err := s.qw.ClaimInterruptedStart(ctx, gen.ClaimInterruptedStartParams{ID: rec.ID, ProjectID: &rec.ProjectID, CreatedAt: rec.CreatedAt, ExpectedRevision: rec.Revision, ProvisionError: rec.ProvisionError, UpdatedAt: now})
+	return n == 1, err
+}
+
 // SetSessionProvisionState publishes an asynchronous Chat spawn's progress. It
 // writes only these two fields: the background start races the controller
 // commit, which owns the rest of the row.

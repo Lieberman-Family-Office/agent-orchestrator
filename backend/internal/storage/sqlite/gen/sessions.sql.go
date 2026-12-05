@@ -79,6 +79,37 @@ func (q *Queries) ClaimChatControllerGeneration(ctx context.Context, arg ClaimCh
 	return result.RowsAffected()
 }
 
+const claimInterruptedStart = `-- name: ClaimInterruptedStart :execrows
+UPDATE sessions SET provision_state = 'provisioning', provision_error = '', updated_at = ?1
+WHERE id = ?2 AND project_id = ?3 AND created_at = ?4
+  AND revision = ?5 AND is_terminated = 0
+  AND provision_state = 'failed' AND provision_error = ?6
+`
+
+type ClaimInterruptedStartParams struct {
+	UpdatedAt        time.Time
+	ID               domain.SessionID
+	ProjectID        *domain.ProjectID
+	CreatedAt        time.Time
+	ExpectedRevision int64
+	ProvisionError   string
+}
+
+func (q *Queries) ClaimInterruptedStart(ctx context.Context, arg ClaimInterruptedStartParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, claimInterruptedStart,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.ProjectID,
+		arg.CreatedAt,
+		arg.ExpectedRevision,
+		arg.ProvisionError,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const clearSessionBranchNaming = `-- name: ClearSessionBranchNaming :exec
 UPDATE sessions SET branch_naming = FALSE WHERE branch_naming
 `

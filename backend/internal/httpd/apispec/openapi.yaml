@@ -13121,6 +13121,63 @@ paths:
       summary: Resume an exited agent in its existing session
       tags:
       - sessions
+  /api/v1/sessions/{sessionId}/resume-interrupted:
+    post:
+      operationId: resumeInterrupted
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResumeInterruptedRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResumeInterruptedResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Guarded Resume for one interrupted worker start
+      tags:
+      - sessions
   /api/v1/sessions/{sessionId}/reviewer:
     put:
       operationId: setSessionReviewer
@@ -19677,6 +19734,12 @@ components:
           - string
         id:
           type: string
+        interruptedStartRevision:
+          description: Selection fence for an interrupted worker start. The daemon
+            rechecks ownership before resuming.
+          type:
+          - "null"
+          - integer
         isPinned:
           type: boolean
         isTerminated:
@@ -23993,6 +24056,36 @@ components:
       - sessionId
       - resumeMode
       - session
+      type: object
+    ResumeInterruptedRequest:
+      properties:
+        createdAt:
+          format: date-time
+          type: string
+        expectedRevision:
+          minimum: 0
+          type:
+          - "null"
+          - integer
+        projectId:
+          type: string
+      required:
+      - projectId
+      - createdAt
+      - expectedRevision
+      type: object
+    ResumeInterruptedResponse:
+      properties:
+        outcome:
+          enum:
+          - resumed
+          - already_resumed
+          type: string
+        sessionId:
+          type: string
+      required:
+      - sessionId
+      - outcome
       type: object
     RetryTurnResponse:
       properties:

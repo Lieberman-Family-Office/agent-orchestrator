@@ -553,6 +553,12 @@ WHERE id = sqlc.arg(id)
   AND provision_state = 'provisioning'
   AND is_terminated = 0;
 
+-- name: ClaimInterruptedStart :execrows
+UPDATE sessions SET provision_state = 'provisioning', provision_error = '', updated_at = sqlc.arg(updated_at)
+WHERE id = sqlc.arg(id) AND project_id = sqlc.arg(project_id) AND created_at = sqlc.arg(created_at)
+  AND revision = sqlc.arg(expected_revision) AND is_terminated = 0
+  AND provision_state = 'failed' AND provision_error = sqlc.arg(provision_error);
+
 -- name: SetSessionProvisionState :execrows
 -- Publish start-up progress for an asynchronous Chat spawn. Deliberately narrow:
 -- it must not replay any other fact of a row the background start is racing with

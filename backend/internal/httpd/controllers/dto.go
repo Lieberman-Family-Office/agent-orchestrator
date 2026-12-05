@@ -584,7 +584,8 @@ type WorkspaceTreeEntry struct {
 // fields are json:"-"; these curated fields are what serialize.
 type SessionView struct {
 	domain.Session
-	Branch string `json:"branch,omitempty"`
+	InterruptedStartRevision *int64 `json:"interruptedStartRevision,omitempty" description:"Selection fence for an interrupted worker start. The daemon rechecks ownership before resuming."`
+	Branch                   string `json:"branch,omitempty"`
 	// TerminalGeneration is an opaque renderer fence. A restarted controller
 	// may deliberately reuse its terminal handle; clients must still discard the
 	// old attachment when this value changes.
@@ -1356,6 +1357,17 @@ type ExitAgentResponse struct {
 	OK        bool             `json:"ok"`
 	SessionID domain.SessionID `json:"sessionId"`
 	Session   SessionView      `json:"session"`
+}
+
+type ResumeInterruptedRequest struct {
+	ProjectID        domain.ProjectID `json:"projectId"`
+	CreatedAt        time.Time        `json:"createdAt"`
+	ExpectedRevision *int64           `json:"expectedRevision" minimum:"0"`
+}
+
+type ResumeInterruptedResponse struct {
+	SessionID domain.SessionID `json:"sessionId"`
+	Outcome   string           `json:"outcome" enum:"resumed,already_resumed"`
 }
 
 // ResumeAgentResponse is the body of POST /api/v1/sessions/{sessionId}/resume-agent.
