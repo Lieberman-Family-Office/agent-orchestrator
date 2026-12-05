@@ -62,6 +62,8 @@ func TestShutdownAcceptancePersistsInterruptedAttempt(t *testing.T) {
 	if err := attempt.Finish(); err != nil {
 		t.Fatal(err)
 	}
+	// A provider close that ignored the first pass's deadline can return after Finish.
+	attempt.Record("agent", "fixture-worker", shutdownreceipt.Stopped)
 	final := read()
 	if final.AttemptID != pending.AttemptID || final.Finished == nil || final.Resources[0].Status != shutdownreceipt.Unverified {
 		t.Fatalf("unexpected finalized attempt: %+v", final)

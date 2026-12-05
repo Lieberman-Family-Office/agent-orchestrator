@@ -2101,7 +2101,13 @@ func (m *sideManager) finishSideClose(ctx context.Context, side domain.SideConve
 		m.announce(side.ID)
 		return nil
 	}
-	if err := m.stopSideHost(ctx, side); err != nil {
+	err := m.stopSideHost(ctx, side)
+	status := shutdownreceipt.Outcome(err)
+	if err == nil && m.service.stopProviderHost == nil {
+		status = shutdownreceipt.Unverified
+	}
+	shutdownreceipt.Observe(ctx, "side", side.ID, status)
+	if err != nil {
 		return fmt.Errorf("stop side provider host: %w", err)
 	}
 	m.announce(side.ID)

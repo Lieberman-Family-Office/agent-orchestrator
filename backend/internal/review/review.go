@@ -1430,6 +1430,9 @@ func (e *Engine) TeardownReviewerTerminal(ctx stdctx.Context, workerID domain.Se
 	}
 	unlock := e.lockWorker(workerID)
 	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	reviews, err := e.store.ListReviewsBySession(ctx, workerID)
 	if err != nil {
 		return err
@@ -1438,7 +1441,13 @@ func (e *Engine) TeardownReviewerTerminal(ctx stdctx.Context, workerID domain.Se
 		if review.ReviewerHandleID == "" {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err := e.launcher.Destroy(ctx, review.ReviewerHandleID)
+		if ctx.Err() != nil {
+			return ctx.Err() // The caller no longer owns this teardown pass.
+		}
 		shutdownreceipt.Observe(ctx, "reviewer_pane", review.ReviewerHandleID, shutdownreceipt.Outcome(err))
 		if err != nil {
 			return err

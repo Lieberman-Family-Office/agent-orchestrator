@@ -2064,7 +2064,12 @@ func (s *Service) ShutdownOwners() []domain.ConversationOwner {
 }
 
 func (s *Service) TerminateAllObserved(ctx context.Context, report func(string, string, string)) error {
+	ctx = shutdownreceipt.WithObserver(ctx, report)
+	var sideErr error
 	if s.sides != nil {
+		if runID := s.sides.launchID(); runID != "" {
+			sideErr = s.RetireSideChatLaunch(ctx, runID)
+		}
 		s.sides.stopAllObserved(report)
 	}
 	owners := s.ShutdownOwners()
@@ -2081,7 +2086,7 @@ func (s *Service) TerminateAllObserved(ctx context.Context, report func(string, 
 	}
 	workers.Wait()
 	close(errs)
-	var failures []error
+	failures := []error{sideErr}
 	for err := range errs {
 		failures = append(failures, err)
 	}

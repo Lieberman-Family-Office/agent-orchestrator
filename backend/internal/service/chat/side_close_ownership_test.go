@@ -12,6 +12,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/shutdownreceipt"
 )
 
 type closeOwnershipParentStore struct{ Store }
@@ -83,6 +84,50 @@ func TestSideCloseRetiresOwnershipBeforeEffects(t *testing.T) {
 				t.Fatal("late callback resurrected drained cleanup")
 			}
 		})
+	}
+}
+
+func TestQuitReportsSideHostOutcomeAfterRuntimeRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		err    error
+	}{
+		{"confirmed_stopped", nil}, {"failed", errors.New("host refused shutdown")}, {"unverified", context.DeadlineExceeded},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			svc, side, conv := closeOwnershipFixture(t, t.TempDir(), true)
+			svc.sides.runtimes[side.ID] = &sideRuntime{side: side, conv: conv, cancel: func() {}}
+			svc.stopProviderHost = func(_ context.Context, host domain.SessionID) error {
+				if host != domain.SessionID(side.ProviderHostID) || len(svc.ShutdownSides()) != 0 {
+					t.Fatal("expected teardown of the removed side host")
+				}
+				return tc.err
+			}
+			var outcomes []string
+			ctx := shutdownreceipt.WithObserver(t.Context(), func(kind, id, status string) {
+				if kind == "side" && id == side.ID {
+					outcomes = append(outcomes, status)
+				}
+			})
+			err := svc.closeSessionSides(ctx, side.SessionID)
+			if !errors.Is(err, tc.err) || len(outcomes) != 1 || outcomes[0] != tc.status {
+				t.Fatalf("outcomes=%v err=%v", outcomes, err)
+			}
+		})
+	}
+}
+
+func TestFinalQuitRetiresRemainingSideHost(t *testing.T) {
+	svc, side, _ := closeOwnershipFixture(t, t.TempDir(), true)
+	svc.stopProviderHost = func(context.Context, domain.SessionID) error { return nil }
+	var got string
+	err := svc.TerminateAllObserved(t.Context(), func(kind, id, status string) {
+		if kind == "side" && id == side.ID {
+			got = status
+		}
+	})
+	if err != nil || got != shutdownreceipt.Stopped {
+		t.Fatalf("side=%q err=%v", got, err)
 	}
 }
 

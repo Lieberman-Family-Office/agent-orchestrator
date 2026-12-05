@@ -87,6 +87,9 @@ func (a *Attempt) set(kind, id, status string, at time.Time) {
 func (a *Attempt) Record(kind, id, status string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.receipt.Finished != nil {
+		return // A late reviewer must not rewrite a finalized attempt.
+	}
 	a.set(kind, id, status, time.Now().UTC())
 	if err := a.save(); err != nil {
 		a.err = err

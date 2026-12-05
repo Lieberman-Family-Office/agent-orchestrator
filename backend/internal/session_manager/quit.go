@@ -35,13 +35,24 @@ func (m *Manager) StopAgentsForQuitObserved(ctx context.Context, report func(str
 			if shellErr != nil {
 				report("shells", string(rec.ID), shutdownreceipt.Outcome(shellErr))
 			}
-			reviewErr := m.teardownReviewerTerminal(ctx, rec.ID)
+			// A reviewer may be inside a provider's non-cancellable close. Do not
+			// spend the final controller pass's budget waiting for that adapter.
+			reviewDone := make(chan error, 1)
+			go func() { reviewDone <- m.teardownReviewerTerminal(ctx, rec.ID) }()
+			var reviewErr error
+			select {
+			case reviewErr = <-reviewDone:
+			case <-ctx.Done():
+				reviewErr = ctx.Err()
+			}
 			if reviewErr != nil {
 				report("reviewer", string(rec.ID), shutdownreceipt.Outcome(reviewErr))
 			}
 			attempted := true
 			var stopErr error
-			if rec.Activity.State == domain.ActivityExited {
+			if ctx.Err() != nil {
+				stopErr = ctx.Err()
+			} else if rec.Activity.State == domain.ActivityExited {
 				// A disconnected controller can still have a surviving provider host.
 				if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat || rec.Metadata.RuntimeHandleID != "" {
 					stopErr = m.releaseTerminalRuntime(ctx, rec)

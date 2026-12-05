@@ -31,7 +31,9 @@ function setup(overrides: Partial<QuitOptions> = {}) {
 	const options: QuitOptions = {
 		platform: "darwin",
 		hasTray: () => true,
-		isUpdateRestartRequested: () => false,
+		preserveAgents: () => false,
+		confirmAgentQuit: vi.fn(async () => true),
+		quitCanceled: vi.fn(),
 		hasWindow: () => true,
 		closeWindow: vi.fn(),
 		hideDock: vi.fn(),
@@ -81,58 +83,56 @@ describe("desktop quit", () => {
 		expect(options.quit).not.toHaveBeenCalled();
 	});
 
-	it("waits for an explicit full-quit preview and respects cancellation", async () => {
-		const { controller, options } = setup();
-		const confirm = vi.fn(async () => false);
-		await controller.previewQuit(confirm);
-		expect(options.quit).not.toHaveBeenCalled();
-		expect(confirm).toHaveBeenCalledOnce();
-	});
-
-	it("allows explicit full quit and its cleanup continuation", () => {
-		const { options, controller, event } = setup();
-		controller.quitCompletely();
-		expect(options.quit).toHaveBeenCalledOnce();
-		expect(controller.handleBeforeQuit(event)).toBe(false);
-		expect(controller.handleBeforeQuit(event)).toBe(false);
-		expect(event.preventDefault).not.toHaveBeenCalled();
-		expect(options.closeWindow).not.toHaveBeenCalled();
-	});
-
-	it("restores ordinary background quit after a full-quit draft warning is canceled", () => {
-		const { options, controller, event } = setup();
-		controller.quitCompletely();
-		controller.cancelQuit();
+	it.each([
+		["darwin", true], ["darwin", false], ["win32", false], ["linux", false],
+	] as const)("previews full quit once on %s (tray=%s) before cleanup", async (platform, tray) => {
+		const { options, controller, event } = setup({ platform, hasTray: () => tray });
+		if (tray) controller.quitCompletely();
 		expect(controller.handleBeforeQuit(event)).toBe(true);
-		expect(options.closeWindow).toHaveBeenCalledOnce();
+		expect(controller.handleBeforeQuit(event)).toBe(true);
+		expect(event.preventDefault).toHaveBeenCalledTimes(2);
+		expect(options.confirmAgentQuit).toHaveBeenCalledOnce();
+		await vi.waitFor(() => expect(options.quit).toHaveBeenCalledTimes(tray ? 2 : 1));
+		expect(controller.handleBeforeQuit(event)).toBe(false);
+		expect(controller.handleBeforeQuit(event)).toBe(false);
+		expect(options.closeWindow).not.toHaveBeenCalled();
+		controller.cancelQuit(); // A subsequent draft warning can still veto the full quit.
+		expect(controller.handleBeforeQuit(event)).toBe(true);
+		if (tray) expect(options.closeWindow).toHaveBeenCalledOnce();
+		else expect(options.confirmAgentQuit).toHaveBeenCalledTimes(2);
 	});
 
-	it("allows update restart, then backgrounds again if the update is canceled", () => {
+	it("restores the last-window close path when the preview is canceled", async () => {
+		const { controller, options, event } = setup({ platform: "linux", hasWindow: () => false, confirmAgentQuit: async () => false });
+		expect(controller.handleBeforeQuit(event)).toBe(true);
+		await vi.waitFor(() => expect(options.quitCanceled).toHaveBeenCalledOnce());
+		expect(options.quit).not.toHaveBeenCalled();
+	});
+
+	it("ignores a stale preview answer after an updater takes over", async () => {
+		let restarting = false;
+		let answer!: (value: boolean) => void;
+		const { options, controller, event } = setup({ platform: "win32", preserveAgents: () => restarting,
+			confirmAgentQuit: () => new Promise<boolean>((resolve) => { answer = resolve; }),
+		});
+		expect(controller.handleBeforeQuit(event)).toBe(true);
+		restarting = true;
+		expect(controller.handleBeforeQuit(event)).toBe(false);
+		restarting = false;
+		answer(true);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(options.quit).not.toHaveBeenCalled();
+		expect(controller.handleBeforeQuit(event)).toBe(true);
+	});
+
+	it("skips the preview during an update restart, then backgrounds on ordinary macOS quit", () => {
 		let restarting = true;
-		const { controller, event } = setup({ isUpdateRestartRequested: () => restarting });
+		const { options, controller, event } = setup({ preserveAgents: () => restarting });
 		expect(controller.handleBeforeQuit(event)).toBe(false);
 		restarting = false;
 		expect(controller.handleBeforeQuit(event)).toBe(true);
-	});
-
-	it.each<NodeJS.Platform>(["win32", "linux"])("keeps %s quit behavior unchanged", (platform) => {
-		const { controller, event } = setup({ platform });
-		expect(controller.handleBeforeQuit(event)).toBe(false);
-		expect(event.preventDefault).not.toHaveBeenCalled();
-	});
-
-	it("really exits if the tray could not be created, including early startup", () => {
-		const { controller, event } = setup({ hasTray: () => false });
-		expect(controller.handleBeforeQuit(event)).toBe(false);
-		expect(event.preventDefault).not.toHaveBeenCalled();
-	});
-
-	it("does not intercept a full-quit cleanup continuation after background eligibility is revoked", () => {
-		let canBackground = true;
-		const { controller, event } = setup({ hasTray: () => canBackground });
-		canBackground = false;
-		expect(controller.handleBeforeQuit(event)).toBe(false);
-		expect(event.preventDefault).not.toHaveBeenCalled();
+		expect(options.closeWindow).toHaveBeenCalledOnce();
+		expect(options.confirmAgentQuit).not.toHaveBeenCalled();
 	});
 });
 
