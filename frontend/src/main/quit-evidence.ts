@@ -18,6 +18,27 @@ export function quitPreview(body: unknown, locale: AppLocale): string {
 	return ids.sort().join("\n") || t["pr.fact.none"];
 }
 
+export function createLaunchQuitReceipt(isReady: () => boolean, isQuitting: () => boolean) {
+	let consumed = false;
+	let present: (() => Promise<void>) | undefined;
+	function daemonStatusChanged() {
+		if (!present || consumed || !isReady() || isQuitting()) return;
+		// The ready daemon holds the data lock. Claim this launch's read before any await.
+		consumed = true;
+		return present().catch(() => undefined);
+	}
+	return {
+		daemonStatusChanged,
+		windowInitialized(read: () => Promise<string | null>, show: (detail: string) => Promise<unknown>) {
+			present = async () => {
+				const detail = await read();
+				if (detail && !isQuitting()) await show(detail);
+			};
+			return daemonStatusChanged();
+		},
+	};
+}
+
 export async function previousQuit(dataDir: string, locale: AppLocale): Promise<string | null> {
 	const t = trayCatalogs[locale];
 	try {
