@@ -956,6 +956,13 @@ type SessionNumFloor struct {
 	MaxNum   int64
 }
 
+type SessionOpeningTurn struct {
+	SessionID         domain.SessionID
+	TurnID            string
+	ResumedRevision   int64
+	ResumedGeneration string
+}
+
 type SessionSearchDeleted struct {
 	SessionID string
 }

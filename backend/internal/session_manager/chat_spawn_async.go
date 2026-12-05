@@ -294,6 +294,7 @@ func (m *Manager) completeAsyncChatSpawn(ctx context.Context, in asyncChatSpawn)
 		// The opening prompt is already a queued turn; the drain below delivers
 		// it together with anything typed while this was starting.
 		promptQueued: true,
+		selection:    in.selection,
 	}); err != nil {
 		started(err)
 		m.failAsyncChatSpawn(ctx, id, err)
@@ -311,7 +312,12 @@ func (m *Manager) completeAsyncChatSpawn(ctx context.Context, in asyncChatSpawn)
 	m.logAsyncChatSpawnStage(id, "queue_drain", stageStarted)
 	taskName, cancelNaming = m.startTaskNaming(in.cfg, in.record, in.project.Config)
 	stageStarted = time.Now()
-	if _, err := m.setProvisionState(ctx, id, domain.SessionProvisionReady, ""); err != nil {
+	if in.selection != nil {
+		err = m.completeInterruptedStart(ctx, id, in.selection)
+	} else {
+		_, err = m.setProvisionState(ctx, id, domain.SessionProvisionReady, "")
+	}
+	if err != nil {
 		m.failAsyncChatSpawn(ctx, id, err)
 		return
 	}

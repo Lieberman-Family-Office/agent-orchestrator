@@ -1417,6 +1417,14 @@ func (s *Service) HasLiveChatController(sessionID domain.SessionID) bool {
 	return controller != nil && controller.State() != ports.ChatControllerStopped
 }
 
+// HasLiveChatGeneration verifies that the selected launch still owns the live controller.
+func (s *Service) HasLiveChatGeneration(id domain.SessionID, generation string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c := s.controllers[id]
+	return c != nil && c.Generation() == generation && c.State() != ports.ChatControllerStopped
+}
+
 // HasLiveControllerForOwner is the typed-owner form used by reviewer chats.
 func (s *Service) HasLiveControllerForOwner(owner domain.ConversationOwner) bool {
 	controller, err := s.ControllerForOwner(owner)

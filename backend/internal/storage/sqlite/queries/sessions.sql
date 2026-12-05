@@ -555,9 +555,30 @@ WHERE id = sqlc.arg(id)
 
 -- name: ClaimInterruptedStart :execrows
 UPDATE sessions SET provision_state = 'provisioning', provision_error = '', updated_at = sqlc.arg(updated_at)
-WHERE id = sqlc.arg(id) AND project_id = sqlc.arg(project_id) AND created_at = sqlc.arg(created_at)
-  AND revision = sqlc.arg(expected_revision) AND is_terminated = 0
-  AND provision_state = 'failed' AND provision_error = sqlc.arg(provision_error);
+WHERE sessions.id = sqlc.arg(id) AND sessions.project_id = sqlc.arg(project_id) AND sessions.created_at = sqlc.arg(created_at)
+  AND sessions.revision = sqlc.arg(expected_revision) AND sessions.is_terminated = 0
+  AND provision_state = 'failed' AND provision_error = sqlc.arg(provision_error)
+  AND EXISTS (SELECT 1 FROM session_opening_turns o
+      JOIN conversation_turns t ON t.id = o.turn_id
+      JOIN conversations c ON c.id = t.conversation_id
+      WHERE o.session_id = sessions.id AND c.current_session_id = sessions.id
+        AND t.state = 'queued' AND t.promotion_started_at IS NULL AND t.rolled_back_at IS NULL);
+
+-- name: RecordSessionOpeningTurn :exec
+INSERT INTO session_opening_turns (session_id, turn_id) VALUES (?, ?);
+
+-- name: RecordInterruptedResume :execrows
+UPDATE session_opening_turns SET resumed_revision = sqlc.arg(resumed_revision), resumed_generation = sqlc.arg(generation)
+WHERE session_id = sqlc.arg(session_id) AND EXISTS (SELECT 1 FROM sessions s
+    WHERE s.id = session_opening_turns.session_id AND s.is_terminated = 0
+      AND s.provision_state = 'provisioning' AND s.controller_generation = sqlc.arg(generation)
+      AND s.provider_conversation_id <> '')
+  AND EXISTS (SELECT 1 FROM conversation_turns t WHERE t.id = session_opening_turns.turn_id
+      AND t.provider_turn_id <> '' AND t.rolled_back_at IS NULL);
+
+-- name: HasInterruptedResumeReceipt :one
+SELECT EXISTS (SELECT 1 FROM session_opening_turns
+    WHERE session_id = ? AND resumed_revision = ? AND resumed_generation = ?);
 
 -- name: SetSessionProvisionState :execrows
 -- Publish start-up progress for an asynchronous Chat spawn. Deliberately narrow:

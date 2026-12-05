@@ -35,7 +35,36 @@ func TestInterruptedResume(t *testing.T) {
 	if err := st.UpsertProject(ctx, project); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := st.CreateSession(ctx, domain.SessionRecord{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat, ProvisionState: domain.SessionProvisionProvisioning, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()})
+	seed := domain.SessionRecord{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat, ProvisionState: domain.SessionProvisionProvisioning, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+	for _, followup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("crash before opening prompt, followup=%t", followup), func(t *testing.T) {
+			partial, err := st.CreateSession(ctx, seed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if followup {
+				if _, err := chat.QueueUserMessage(ctx, partial.ID, ports.ChatUserMessage{Text: "not the opening task", Origin: domain.MessageOriginHuman}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.FailInterruptedProvisioning(ctx); err != nil {
+				t.Fatal(err)
+			}
+			partial, err = m.getRecord(ctx, partial.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := m.ResumeInterrupted(ctx, partial.ID, partial.ProjectID, partial.CreatedAt, partial.Revision)
+			if !errors.Is(err, ErrInterruptedStartChanged) || out != "" || starts.Load() != 0 {
+				t.Fatalf("outcome=%q err=%v starts=%d", out, err, starts.Load())
+			}
+			current, err := m.getRecord(ctx, partial.ID)
+			if err != nil || current.Revision != partial.Revision || current.ProvisionState != domain.SessionProvisionFailed {
+				t.Fatalf("refused resume mutated session: revision=%d state=%s err=%v", current.Revision, current.ProvisionState, err)
+			}
+		})
+	}
+	rec, err := st.CreateSession(ctx, seed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +111,16 @@ func TestInterruptedResume(t *testing.T) {
 	// Discard the first acknowledgement. Reconcile against the same live incarnation.
 	if out, err := resume(); err != nil || out != "already_resumed" {
 		t.Fatalf("replay: %s %v", out, err)
+	}
+	if out, err := m.ResumeInterrupted(ctx, rec.ID, rec.ProjectID, rec.CreatedAt, rec.Revision-1); !errors.Is(err, ErrInterruptedStartChanged) || out != "" {
+		t.Fatalf("unclaimed revision replay: %q %v", out, err)
+	}
+	// A replacement may retain the same provider thread. Its generation is not the selected attempt's.
+	if err := st.ClaimChatControllerGeneration(ctx, rec.ID, "replacement-generation"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := resume(); !errors.Is(err, ErrInterruptedStartChanged) || out != "" {
+		t.Fatalf("replacement replay: %q %v", out, err)
 	}
 	conv, err := st.ConversationForSession(ctx, rec.ID)
 	if err != nil {

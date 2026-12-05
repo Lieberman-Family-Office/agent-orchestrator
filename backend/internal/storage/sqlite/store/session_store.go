@@ -241,6 +241,27 @@ func (s *Store) ClaimInterruptedStart(ctx context.Context, rec domain.SessionRec
 	return n == 1, err
 }
 
+// CompleteInterruptedStart publishes readiness and the replay receipt in the same commit.
+func (s *Store) CompleteInterruptedStart(ctx context.Context, id domain.SessionID, revision int64, generation string, now time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "complete interrupted start", func(q *gen.Queries) error {
+		n, err := q.RecordInterruptedResume(ctx, gen.RecordInterruptedResumeParams{SessionID: id, ResumedRevision: revision, Generation: generation})
+		if err != nil {
+			return err
+		}
+		if n != 1 || generation == "" {
+			return errors.New("cannot confirm the opening task and its controller")
+		}
+		_, err = q.SetSessionProvisionState(ctx, gen.SetSessionProvisionStateParams{ID: id, ProvisionState: domain.SessionProvisionReady, UpdatedAt: now})
+		return err
+	})
+}
+
+func (s *Store) HasInterruptedResumeReceipt(ctx context.Context, id domain.SessionID, revision int64, generation string) (bool, error) {
+	return s.qr.HasInterruptedResumeReceipt(ctx, gen.HasInterruptedResumeReceiptParams{SessionID: id, ResumedRevision: revision, ResumedGeneration: generation})
+}
+
 // SetSessionProvisionState publishes an asynchronous Chat spawn's progress. It
 // writes only these two fields: the background start races the controller
 // commit, which owns the rest of the row.

@@ -1447,6 +1447,11 @@ func (s *Store) appendUserMessage(
 		} else if err := q.InsertReviewConversationTurn(ctx, gen.InsertReviewConversationTurnParams{ID: turnID, ConversationID: conversationID, HandledBySessionID: session, HandledByReviewID: nullableString(reviewID), ControllerGeneration: generation, RetryOfTurnID: nullableString(retryOfTurnID), State: domain.TurnStateQueued, RequestedAt: now}); err != nil {
 			return fmt.Errorf("insert reviewer turn: %w", err)
 		}
+		if generation == "" && msg.SpawnOpeningPrompt && reviewID == "" {
+			if err := q.RecordSessionOpeningTurn(ctx, gen.RecordSessionOpeningTurnParams{SessionID: session, TurnID: turnID}); err != nil {
+				return fmt.Errorf("record queued opening task: %w", err)
+			}
+		}
 		if retryOfTurnID != "" && !autoResume {
 			if _, err := q.SetConversationTurnAutoResume(ctx, gen.SetConversationTurnAutoResumeParams{
 				ID: retryOfTurnID, ConversationID: conversationID,

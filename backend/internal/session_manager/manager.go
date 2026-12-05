@@ -4064,7 +4064,7 @@ func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, r
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrNotFound)
 	}
 	if selection != nil {
-		if err := m.checkInterruptedSelection(rec, selection); err != nil {
+		if err := m.checkInterruptedSelection(ctx, rec, selection); err != nil {
 			return RestoreResult{}, err
 		}
 		if selection.already {

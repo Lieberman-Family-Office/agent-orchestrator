@@ -43,6 +43,10 @@ func (l integrationChatLauncher) HasLiveChatController(id domain.SessionID) bool
 	return l.service.HasLiveChatController(id)
 }
 
+func (l integrationChatLauncher) HasLiveChatGeneration(id domain.SessionID, generation string) bool {
+	return l.service.HasLiveChatGeneration(id, generation)
+}
+
 func (l integrationChatLauncher) ArmChatHandoff(ctx context.Context, id domain.SessionID, policy domain.SessionInterfaceTransitionPolicy) error {
 	return l.service.ArmChatHandoff(ctx, id, policy)
 }
@@ -64,7 +68,7 @@ func (l integrationChatLauncher) DrainChatQueue(ctx context.Context, id domain.S
 }
 
 func (l integrationChatLauncher) QueueChatPrompt(ctx context.Context, id domain.SessionID, text string) (string, error) {
-	turn, err := l.service.QueueUserMessage(ctx, id, ports.ChatUserMessage{Text: text, Origin: domain.MessageOriginHuman})
+	turn, err := l.service.QueueUserMessage(ctx, id, ports.ChatUserMessage{Text: text, Origin: domain.MessageOriginHuman, SpawnOpeningPrompt: true})
 	if err != nil {
 		return "", err
 	}

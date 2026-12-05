@@ -220,6 +220,7 @@ type chatSpawn struct {
 	// (asynchronous spawn). The controller drains it; sending it again here
 	// would deliver the user's brief twice.
 	promptQueued bool
+	selection    *interruptedSelection
 }
 
 // launchChatController starts the provider controller for a chat session and
@@ -342,6 +343,9 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 			)
 			completionErr = commitErr
 			controllerCommitted = completionErr == nil
+			if controllerCommitted && in.selection != nil {
+				in.selection.generation = started.ControllerGeneration
+			}
 			return ChatControllerCommit{
 				Conversation: committedConversation,
 				ControllerOwner: chatControllerOwner(
