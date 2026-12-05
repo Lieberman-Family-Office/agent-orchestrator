@@ -123,7 +123,8 @@ func TestTimestampRepairTriggerInventory(t *testing.T) {
 	// sessions_cdc_update also watches role_agent, which repair never writes.
 	// Fork project guards add one verified revision write per repaired project.
 	// TestRepairProjectRevisionWritesRemainGuarded covers that write and rejects extras.
-	const reviewed = "acee7e766917499ccb35301022c3488570810236a76ba55bd982a7c62c3a2270"
+	// pr_evidence_refresh_cdc fires only on evidence_stale updates; timestamp repair never sets it.
+	const reviewed = "594a6e12495fcae852be501bf427b673893fefe0edbeadd72b5d4b4287fb4d88"
 	if got := fmt.Sprintf("%x", hash.Sum(nil)); got != reviewed {
 		t.Fatalf("timestamp trigger inventory changed; review preservation logic before updating fingerprint: %s", got)
 	}
