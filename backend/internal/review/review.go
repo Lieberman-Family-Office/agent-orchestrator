@@ -21,6 +21,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/shutdownreceipt"
 )
 
 // ErrInvalid and ErrNotFound let the transport layer map failures to 422/404.
@@ -1437,7 +1438,9 @@ func (e *Engine) TeardownReviewerTerminal(ctx stdctx.Context, workerID domain.Se
 		if review.ReviewerHandleID == "" {
 			continue
 		}
-		if err := e.launcher.Destroy(ctx, review.ReviewerHandleID); err != nil {
+		err := e.launcher.Destroy(ctx, review.ReviewerHandleID)
+		shutdownreceipt.Observe(ctx, "reviewer_pane", review.ReviewerHandleID, shutdownreceipt.Outcome(err))
+		if err != nil {
 			return err
 		}
 	}

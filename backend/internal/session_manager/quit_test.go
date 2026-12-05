@@ -2,10 +2,31 @@ package sessionmanager
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
+
+type quitReviewer struct{ ReviewerTerminator }
+
+func (quitReviewer) TeardownReviewerTerminal(context.Context, domain.SessionID) error {
+	return context.DeadlineExceeded
+}
+
+func TestFullQuitResourceOutcomes(t *testing.T) {
+	m, store, _, _ := newManager()
+	store.sessions["worker"] = domain.SessionRecord{ID: "worker", ProjectID: "mer", Activity: domain.Activity{State: domain.ActivityIdle}, Metadata: domain.SessionMetadata{RuntimeHandleID: "fixture", RuntimeLaunchID: "launch"}}
+	m.SetShellTerminalCloser(&fakeShellTerminalCloser{err: errors.New("fixture failure")})
+	m.SetReviewerTerminator(quitReviewer{})
+	outcomes := map[string]string{}
+	_ = m.StopAgentsForQuitObserved(context.Background(), func(kind, id, state string) { outcomes[kind+"/"+id] = state })
+	want := map[string]string{"agent/worker": "confirmed_stopped", "shells/worker": "failed", "reviewer/worker": "unverified"}
+	if !reflect.DeepEqual(outcomes, want) {
+		t.Fatalf("resource outcomes = %v, want %v", outcomes, want)
+	}
+}
 
 func TestStopAgentsForQuitPreservesResumableSession(t *testing.T) {
 	for _, state := range []domain.ActivityState{domain.ActivityIdle, domain.ActivityExited} {

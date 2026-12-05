@@ -1,6 +1,30 @@
 import { describe, expect, it, vi } from "vitest";
 import { createDesktopQuitController, hideWindowsForQuit, type HideableWindow } from "./desktop-quit";
 
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { previousQuit, quitPreview } from "./quit-evidence";
+
+it("previews only local nonterminated sessions; missing evidence is not zero", () => {
+	expect(quitPreview({sessions:[{id:"worker-b",isTerminated:false},{id:"archived",isTerminated:true}]}, "en")).toBe("worker-b");
+	expect(quitPreview({sessions:[]}, "en")).toBe("None");
+	expect(quitPreview({sessions:[{id:"older"}]}, "en")).toBe("Unavailable");
+});
+
+it("reads the previous attempt without replay and preserves uncertain outcomes", async () => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), "ao-r5-"));
+	try {
+		expect(await previousQuit(dir,"en")).toBeNull();
+		await writeFile(path.join(dir,"last-shutdown.json"), JSON.stringify({attemptId:"fixture",mode:"full_quit",startedAt:"2026-12-04T12:00:00Z",inventoryKnown:true,resources:[{id:"worker",kind:"agent",status:"confirmed_stopped"},{id:"timeout",kind:"shell",status:"unverified"}]}));
+		const detail = await previousQuit(dir,"en");
+		expect(detail).toContain("Interrupted");
+		expect(detail).toContain("worker: Stopped");
+		expect(detail).toContain("timeout: Unknown");
+		expect(await previousQuit(dir,"en")).toBe(detail);
+	} finally {await rm(dir,{recursive:true,force:true});}
+});
+
 type QuitOptions = Parameters<typeof createDesktopQuitController>[0];
 
 function setup(overrides: Partial<QuitOptions> = {}) {
@@ -55,6 +79,14 @@ describe("desktop quit", () => {
 		expect(options.hideDock).toHaveBeenCalledOnce();
 		expect(options.closeWindow).not.toHaveBeenCalled();
 		expect(options.quit).not.toHaveBeenCalled();
+	});
+
+	it("waits for an explicit full-quit preview and respects cancellation", async () => {
+		const { controller, options } = setup();
+		const confirm = vi.fn(async () => false);
+		await controller.previewQuit(confirm);
+		expect(options.quit).not.toHaveBeenCalled();
+		expect(confirm).toHaveBeenCalledOnce();
 	});
 
 	it("allows explicit full quit and its cleanup continuation", () => {

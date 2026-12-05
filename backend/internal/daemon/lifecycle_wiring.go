@@ -294,7 +294,7 @@ type sessionLifecycle interface {
 	RestoreAll(ctx context.Context) error
 	WaitBackgroundWorkers(ctx context.Context) error
 	WaitAgentSwitchWorkers(ctx context.Context) error
-	StopAgentsForQuit(ctx context.Context) error
+	StopAgentsForQuitObserved(ctx context.Context, report func(string, string, string)) error
 	Kill(ctx context.Context, id domain.SessionID) (bool, error)
 	StopTUITurn(ctx context.Context, id domain.SessionID) error
 	Send(ctx context.Context, id domain.SessionID, message string, attachment *ports.SpawnAttachment) error

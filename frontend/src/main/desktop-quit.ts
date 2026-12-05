@@ -29,6 +29,7 @@ export function createDesktopQuitController(options: {
 }) {
 	let quitCompletelyRequested = false;
 	let hideDockOnWindowClosed = false;
+	let previewOpen = false;
 
 	return {
 		handleBeforeQuit(event: QuitEvent): boolean {
@@ -58,6 +59,16 @@ export function createDesktopQuitController(options: {
 		},
 		windowCloseCanceled(): void {
 			hideDockOnWindowClosed = false;
+		},
+		async previewQuit(confirm: () => Promise<boolean>): Promise<void> {
+			if (previewOpen || quitCompletelyRequested) return;
+			previewOpen = true;
+			try {
+				if (await confirm() && !quitCompletelyRequested && !options.isUpdateRestartRequested()) {
+					quitCompletelyRequested = true;
+					options.quit();
+				}
+			} finally { previewOpen = false; }
 		},
 		quitCompletely(): void {
 			quitCompletelyRequested = true;

@@ -142,6 +142,8 @@ import { OPEN_SESSION_DEEP_LINK_CHANNEL, normalizeSessionDeepLink } from "./shar
 import { createTrayController, type TrayController } from "./main/tray";
 import { createTrayLifecycle, isTrayEnabled } from "./main/tray-lifecycle";
 import { createDesktopQuitController, hideWindowsForQuit } from "./main/desktop-quit";
+import { previousQuit, quitPreview } from "./main/quit-evidence";
+import { trayCatalogs } from "./main/tray-catalog.generated";
 import { requestDesktopShutdown } from "./main/desktop-shutdown";
 import { createQuitConfirmController } from "./main/quit-confirm";
 import {
@@ -4956,7 +4958,25 @@ app.whenReady().then(async () => {
 		trayController = createTrayController({
 			focusWindow: focusMainWindow,
 			openSession: trayLifecycle.openSession,
-			quitCompletely: desktopQuit.quitCompletely,
+			quitCompletely: () => void desktopQuit.previewQuit(async () => {
+				const locale = keybindingRunFile ? (await readUiSettings(path.dirname(keybindingRunFile))).locale : initialUiSettings.locale;
+				const t = trayCatalogs[locale];
+				let detail = t["usage.unavailable"];
+				const port = daemonStatus.state === "ready" ? daemonStatus.port : undefined;
+				if (keepDaemonAlive(process.env)) detail = t["pr.fact.none"];
+				else if (port && keybindingRunFile) {
+					try {
+						const info = parseRunFile(await readFile(keybindingRunFile,"utf8"));
+						if (info?.port === port && info.owner !== "app") detail = t["pr.fact.none"];
+						else if (info?.port === port && info.appRunId === appRunId) {
+							const res = await fetch(`http://127.0.0.1:${port}/api/v1/sessions`, { redirect: "error", signal: AbortSignal.timeout(3000) });
+							if (res.ok) detail = quitPreview(await res.json(),locale);
+						}
+					} catch { /* Unavailable is not an empty list. */ }
+				}
+				const { response } = await dialog.showMessageBox({ type:"warning", message:t["tray.quitPreview"], detail, buttons:[t["confirm.cancel"], t["tray.quit"]], defaultId:0, cancelId:0 });
+				return response === 1;
+			}).catch(() => undefined),
 			locale: initialUiSettings.locale,
 		});
 	}
@@ -4981,7 +5001,7 @@ app.whenReady().then(async () => {
 	// when the daemon is already ready by the time the window exists. Windows
 	// keeps the old order until this path has been tried there.
 	const daemonStartsWithWindow = process.platform !== "win32";
-	if (daemonStartsWithWindow) void startDaemon();
+	const bootDaemon = daemonStartsWithWindow ? startDaemon() : undefined;
 	await createWindow();
 	if (browserQuitRequested) return;
 	// Not awaited: launch must not wait on this network fetch (up to 10 s). It
@@ -4997,7 +5017,12 @@ app.whenReady().then(async () => {
 				}))
 			.catch((err) => console.warn("desktop version floor check failed:", err));
 	}
-	if (!daemonStartsWithWindow) void startDaemon();
+	void (bootDaemon ?? startDaemon()).then(async (status) => {
+		// A ready daemon holds the data lock. Its predecessor cannot still be finalizing the receipt.
+		if (status.state !== "ready" || browserQuitRequested) return;
+		const detail = await previousQuit(desktopDataDir, initialUiSettings.locale);
+		if (detail && !browserQuitRequested) await dialog.showMessageBox({ type: "info", message: trayCatalogs[initialUiSettings.locale]["tray.quitReceipt"], detail });
+	}).catch(() => undefined);
 	initAutoUpdates();
 
 	// Windows/Linux: on first launch, the deep-link URL may arrive as a

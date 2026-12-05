@@ -6396,6 +6396,21 @@ func TestServiceStopAllReturnsByDeadlineWhenControllerGateIsHeld(t *testing.T) {
 	t.Fatal("healthy controller remained registered after StopAll initiated detach")
 }
 
+func TestShutdownReceiptReplacementDetach(t *testing.T) {
+	provider := &recoveryDetachedConversation{terminatingConversation: &terminatingConversation{fakeConversation: newFakeConversation()}}
+	provider.retained.Store(true)
+	h := newHarnessWithConversation(t, provider)
+	got := ""
+	h.svc.StopAllObserved(context.Background(), func(kind, id, state string) {
+		if kind == "provider:session" && id == string(testSession) {
+			got = state
+		}
+	})
+	if got != "preserved" || provider.terminated.Load() {
+		t.Fatalf("detach outcome=%q terminated=%v", got, provider.terminated.Load())
+	}
+}
+
 func TestServiceStopAllOnlyDetachesPersistentConversation(t *testing.T) {
 	provider := &terminatingConversation{fakeConversation: newFakeConversation()}
 	h := newHarnessWithConversation(t, provider)

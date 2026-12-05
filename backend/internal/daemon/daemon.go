@@ -95,6 +95,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/terminaltitle"
 	usagesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/usage"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
+	"github.com/aoagents/agent-orchestrator/backend/internal/shutdownreceipt"
 	"github.com/aoagents/agent-orchestrator/backend/internal/skillassets"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
@@ -1398,6 +1399,49 @@ func Run(buildVersion string) (retErr error) {
 		}
 		return err
 	}
+	var quitAttempt *shutdownreceipt.Attempt
+	beginQuit := func(full bool) error {
+		mode := "replacement"
+		var resources []shutdownreceipt.Resource
+		known := true
+		if full {
+			mode = "full_quit"
+			probe, cancel := context.WithTimeout(context.Background(), time.Second)
+			records, err := store.ListAllSessions(probe)
+			defer cancel()
+			known = err == nil
+			for _, r := range records {
+				if r.IsTerminated || r.IsTaskPreparation {
+					continue
+				}
+				resources = append(resources, shutdownreceipt.Resource{Kind: "agent", ID: string(r.ID)})
+				shells, err := store.SelectShellTerminalsBySessionID(probe, r.ID)
+				known = known && err == nil
+				for _, sh := range shells {
+					if sh.EndedAt == nil {
+						resources = append(resources, shutdownreceipt.Resource{Kind: "shell", ID: sh.HandleID})
+					}
+				}
+			}
+			reviewers, err := store.ListLiveReviewerHandles(probe)
+			known = known && err == nil
+			for _, h := range reviewers {
+				resources = append(resources, shutdownreceipt.Resource{Kind: "reviewer_pane", ID: h.HandleID})
+			}
+		}
+		for _, id := range chatSvc.ShutdownSides() {
+			resources = append(resources, shutdownreceipt.Resource{Kind: "side", ID: id})
+		}
+		for _, owner := range chatSvc.ShutdownOwners() {
+			resources = append(resources, shutdownreceipt.Resource{Kind: "provider:" + string(owner.Kind), ID: owner.ID})
+		}
+		a, err := shutdownreceipt.Begin(cfg.DataDir, mode, resources, known)
+		if err == nil {
+			quitAttempt = a
+		}
+		return err
+	}
+	srv.SetShutdownRecorder(beginQuit)
 	browserLive.SetLoopbackBaseURL("http://" + srv.Addr().String())
 	previewDone := preview.NewPoller(store, sessionSvc, "http://"+srv.Addr().String(), preview.PollerConfig{
 		Logger:       log,
@@ -1642,6 +1686,7 @@ func Run(buildVersion string) (retErr error) {
 		}()
 	})
 
+	srv.RequestShutdown() // Also prepare a replacement attempt on an unexpected server exit.
 	shutdownFields := map[string]any{"stopAgents": srv.StopAgentsRequested()}
 	if cause := context.Cause(ctx); cause != nil && ctx.Err() != nil {
 		shutdownFields["cause"] = "signal"
@@ -1708,15 +1753,22 @@ func Run(buildVersion string) (retErr error) {
 		chatStopTimeout = max(chatStopTimeout, 30*time.Second)
 	}
 	chatStopCtx, chatCancel := context.WithTimeout(context.Background(), chatStopTimeout)
+	report := func(kind, id, status string) {
+		if quitAttempt != nil {
+			quitAttempt.Record(kind, id, status)
+		}
+	}
 	if srv.StopAgentsRequested() {
-		if err := sessMgr.StopAgentsForQuit(chatStopCtx); err != nil {
+		agentCtx, agentCancel := context.WithTimeout(chatStopCtx, chatStopTimeout*2/3)
+		if err := sessMgr.StopAgentsForQuitObserved(agentCtx, report); err != nil {
 			log.Error("desktop quit agent shutdown", "err", err)
 		}
-		if err := chatSvc.TerminateAll(chatStopCtx); err != nil {
+		agentCancel()
+		if err := chatSvc.TerminateAllObserved(chatStopCtx, report); err != nil {
 			log.Error("desktop quit chat shutdown", "err", err)
 		}
 	} else {
-		chatSvc.StopAll(chatStopCtx)
+		chatSvc.StopAllObserved(chatStopCtx, report)
 	}
 	chatCancel()
 	if usageDone != nil {
@@ -1745,6 +1797,9 @@ func Run(buildVersion string) (retErr error) {
 	}
 	if err := cdcPipe.Stop(); err != nil {
 		log.Error("cdc pipeline shutdown", "err", err)
+	}
+	if quitAttempt != nil {
+		runErr = errors.Join(runErr, quitAttempt.Finish())
 	}
 	return runErr
 }

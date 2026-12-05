@@ -13,6 +13,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/shutdownreceipt"
 )
 
 const maxSideExcerptContextBytes = 512 * 1024
@@ -1598,7 +1599,21 @@ func (m *sideManager) awaitSideTurn(ctx context.Context, runtime *sideRuntime, s
 	}
 }
 
-func (m *sideManager) stopAll() {
+func (s *Service) ShutdownSides() []string {
+	if s.sides == nil {
+		return nil
+	}
+	m := s.sides
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := make([]string, 0, len(m.runtimes))
+	for _, r := range m.runtimes {
+		ids = append(ids, r.side.ID)
+	}
+	return ids
+}
+
+func (m *sideManager) stopAllObserved(report func(string, string, string)) {
 	m.cancel()
 	m.mu.Lock()
 	for _, cancel := range m.preparing {
@@ -1609,9 +1624,15 @@ func (m *sideManager) stopAll() {
 	m.mu.Unlock()
 	for _, runtime := range runtimes {
 		runtime.cancel()
-		if err := runtime.conv.Close(); err != nil {
+		err := runtime.conv.Close()
+		status := shutdownreceipt.Unverified
+		if err != nil {
+			status = shutdownreceipt.Outcome(err)
 			m.service.log.Warn("side detach failed", "side", runtime.side.ID, "error", err)
+		} else if r, ok := runtime.conv.(ports.ChatProviderRetentionReporter); ok && r.ProviderRetained() {
+			status = shutdownreceipt.Preserved
 		}
+		report("side", runtime.side.ID, status)
 	}
 }
 

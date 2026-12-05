@@ -370,7 +370,7 @@ func TestSideRecoveryResumesAcceptedTurnWithoutResending(t *testing.T) {
 	}
 	svc := New(Options{AppRunID: "launch", Sessions: sideSessionReader{}})
 	m := svc.sides
-	defer m.stopAll()
+	defer m.stopAllObserved(func(string, string, string) {})
 	_, _ = m.store.ClaimSideLaunch(ctx, "launch", now)
 	recovered, err := m.store.(*memorySideStore).recover("launch", records, now)
 	if err != nil {
