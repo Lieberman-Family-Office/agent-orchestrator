@@ -1950,6 +1950,33 @@ func TestPoll_PartialReviewRefreshUsesMergeMode(t *testing.T) {
 	}
 }
 
+func TestPoll_NewHeadDoesNotInheritEvidence(t *testing.T) {
+	store := testStoreWithSession()
+	local := knownPR(1)
+	local.Review = domain.ReviewApproved
+	local.CIObservedAt = time.Unix(11, 0).UTC()
+	store.prs["p-1"] = []domain.PullRequest{local}
+	next := testObs(1)
+	next.PR.HeadSHA, next.CI.HeadSHA = "sha2", "sha2"
+	next.CI.Partial = true
+	provider := &fakeProvider{
+		repoGuards:   map[string]ports.SCMGuardResult{prKey(testRepo, 0): {ETag: "repo"}},
+		observations: map[string]ports.SCMObservation{prKey(testRepo, 1): next},
+		reviewErr:    errors.New("review unavailable"),
+	}
+	obs := newTestObserver(store, provider, nil, time.Unix(300, 0).UTC())
+	if err := obs.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.writes) != 1 || provider.reviewCalls != 1 {
+		t.Fatalf("writes=%d review reads=%d", len(store.writes), provider.reviewCalls)
+	}
+	pr := store.writes[0].pr
+	if pr.HeadSHA != "sha2" || !pr.CIObservedAt.IsZero() || !pr.ReviewObservedAt.IsZero() || pr.Review == domain.ReviewApproved {
+		t.Fatalf("head=%s CI observed=%v review observed=%v decision=%s", pr.HeadSHA, pr.CIObservedAt, pr.ReviewObservedAt, pr.Review)
+	}
+}
+
 func TestPoll_PartialCIPreservesDurableChecks(t *testing.T) {
 	store := testStoreWithSession()
 	local := knownPR(1)

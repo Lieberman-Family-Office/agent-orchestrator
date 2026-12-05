@@ -258,6 +258,16 @@ func TestActionServiceMerge_MergesAPRThatNeedsNoReview(t *testing.T) {
 	}
 }
 
+func TestActionServiceMerge_ProviderHeadChangesAfterView(t *testing.T) {
+	view, scm := mergeableActionFixture()
+	scm.observation.PR.HeadSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	svc := NewActionService(ActionDeps{Store: &fakeActionStore{pr: view, ok: true}, Reader: scm, Merger: scm})
+	_, err := svc.Merge(context.Background(), MergeRequest{PRID: "42", PRURL: view.URL, ExpectedHeadSHA: view.HeadSHA})
+	if !errors.Is(err, ErrPRHeadChanged) || scm.mergeCalls != 0 {
+		t.Fatalf("changed provider head: err=%v merge calls=%d", err, scm.mergeCalls)
+	}
+}
+
 func TestActionServiceMerge_FailsClosedForStaleHeadOrReadiness(t *testing.T) {
 	pr, scm := mergeableActionFixture()
 	svc := NewActionService(ActionDeps{Store: &fakeActionStore{pr: pr, ok: true}, Reader: scm, Merger: scm})

@@ -1884,7 +1884,8 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 			decision = obs.Review.Decision
 		}
 		updatedAtProvider := obs.PR.UpdatedAtProvider
-		if !forcedFor(forced, s.known) && !o.needsReviewRefresh(pkey, s.known, decision, hasObs, updatedAtProvider, now) {
+		headChanged := hasObs && obs.PR.HeadSHA != s.known.HeadSHA
+		if !headChanged && !forcedFor(forced, s.known) && !o.needsReviewRefresh(pkey, s.known, decision, hasObs, updatedAtProvider, now) {
 			continue
 		}
 		// A rate-limited provider gets no calls until its cooldown ends, a forced
@@ -1898,7 +1899,7 @@ func (o *Observer) refreshReviews(ctx context.Context, subjects map[string]*subj
 		if err != nil {
 			o.logger.Error("scm observer: review refresh failed", "pr", s.known.URL, "err", err)
 			o.cacheSetBool(o.Cache.ReviewRefreshFailed, &o.Cache.reviewFailedOrder, pkey, true)
-			if hasObs {
+			if hasObs && !headChanged {
 				obs.Review.Decision = string(s.known.Review)
 				obs.Review.Threads = nil
 				observations[pkey] = obs
@@ -2058,8 +2059,12 @@ func domainFromObservation(sessionID domain.SessionID, sessionRecord domain.Sess
 	if !obs.Changed.Metadata && !obs.Changed.CI && !local.ObservedAt.IsZero() {
 		observedAt = local.ObservedAt
 	}
+	headChanged := obs.PR.HeadSHA != local.HeadSHA
 	ciObservedAt := local.CIObservedAt
-	if obs.Changed.CI || ciObservedAt.IsZero() {
+	if headChanged {
+		ciObservedAt = time.Time{}
+	}
+	if !obs.CI.Partial && (obs.Changed.CI || (ciObservedAt.IsZero() && !opts.preserveLocalCIHash)) {
 		ciObservedAt = obs.ObservedAt
 	}
 	// Only a successful review-thread fetch establishes a review observation:
@@ -2067,6 +2072,9 @@ func domainFromObservation(sessionID domain.SessionID, sessionRecord domain.Sess
 	// not manufacture one, or a never-fetched review storage would look
 	// complete to the summary gate and publish a known-looking zero.
 	reviewObservedAt := local.ReviewObservedAt
+	if headChanged {
+		reviewObservedAt = time.Time{}
+	}
 	if opts.reviewFetched {
 		reviewObservedAt = obs.ObservedAt
 	}

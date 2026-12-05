@@ -19,6 +19,7 @@ import { AppLink } from "./AppLink";
 import { checkTone, sortedChecks } from "./PRCardDetails";
 import { PRAvatar, PRComments, prCommentCount } from "./PRComments";
 import { PRDescriptionBody } from "./PRDescriptionBody";
+import { PREvidence } from "./PREvidence";
 import { prStateIcon } from "./PRPills";
 import { PRStackSection, usePRStackSection } from "./PRStack";
 import { ProductExternalLink } from "./ProductExternalLink";
@@ -30,7 +31,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 export function useSessionPR(session: WorkspaceSession | undefined, url: string, hostId?: string): SessionPRSummary | undefined {
 	const query = useSessionScmSummary(session?.id, Boolean(session) && !session?.cloud, undefined, false, hostId);
 	if (!session) return undefined;
-	return sessionPRDisplaySummaries(session, query.data?.prs).find((pr) => pr.url === url);
+	return sessionPRDisplaySummaries(session, query.data?.prs, query.isError).find((pr) => pr.url === url);
 }
 
 /** A PR's tab in the session's tab strip, beside its chat and files. */
@@ -334,6 +335,7 @@ export function PRTabPane({ active = true, hostId, onViewInDiff, request, sessio
 								</div>
 							) : null}
 						</div>
+						<PREvidence pr={pr} />
 						<div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-control text-muted-foreground">
 							<PRAuthor pr={pr} />
 							{pr.createdAt ? <span className="shrink-0" title={pr.createdAt}>{formatTimeCompact(pr.createdAt, { longUnits: true })}</span> : null}

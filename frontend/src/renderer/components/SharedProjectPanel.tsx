@@ -155,7 +155,7 @@ function SessionPullRequests({ canDecide, guest, hostId, liveSessionId, openedBy
 	// Only the ones this session opened: a pull request it claimed shows under
 	// the session that opened it, or under the project.
 	const own = new Set(session.prs.map(prDisplayKey));
-	const prs = sessionPRDisplaySummaries(session, scm.data?.prs).filter((pr) => own.has(prDisplayKey(pr)));
+	const prs = sessionPRDisplaySummaries(session, scm.data?.prs, scm.isError).filter((pr) => own.has(prDisplayKey(pr)));
 	return (
 		<section className="flex flex-col gap-1.5 py-1.5" data-shared-project-session={session.id}>
 			<p className="truncate px-1 text-2xs text-muted-foreground">
@@ -232,7 +232,7 @@ function PullRequestRows({ canDecide, guest, hostId, liveSessionId, orgId, proje
 											type="button"
 											size="sm"
 											className="bg-success text-on-foreground hover:bg-success/80 active:bg-success/70"
-											disabled={actions.approve.isPending || actions.reject.isPending || !pr.headSha}
+											disabled={actions.approve.isPending || actions.reject.isPending || !pr.headSha || pr.evidenceStale}
 											onClick={() => actions.approve.mutate({ requestId: request.id, expectedHeadSha: pr.headSha })}
 										>
 											{t("shareProject.approve")}

@@ -24,7 +24,7 @@ func TestPRReviewCompletenessPairContract(t *testing.T) {
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	base := domain.PullRequest{
-		URL: "https://gh/pr/9", SessionID: r.ID, Number: 9,
+		URL: "https://gh/pr/9", SessionID: r.ID, Number: 9, HeadSHA: "old-head",
 		Review: domain.ReviewRequired, UpdatedAt: now, StateChangedAt: now,
 	}
 
@@ -72,6 +72,18 @@ func TestPRReviewCompletenessPairContract(t *testing.T) {
 	if !got.ReviewObservedAt.Equal(full.ReviewObservedAt) || got.ReviewPartial {
 		t.Fatalf("full observation did not replace the pair: got (%v, %t), want (%v, false)",
 			got.ReviewObservedAt, got.ReviewPartial, full.ReviewObservedAt)
+	}
+
+	// A timestamp from another head is not evidence for the new head.
+	newHead := full
+	newHead.HeadSHA = "new-head"
+	newHead.ReviewObservedAt = time.Time{}
+	if err := s.WriteSCMObservation(ctx, newHead, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = s.GetPR(ctx, base.URL)
+	if err != nil || !ok || !got.ReviewObservedAt.IsZero() {
+		t.Fatalf("new head inherited review timestamp: %v ok=%v err=%v", got.ReviewObservedAt, ok, err)
 	}
 
 	// The legacy writer keeps the same contract on insert: no review
