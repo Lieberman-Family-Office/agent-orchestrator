@@ -7590,8 +7590,8 @@ func TestInterruptAndSendRecoversAcceptedPromptAcrossControllerRestart(t *testin
 			}
 			h := &harness{st: st, ctrl: secondController}
 			snapshot := h.awaitSnapshot(t, func(s store.ConversationSnapshot) bool {
-				turn, _ := turnByID(s, pending.ID)
-				return turn.State == domain.TurnStateRunning
+				turn, ok := turnByID(s, pending.ID)
+				return ok && turn.State == domain.TurnStateRunning && turn.ProviderTurnID != ""
 			})
 			states := turnStateByText(t, snapshot)
 			if states["older"] != domain.TurnStateQueued || !reflect.DeepEqual(secondProvider.sentTexts(), []string{"priority"}) {
