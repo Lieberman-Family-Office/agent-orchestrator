@@ -1216,6 +1216,7 @@ func (s *Service) ExitAgent(ctx context.Context, id domain.SessionID) (ExitAgent
 	return ExitAgentOutcome{Session: session}, nil
 }
 
+// ResumeInterrupted requests a guarded resume for the selected interrupted start and returns its outcome.
 func (s *Service) ResumeInterrupted(ctx context.Context, id domain.SessionID, project domain.ProjectID, created time.Time, revision int64) (string, error) {
 	m, ok := s.manager.(interface {
 		ResumeInterrupted(context.Context, domain.SessionID, domain.ProjectID, time.Time, int64) (string, error)

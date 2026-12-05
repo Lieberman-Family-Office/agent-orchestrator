@@ -1599,6 +1599,7 @@ func (m *sideManager) awaitSideTurn(ctx context.Context, runtime *sideRuntime, s
 	}
 }
 
+// ShutdownSides lists side chat IDs with a registered runtime.
 func (s *Service) ShutdownSides() []string {
 	if s.sides == nil {
 		return nil

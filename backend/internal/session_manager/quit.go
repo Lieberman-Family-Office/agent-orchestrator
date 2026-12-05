@@ -15,6 +15,7 @@ func (m *Manager) StopAgentsForQuit(ctx context.Context) error {
 	return m.StopAgentsForQuitObserved(ctx, func(string, string, string) {})
 }
 
+// StopAgentsForQuitObserved releases session processes on quit and reports teardown outcomes without removing worktrees.
 func (m *Manager) StopAgentsForQuitObserved(ctx context.Context, report func(string, string, string)) error {
 	ctx = shutdownreceipt.WithObserver(ctx, report)
 	records, err := m.store.ListAllSessions(ctx)

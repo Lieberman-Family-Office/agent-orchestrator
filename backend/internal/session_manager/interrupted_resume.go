@@ -8,7 +8,10 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
+// ErrInterruptedStartChanged indicates that the selected start can no longer be confirmed.
 var ErrInterruptedStartChanged = errors.New("interrupted start no longer matches the selected revision")
+
+// ErrInterruptedSetup indicates that the project has Setup scripts that guarded resume cannot run.
 var ErrInterruptedSetup = errors.New("guarded Resume does not run project Setup scripts")
 
 type interruptedStartStore interface {
@@ -34,6 +37,7 @@ func InterruptedStartRevision(rec domain.SessionRecord) *int64 {
 	return &rec.Revision
 }
 
+// ResumeInterrupted resumes the selected interrupted start or confirms an earlier resume against the live controller.
 func (m *Manager) ResumeInterrupted(ctx context.Context, id domain.SessionID, project domain.ProjectID, created time.Time, revision int64) (string, error) {
 	s := &interruptedSelection{project: project, created: created, revision: revision, done: make(chan struct{})}
 	_, err := m.resumeAgentGuarded(ctx, id, false, s)
@@ -79,7 +83,10 @@ func (m *Manager) claimInterruptedStart(ctx context.Context, rec domain.SessionR
 }
 
 func (m *Manager) completeInterruptedStart(ctx context.Context, id domain.SessionID, s *interruptedSelection) error {
-	store := m.store.(interruptedStartStore) // verified when the selected revision was claimed
+	store, ok := m.store.(interruptedStartStore)
+	if !ok {
+		return errors.New("guarded Resume store unavailable")
+	}
 	if err := store.CompleteInterruptedStart(ctx, id, s.revision, s.generation, m.clock()); err != nil {
 		return err
 	}

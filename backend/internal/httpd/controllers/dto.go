@@ -1359,12 +1359,14 @@ type ExitAgentResponse struct {
 	Session   SessionView      `json:"session"`
 }
 
+// ResumeInterruptedRequest identifies the interrupted start selected for resume.
 type ResumeInterruptedRequest struct {
 	ProjectID        domain.ProjectID `json:"projectId"`
 	CreatedAt        time.Time        `json:"createdAt"`
 	ExpectedRevision *int64           `json:"expectedRevision" minimum:"0"`
 }
 
+// ResumeInterruptedResponse reports whether this request resumed the session or confirmed an earlier resume.
 type ResumeInterruptedResponse struct {
 	SessionID domain.SessionID `json:"sessionId"`
 	Outcome   string           `json:"outcome" enum:"resumed,already_resumed"`

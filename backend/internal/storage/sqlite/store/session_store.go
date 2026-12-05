@@ -234,6 +234,7 @@ func (s *Store) SetTaskPreparationBase(ctx context.Context, id domain.SessionID,
 	return rows > 0, nil
 }
 
+// ClaimInterruptedStart moves a matching failed session to provisioning if its opening turn is still queued.
 func (s *Store) ClaimInterruptedStart(ctx context.Context, rec domain.SessionRecord, now time.Time) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -258,6 +259,7 @@ func (s *Store) CompleteInterruptedStart(ctx context.Context, id domain.SessionI
 	})
 }
 
+// HasInterruptedResumeReceipt checks whether the opening turn records this revision and controller generation.
 func (s *Store) HasInterruptedResumeReceipt(ctx context.Context, id domain.SessionID, revision int64, generation string) (bool, error) {
 	return s.qr.HasInterruptedResumeReceipt(ctx, gen.HasInterruptedResumeReceiptParams{SessionID: id, ResumedRevision: revision, ResumedGeneration: generation})
 }

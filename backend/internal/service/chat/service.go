@@ -2053,6 +2053,7 @@ func (s *Service) TerminateAll(ctx context.Context) error {
 	return s.TerminateAllObserved(ctx, func(string, string, string) {})
 }
 
+// ShutdownOwners lists conversation owners with a registered controller.
 func (s *Service) ShutdownOwners() []domain.ConversationOwner {
 	s.mu.RLock()
 	owners := make([]domain.ConversationOwner, 0, len(s.ownerControllers))
@@ -2063,6 +2064,7 @@ func (s *Service) ShutdownOwners() []domain.ConversationOwner {
 	return owners
 }
 
+// TerminateAllObserved tears down side chats and stops owned providers for quit, reporting teardown outcomes.
 func (s *Service) TerminateAllObserved(ctx context.Context, report func(string, string, string)) error {
 	ctx = shutdownreceipt.WithObserver(ctx, report)
 	var sideErr error
@@ -2098,6 +2100,7 @@ func (s *Service) StopAll(ctx context.Context) {
 	s.StopAllObserved(ctx, func(string, string, string) {})
 }
 
+// StopAllObserved detaches controllers for daemon replacement and reports observed side chat and provider outcomes.
 func (s *Service) StopAllObserved(ctx context.Context, report func(string, string, string)) {
 	if s.sides != nil {
 		s.sides.stopAllObserved(report)

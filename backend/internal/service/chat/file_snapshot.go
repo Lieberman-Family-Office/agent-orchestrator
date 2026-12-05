@@ -187,6 +187,7 @@ func (c *Controller) snapshotFiles(ctx context.Context, turnIDs []string) (strin
 	return "captured", ""
 }
 
+// ErrSnapshotRequired indicates that dispatch was blocked because a required file snapshot was unavailable.
 var ErrSnapshotRequired = errors.New("project requires a file snapshot before dispatch")
 
 func captureFailureReason(ctx context.Context, err error) string {
