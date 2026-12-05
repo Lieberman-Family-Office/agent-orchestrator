@@ -1,4 +1,5 @@
 {
+	"chat.snapshot.unavailable": "Yalnızca konuşma: dosya anlık görüntüsü kullanılamıyor",
 	"settings.updates.checkUnavailable": "Güncelleme denetimi şu anda kullanılamıyor. Daha sonra tekrar deneyebilirsiniz.",
 	"chat.automation.hide": "Otomasyon mesajlarını gizle",
 	"chat.automation.show": "Göster",

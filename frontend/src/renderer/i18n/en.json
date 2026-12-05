@@ -1,4 +1,5 @@
 {
+	"chat.snapshot.unavailable": "Conversation only — file snapshot unavailable",
 	"settings.updates.checkUnavailable": "Update check unavailable. You can try again later.",
 	"chat.automation.hide": "Hide automation messages",
 	"chat.automation.show": "Show",

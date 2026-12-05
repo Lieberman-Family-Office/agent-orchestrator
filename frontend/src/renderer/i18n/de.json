@@ -1,4 +1,5 @@
 {
+	"chat.snapshot.unavailable": "Nur Unterhaltung – Dateisicherung nicht verfügbar",
 	"settings.updates.checkUnavailable": "Updatesuche nicht verfügbar. Versuche es später erneut.",
 	"chat.automation.hide": "Automatisierungsnachrichten ausblenden",
 	"chat.automation.show": "Anzeigen",

@@ -1,4 +1,5 @@
 {
+	"chat.snapshot.unavailable": "대화만 해당: 파일 스냅샷을 사용할 수 없음",
 	"settings.updates.checkUnavailable": "업데이트를 확인할 수 없습니다. 나중에 다시 시도하세요.",
 	"chat.automation.hide": "자동화 메시지 숨기기",
 	"chat.automation.show": "표시",

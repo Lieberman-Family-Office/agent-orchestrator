@@ -1,4 +1,5 @@
 {
+	"chat.snapshot.unavailable": "Somente a conversa: captura dos arquivos indisponível",
 	"settings.updates.checkUnavailable": "A verificação de atualizações está indisponível. Tente novamente mais tarde.",
 	"chat.automation.hide": "Ocultar mensagens de automação",
 	"chat.automation.show": "Mostrar",

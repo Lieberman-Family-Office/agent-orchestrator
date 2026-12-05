@@ -1,4 +1,5 @@
 {
+	"chat.snapshot.unavailable": "会話のみ：ファイルのスナップショットは利用できません",
 	"settings.updates.checkUnavailable": "更新を確認できません。後でもう一度お試しください。",
 	"chat.automation.hide": "自動化メッセージを非表示",
 	"chat.automation.show": "表示",

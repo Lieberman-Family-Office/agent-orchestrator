@@ -1,4 +1,5 @@
 {
+	"chat.snapshot.unavailable": "Только переписка: снимок файлов недоступен",
 	"settings.updates.checkUnavailable": "Проверка обновлений недоступна. Повторите попытку позже.",
 	"chat.automation.hide": "Скрыть сообщения автоматизации",
 	"chat.automation.show": "Показать",

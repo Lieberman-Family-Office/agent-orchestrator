@@ -6677,6 +6677,7 @@ const TurnGroup = memo(function TurnGroup({
 		// settles fades where it was rather than against some outer ancestor.
 		<div className="relative flex min-w-0 flex-col gap-2.5">
 			{body}
+			{group.snapshotUnavailable && <p className="text-xs text-muted-foreground">{t("chat.snapshot.unavailable")}</p>}
 			{/* The live row comes straight after the steps, so the step it names sits
 			    under the work it continues, and the plan reads below it. Once the turn
 			    settles the row fades away and "Worked for" takes over at the top of the
@@ -7079,6 +7080,7 @@ function sameGroup(a: TimelineGroup, b: TimelineGroup): boolean {
 	return (
 		a.anchor === b.anchor &&
 		a.turnId === b.turnId &&
+		a.snapshotUnavailable === b.snapshotUnavailable &&
 		a.live === b.live &&
 		a.liveStartupLabel === b.liveStartupLabel &&
 		a.rollbackable === b.rollbackable &&
@@ -7184,6 +7186,7 @@ const LOGIN_RETRY_WINDOW_MS = 60_000;
 
 type TimelineGroup = {
 	key: string;
+	snapshotUnavailable?: boolean;
 	turnId?: string;
 	/** Where this group sits in the timeline: the lowest sequence it contains. */
 	anchor: number;
@@ -7750,6 +7753,7 @@ function groupByTurn(snapshot: ConversationSnapshot, { controllerStopped = false
 			// A turn opened by a keyed human message keeps the key its echo had.
 			key: existing ? `${turnId}:after:${looseSequence}` : itemKey(item) === item.id ? byTurn.get(turnId)?.groupKey ?? `${turnId}-${item.sequence}` : itemKey(item),
 			turnId,
+			snapshotUnavailable: !existing && byTurn.get(turnId)?.snapshotCoverage === "unavailable",
 			// A partial-history anchor must not pull an answer across loose output.
 			anchor: existing || anchor < looseSequence ? item.sequence : anchor,
 			items: [item],

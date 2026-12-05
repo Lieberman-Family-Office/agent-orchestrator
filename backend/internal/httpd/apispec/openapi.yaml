@@ -20761,6 +20761,15 @@ components:
           type: string
         rolledBack:
           type: boolean
+        snapshotCoverage:
+          enum:
+          - captured
+          - unavailable
+          - not_applicable
+          - unknown
+          type: string
+        snapshotReason:
+          type: string
         startedAt:
           type:
           - "null"
@@ -23280,6 +23289,8 @@ components:
           items:
             type: string
           type: array
+        requireFileSnapshot:
+          type: boolean
         reviewers:
           items:
             $ref: '#/components/schemas/DomainReviewerConfig'

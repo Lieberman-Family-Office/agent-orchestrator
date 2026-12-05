@@ -114,6 +114,7 @@ type containerReapConfig struct {
 // --config-json. Every domain key must be modeled here, or set-config drops it
 // (TestProjectConfigMirrorsDomainJSONKeys guards this).
 type projectConfig struct {
+	RequireFileSnapshot   bool                 `json:"requireFileSnapshot,omitempty"`
 	ContainerReap         *containerReapConfig `json:"containerReap,omitempty"`
 	CanonicalRepoURL      string               `json:"canonicalRepoURL,omitempty"`
 	DefaultBranch         string               `json:"defaultBranch,omitempty"`

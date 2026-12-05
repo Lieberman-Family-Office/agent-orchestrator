@@ -447,6 +447,8 @@ type ConversationTurn struct {
 	BatchDeliveryKind             string
 	BatchDeliverySteerID          string
 	ArtifactsJson                 string
+	SnapshotCoverage              string
+	SnapshotReason                string
 }
 
 type Cue struct {

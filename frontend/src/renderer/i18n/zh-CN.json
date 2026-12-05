@@ -1,4 +1,5 @@
 {
+	"chat.snapshot.unavailable": "仅限对话：文件快照不可用",
 	"settings.updates.checkUnavailable": "暂时无法检查更新。请稍后重试。",
 	"chat.automation.hide": "隐藏自动化消息",
 	"chat.automation.show": "显示",

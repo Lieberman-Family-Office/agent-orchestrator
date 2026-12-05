@@ -32,6 +32,12 @@ function idleSnapshot(): ConversationSnapshot {
 }
 
 describe("ChatWorkspace rollback", () => {
+	it("shows snapshot coverage at capture failure without opening a preview", () => {
+		const snapshot = idleSnapshot();
+		snapshot.turns = snapshot.turns.map((turn, i) => i ? turn : { ...turn, snapshotCoverage: "unavailable" });
+		render(<ChatWorkspace snapshot={snapshot} />);
+		expect(screen.getByText("Conversation only — file snapshot unavailable")).toBeVisible();
+	});
 	it("offers an undo on each settled turn and reports the clicked turn", async () => {
 		const onRollback = vi.fn();
 		render(<ChatWorkspace snapshot={idleSnapshot()} onRollback={onRollback} />);

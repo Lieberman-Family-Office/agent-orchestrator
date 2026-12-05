@@ -1714,6 +1714,20 @@ func (s *Store) MarkTurnDispatching(ctx context.Context, turnID string) error {
 	return nil
 }
 
+// RecordSnapshotCoverage binds a single capture to all its turn IDs before dispatch.
+func (s *Store) RecordSnapshotCoverage(ctx context.Context, conversation string, ids []string, state, reason string) error {
+	q, unlock := s.conversationWriter(ctx)
+	defer unlock()
+	n, err := q.RecordSnapshotCoverage(ctx, gen.RecordSnapshotCoverageParams{ConversationID: conversation, TurnIds: ids, SnapshotCoverage: state, SnapshotReason: reason})
+	if err != nil {
+		return fmt.Errorf("record snapshot coverage: %w", err)
+	}
+	if n != int64(len(ids)) {
+		return domain.ErrNoConversationTurn
+	}
+	return nil
+}
+
 // RecordProviderInput saves the exact combined text for native replay. A normal
 // send records it before provider I/O; an accepted steer records it afterward.
 func (s *Store) RecordProviderInput(ctx context.Context, turnID, text string) error {
@@ -5192,6 +5206,8 @@ func turnToDomain(row gen.ConversationTurn) domain.ConversationTurn {
 		BranchID:                      row.BranchID,
 		HandledBySessionID:            row.HandledBySessionID,
 		ProviderTurnID:                row.ProviderTurnID,
+		SnapshotCoverage:              row.SnapshotCoverage,
+		SnapshotReason:                row.SnapshotReason,
 		InterruptTargetProviderTurnID: row.InterruptTargetProviderTurnID,
 		InterruptDelivered:            row.InterruptDelivered,
 		State:                         row.State,

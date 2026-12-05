@@ -1,4 +1,5 @@
 {
+	"chat.snapshot.unavailable": "Conversation uniquement : instantané des fichiers indisponible",
 	"settings.updates.checkUnavailable": "La recherche de mises à jour est indisponible. Réessayez plus tard.",
 	"chat.automation.hide": "Masquer les messages d’automatisation",
 	"chat.automation.show": "Afficher",

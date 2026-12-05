@@ -7170,6 +7170,9 @@ export interface components {
             requestedAt: string;
             retryOfTurnId?: string;
             rolledBack?: boolean;
+            /** @enum {string} */
+            snapshotCoverage?: "captured" | "unavailable" | "not_applicable" | "unknown";
+            snapshotReason?: string;
             startedAt?: null | string;
             /** @enum {string} */
             state: "queued" | "running" | "completed" | "recovered" | "interrupted" | "failed" | "cancelled";
@@ -8112,6 +8115,7 @@ export interface components {
             orchestratorRulesFile?: string;
             postCreate?: string[];
             preRemove?: string[];
+            requireFileSnapshot?: boolean;
             reviewers?: components["schemas"]["DomainReviewerConfig"][];
             sessionPrefix?: string;
             symlinks?: string[];
