@@ -6688,7 +6688,7 @@ func testAdapterRecoveryDetachPreservesRunningTurnForAdoption(t *testing.T, stop
 	adopted.emit(ports.ChatEvent{Kind: ports.ChatEventTurnCompleted, ProviderTurnID: running.ProviderTurnID, TurnState: domain.TurnStateCompleted})
 	awaitStoreSnapshot(t, h.st, ctrl.ConversationID(), func(s store.ConversationSnapshot) bool {
 		states := turnStateByText(t, s)
-		return states["keep running"] == domain.TurnStateCompleted && states["after recovery"] == domain.TurnStateRunning
+		return states["keep running"] == domain.TurnStateCompleted && states["after recovery"] == domain.TurnStateRunning && adopted.sendCallCount() > 0
 	})
 	if sent := adopted.sentTexts(); !reflect.DeepEqual(sent, []string{"after recovery"}) {
 		t.Fatalf("retained queue delivery: %v", sent)

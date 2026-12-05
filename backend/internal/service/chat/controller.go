@@ -2336,7 +2336,7 @@ func (c *Controller) dispatch(
 	ids := append([]string{turnID}, followers...)
 	coverage, reason := c.snapshotFiles(ctx, ids)
 	captureErr := c.store.RecordSnapshotCoverage(context.WithoutCancel(ctx), c.conversation.ID, ids, coverage, reason)
-	if captureErr == nil && coverage != "captured" {
+	if captureErr == nil && coverage != "captured" && c.conversation.ProjectID != "" {
 		project, found, err := c.store.GetProject(ctx, string(c.conversation.ProjectID))
 		switch {
 		case err != nil:
