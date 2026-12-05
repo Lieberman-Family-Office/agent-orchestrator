@@ -286,6 +286,25 @@ func TestRollbackRouteRestoresFilesOnlyWhenAsked(t *testing.T) {
 	assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_BODY")
 }
 
+func TestRollbackRouteReportsReconciliationAfterProviderSuccess(t *testing.T) {
+	split := &chatsvc.RollbackSplit{Files: "restored", Provider: "rolled_back", Database: "unconfirmed", Cause: domain.ErrNoConversationTurn}
+	srv := newChatTestServer(t, &fakeChatService{rollback: fmt.Errorf("update history: %w", split)})
+	body, status, _ := doRequest(t, srv, http.MethodPost,
+		"/api/v1/sessions/ao-1/conversation/turns/turn-7/rollback", `{"restoreFiles":true,"planId":"plan-1"}`)
+	assertErrorCode(t, body, status, http.StatusConflict, "CHAT_ROLLBACK_RECONCILE")
+	var got struct {
+		Message string
+		Details map[string]string
+	}
+	mustJSON(t, body, &got)
+	if got.Details["files"] != "restored" || got.Details["provider"] != "rolled_back" || got.Details["database"] != "unconfirmed" {
+		t.Fatalf("rollback outcomes = %v", got.Details)
+	}
+	if got.Message != "Rollback needs reconciliation: files restored, provider rolled_back, AO history unconfirmed. Do not repeat the rollback." {
+		t.Fatalf("operator message = %q", got.Message)
+	}
+}
+
 func TestRollbackPreviewRouteListsEveryFile(t *testing.T) {
 	changes := []filesnapshot.Change{
 		{Path: "a.go", Kind: filesnapshot.ChangeReverted},

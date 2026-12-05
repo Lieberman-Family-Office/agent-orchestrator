@@ -1643,6 +1643,7 @@ function ChatWorkspaceContent({
 	// The turn a confirmation is open for. Undo is not reversible and it changes what
 	// the agent knows, so it is never one click.
 	const [confirming, setConfirming] = useState<string | undefined>(undefined);
+	const [rollbackReconciliation, setRollbackReconciliation] = useState<string>();
 	const previewRollback = useStableCallback(onPreviewRollback);
 	const surfaceRef = useRef<HTMLElement | null>(null);
 	const ownComposerRef = useRef<ChatComposerHandle>(null);
@@ -2394,7 +2395,7 @@ function ChatWorkspaceContent({
 									activateBranchTarget={activateBranchTarget}
 									activateBranchError={activateBranchError}
 									newWorkDisabled={newWorkDisabled}
-									rollbackDisabled={Boolean(durableTurn || rollbackPending || newWorkDisabled)}
+									rollbackDisabled={Boolean(durableTurn || rollbackPending || rollbackReconciliation || newWorkDisabled)}
 									localEchos={localEchos}
 									composerSends={composerSends}
 									startup={sessionRole === "orchestrator" ? undefined : startup}
@@ -2418,6 +2419,7 @@ function ChatWorkspaceContent({
 								data-empty={conversationEmpty || undefined}
 								className="mx-auto flex w-full max-w-3xl flex-col gap-2 transition-[max-width] duration-500 ease-out data-[empty]:max-w-2xl"
 							>
+								{rollbackReconciliation ? <p role="alert" className="text-xs text-destructive">{rollbackReconciliation}</p> : null}
 								{discarded > 0 ? <RolledBackNotice count={discarded} /> : null}
 								{limitedTurn?.usageLimit && retryControl ? (
 									<UsageLimitNotice
@@ -2631,8 +2633,12 @@ function ChatWorkspaceContent({
 				onPreview={onPreviewRollback ? previewRollback : undefined}
 				onConfirm={(turnId, filePlanId) => {
 					setConfirming(undefined);
-					void Promise.resolve(onRollback?.(turnId, filePlanId)).catch(() => {
-						// Open it again so the error shows; this also reads the file list fresh.
+					void Promise.resolve(onRollback?.(turnId, filePlanId)).catch((cause: unknown) => {
+						if (apiErrorCode(cause) === "CHAT_ROLLBACK_RECONCILE") {
+							setRollbackReconciliation(apiErrorMessage(cause));
+							return;
+						}
+						// A refusal can be reconsidered against a fresh file list.
 						setConfirming(turnId);
 					});
 				}}
