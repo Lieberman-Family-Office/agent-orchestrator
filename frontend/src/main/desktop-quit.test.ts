@@ -4,7 +4,45 @@ import { createDesktopQuitController, hideWindowsForQuit, type HideableWindow } 
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { previousQuit, quitPreview } from "./quit-evidence";
+import { createLaunchQuitReceipt, previousQuit, quitPreview } from "./quit-evidence";
+
+describe("launch quit receipt", () => {
+	it.each(["window first", "daemon first"])("presents once with %s", async (order) => {
+		let ready = false;
+		let finish!: (detail: string) => void;
+		const read = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
+		const show = vi.fn();
+		const receipt = createLaunchQuitReceipt(() => ready, () => false);
+		if (order === "window first") receipt.windowInitialized(read, show);
+		else {
+			ready = true;
+			receipt.daemonStatusChanged();
+		}
+		expect(read).not.toHaveBeenCalled();
+		ready = true;
+		const pending = order === "window first" ? receipt.daemonStatusChanged() : receipt.windowInitialized(read, show);
+		receipt.daemonStatusChanged();
+		expect(read).toHaveBeenCalledOnce();
+		expect(show).not.toHaveBeenCalled();
+		finish("worker: Unknown");
+		await pending;
+		await receipt.daemonStatusChanged();
+		expect(show).toHaveBeenCalledExactlyOnceWith("worker: Unknown");
+	});
+
+	it("suppresses readback during quit and presentation if quit begins during the read", async () => {
+		let quitting = true;
+		const read = vi.fn(async () => { quitting = true; return "worker: Stopped"; });
+		const show = vi.fn();
+		const receipt = createLaunchQuitReceipt(() => true, () => quitting);
+		await receipt.windowInitialized(read, show);
+		expect(read).not.toHaveBeenCalled();
+		quitting = false;
+		await receipt.daemonStatusChanged();
+		expect(read).toHaveBeenCalledOnce();
+		expect(show).not.toHaveBeenCalled();
+	});
+});
 
 it("previews only local nonterminated sessions; missing evidence is not zero", () => {
 	expect(quitPreview({sessions:[{id:"worker-b",isTerminated:false},{id:"archived",isTerminated:true}]}, "en")).toBe("worker-b");

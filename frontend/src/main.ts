@@ -142,7 +142,7 @@ import { OPEN_SESSION_DEEP_LINK_CHANNEL, normalizeSessionDeepLink } from "./shar
 import { createTrayController, type TrayController } from "./main/tray";
 import { createTrayLifecycle, isTrayEnabled } from "./main/tray-lifecycle";
 import { createDesktopQuitController, hideWindowsForQuit } from "./main/desktop-quit";
-import { previousQuit, quitPreview } from "./main/quit-evidence";
+import { createLaunchQuitReceipt, previousQuit, quitPreview } from "./main/quit-evidence";
 import { trayCatalogs } from "./main/tray-catalog.generated";
 import { requestDesktopShutdown } from "./main/desktop-shutdown";
 import { createQuitConfirmController } from "./main/quit-confirm";
@@ -500,6 +500,7 @@ const browserCleanupPromises = new Set<Promise<void>>();
 let browserQuitCleanupPromise: Promise<void> | null = null;
 let browserCleanupComplete = false;
 let browserQuitRequested = false;
+const launchQuitReceipt = createLaunchQuitReceipt(() => daemonStatus.state === "ready", () => browserQuitRequested);
 let preserveAgentsOnQuit = false;
 let agentQuitCleanupComplete = false;
 let agentQuitCleanupPromise: Promise<void> | null = null;
@@ -922,6 +923,7 @@ function setDaemonStatus(nextStatus: DaemonStatus): void {
 		disposeBrowserStreamLink();
 	}
 	daemonStatus = nextStatus;
+	void launchQuitReceipt.daemonStatusChanged();
 	if (nextStatus.state === "ready") launchTiming.mark("daemonReady");
 	if (nextStatus.state === "ready") void telemetryIdentity.flush();
 	else telemetryIdentity.invalidate();
@@ -5020,7 +5022,7 @@ app.whenReady().then(async () => {
 	// when the daemon is already ready by the time the window exists. Windows
 	// keeps the old order until this path has been tried there.
 	const daemonStartsWithWindow = process.platform !== "win32";
-	const bootDaemon = daemonStartsWithWindow ? startDaemon() : undefined;
+	if (daemonStartsWithWindow) void startDaemon().catch(() => undefined);
 	await createWindow();
 	if (browserQuitRequested) return;
 	// Not awaited: launch must not wait on this network fetch (up to 10 s). It
@@ -5036,12 +5038,11 @@ app.whenReady().then(async () => {
 				}))
 			.catch((err) => console.warn("desktop version floor check failed:", err));
 	}
-	void (bootDaemon ?? startDaemon()).then(async (status) => {
-		// A ready daemon holds the data lock. Its predecessor cannot still be finalizing the receipt.
-		if (status.state !== "ready" || browserQuitRequested) return;
-		const detail = await previousQuit(desktopDataDir, initialUiSettings.locale);
-		if (detail && !browserQuitRequested) await dialog.showMessageBox({ type: "info", message: trayCatalogs[initialUiSettings.locale]["tray.quitReceipt"], detail });
-	}).catch(() => undefined);
+	void launchQuitReceipt.windowInitialized(
+		() => previousQuit(desktopDataDir, initialUiSettings.locale),
+		(detail) => dialog.showMessageBox({ type: "info", message: trayCatalogs[initialUiSettings.locale]["tray.quitReceipt"], detail }),
+	);
+	if (!daemonStartsWithWindow) void startDaemon().catch(() => undefined);
 	initAutoUpdates();
 
 	// Windows/Linux: on first launch, the deep-link URL may arrive as a
