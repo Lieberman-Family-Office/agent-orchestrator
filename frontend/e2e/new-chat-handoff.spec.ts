@@ -44,7 +44,7 @@ async function setup(page: Page, { existingSession = false } = {}) {
 	});
 }
 
-test("renderer: finish skipped agent setup before explicitly sending a disposable first task", async ({ page }) => {
+test("renderer: finish skipped agent setup before explicitly sending a disposable first task @T0", async ({ page }) => {
 	await setup(page);
 	// A new browser context with only the preference written by a confirmed skip.
 	await page.addInitScript(() => {

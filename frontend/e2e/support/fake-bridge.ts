@@ -30,6 +30,8 @@ import { coerceUiSettings, DEFAULT_UI_SETTINGS, type AppLocale } from "../../src
 // not "the boundary works."
 
 export type FakeBridgeOptions = {
+	/** Start with a fresh desktop marker; confirming onboarding persists it across reloads. */
+	firstRun?: boolean;
 	/** Persisted application language. */
 	locale?: AppLocale;
 	/** Version string surfaced by app.getVersion() (Settings > Updates). */
@@ -54,7 +56,7 @@ export async function installFakeBridge(page: Page, opts: FakeBridgeOptions = {}
 		({ enabled: false, channel: "latest", nightlyAck: false, feature: null } satisfies UpdateSettings);
 	const uiSettings = { ...DEFAULT_UI_SETTINGS, locale: opts.locale ?? DEFAULT_UI_SETTINGS.locale };
 	await page.addInitScript(
-		({ version, daemonState, daemonPort, updateStatus, updateSettings, uiSettings }) => {
+		({ version, daemonState, daemonPort, updateStatus, updateSettings, uiSettings, firstRun }) => {
 			const unsubscribe = () => () => undefined;
 			const updateListeners = new Set<(status: UpdateStatus) => void>();
 			let currentUpdateSettings = updateSettings;
@@ -421,8 +423,8 @@ export async function installFakeBridge(page: Page, opts: FakeBridgeOptions = {}
 					setMigration: async () => undefined,
 					getExperimentCohort: async () => null,
 					claimFirstRunExperimentExposure: async () => false,
-					getFirstRunProjectPrompt: async () => "seen",
-					markFirstRunProjectPromptSeen: async () => undefined,
+					getFirstRunProjectPrompt: async () => firstRun && !localStorage.getItem("fixture.firstRunSeen") ? "pending" : "seen",
+					markFirstRunProjectPromptSeen: async () => { if (firstRun) localStorage.setItem("fixture.firstRunSeen", "true"); },
 				},
 				cliLink: {
 					setEnabled: async () => undefined,
@@ -531,7 +533,7 @@ export async function installFakeBridge(page: Page, opts: FakeBridgeOptions = {}
 			};
 			(window as unknown as { ao: unknown }).ao = ao;
 		},
-		{ version, daemonState, daemonPort, updateStatus, updateSettings, uiSettings },
+		{ version, daemonState, daemonPort, updateStatus, updateSettings, uiSettings, firstRun: opts.firstRun ?? false },
 	);
 }
 
