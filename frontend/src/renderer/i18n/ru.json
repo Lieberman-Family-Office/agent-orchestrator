@@ -395,6 +395,8 @@
 	"board.searchClear": "Очистить поиск",
 	"board.searchNoMatches": "Нет сессий по запросу «{{query}}»",
 	"home.folderMissing": "Папка не найдена",
+	"home.finishAgentSetup": "Завершить настройку агента",
+	"home.dismissSetupReminder": "Скрыть напоминание о настройке",
 	"home.getStarted": "Начать",
 	"firstRun.ariaLabel": "Настройка Orchestrator",
 	"firstRun.welcomeBody": "Запускайте несколько агентов одновременно. Вы подключаетесь, только когда вы им нужны.",

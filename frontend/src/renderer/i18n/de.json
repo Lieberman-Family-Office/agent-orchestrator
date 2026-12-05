@@ -437,6 +437,8 @@
 	"board.searchClear": "Suche löschen",
 	"board.searchNoMatches": "Keine Sitzungen passen zu „{{query}}“",
 	"home.folderMissing": "Ordner fehlt",
+	"home.finishAgentSetup": "Einrichtung des Agenten abschließen",
+	"home.dismissSetupReminder": "Einrichtungserinnerung ausblenden",
 	"home.getStarted": "Loslegen",
 	"firstRun.ariaLabel": "Orchestrator einrichten",
 	"firstRun.welcomeBody": "Lass mehrere Coding-Agenten gleichzeitig arbeiten. Du greifst nur ein, wenn sie dich brauchen.",

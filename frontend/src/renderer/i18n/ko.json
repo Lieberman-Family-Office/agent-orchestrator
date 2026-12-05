@@ -437,6 +437,8 @@
 	"board.searchClear": "검색 지우기",
 	"board.searchNoMatches": "“{{query}}”과(와) 일치하는 세션이 없습니다",
 	"home.folderMissing": "폴더가 없습니다",
+	"home.finishAgentSetup": "에이전트 설정 완료하기",
+	"home.dismissSetupReminder": "설정 알림 숨기기",
 	"home.getStarted": "시작하기",
 	"firstRun.ariaLabel": "Orchestrator 설정",
 	"firstRun.welcomeBody": "여러 코딩 에이전트를 동시에 실행하세요. 에이전트가 필요로 할 때만 나서면 됩니다.",

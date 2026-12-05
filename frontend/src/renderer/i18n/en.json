@@ -399,6 +399,8 @@
 	"board.searchClear": "Clear search",
 	"board.searchNoMatches": "No sessions match “{{query}}”",
 	"home.folderMissing": "Folder missing",
+	"home.finishAgentSetup": "Finish agent setup",
+	"home.dismissSetupReminder": "Dismiss setup reminder",
 	"home.getStarted": "Get started",
 	"firstRun.ariaLabel": "Set up Orchestrator",
 	"firstRun.welcomeBody": "Run several coding agents at once. You only step in when they need you.",

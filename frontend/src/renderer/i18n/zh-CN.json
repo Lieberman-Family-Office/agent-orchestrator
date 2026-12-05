@@ -437,6 +437,8 @@
 	"board.searchClear": "清除搜索",
 	"board.searchNoMatches": "没有与“{{query}}”匹配的会话",
 	"home.folderMissing": "文件夹缺失",
+	"home.finishAgentSetup": "完成智能体设置",
+	"home.dismissSetupReminder": "关闭设置提醒",
 	"home.getStarted": "开始使用",
 	"firstRun.ariaLabel": "设置 Orchestrator",
 	"firstRun.welcomeBody": "同时运行多个编程智能体。只有在它们需要你时，你才需要介入。",

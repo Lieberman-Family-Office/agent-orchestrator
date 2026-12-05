@@ -439,6 +439,8 @@
 	"board.searchClear": "Borrar búsqueda",
 	"board.searchNoMatches": "Ninguna sesión coincide con “{{query}}”",
 	"home.folderMissing": "Carpeta no encontrada",
+	"home.finishAgentSetup": "Completar la configuración del agente",
+	"home.dismissSetupReminder": "Descartar el recordatorio de configuración",
 	"home.getStarted": "Empieza",
 	"firstRun.ariaLabel": "Configurar Orchestrator",
 	"firstRun.welcomeBody": "Ejecuta varios agentes de código a la vez. Solo intervienes cuando te necesitan.",

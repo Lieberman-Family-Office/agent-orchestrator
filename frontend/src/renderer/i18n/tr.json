@@ -399,6 +399,8 @@
 	"board.searchClear": "Aramayı temizle",
 	"board.searchNoMatches": "\"{{query}}\" ile eşleşen oturum yok",
 	"home.folderMissing": "Klasör bulunamadı",
+	"home.finishAgentSetup": "Ajan kurulumunu tamamla",
+	"home.dismissSetupReminder": "Kurulum hatırlatıcısını kapat",
 	"home.getStarted": "Başlayın",
 	"firstRun.ariaLabel": "Orchestrator'ı kurun",
 	"firstRun.welcomeBody": "Her biri kendi çalışma alanında olmak üzere birden fazla kodlama aracısını yan yana çalıştırın. Bir proje ekleyerek başlayın.",

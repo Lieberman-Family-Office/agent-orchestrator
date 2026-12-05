@@ -439,6 +439,8 @@
 	"board.searchClear": "Effacer la recherche",
 	"board.searchNoMatches": "Aucune session ne correspond à « {{query}} »",
 	"home.folderMissing": "Dossier manquant",
+	"home.finishAgentSetup": "Terminer la configuration de l’agent",
+	"home.dismissSetupReminder": "Masquer le rappel de configuration",
 	"home.getStarted": "Commencez",
 	"firstRun.ariaLabel": "Configurer Orchestrator",
 	"firstRun.welcomeBody": "Faites tourner plusieurs agents de code en même temps. Vous n'intervenez que lorsqu'ils ont besoin de vous.",

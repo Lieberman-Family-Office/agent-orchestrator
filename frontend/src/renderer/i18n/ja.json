@@ -437,6 +437,8 @@
 	"board.searchClear": "検索をクリア",
 	"board.searchNoMatches": "「{{query}}」に一致するセッションはありません",
 	"home.folderMissing": "フォルダがありません",
+	"home.finishAgentSetup": "エージェントの設定を完了する",
+	"home.dismissSetupReminder": "設定のリマインダーを非表示にする",
 	"home.getStarted": "始めましょう",
 	"firstRun.ariaLabel": "Orchestrator のセットアップ",
 	"firstRun.welcomeBody": "複数のコーディングエージェントを同時に動かせます。あなたが関わるのは、必要なときだけです。",
