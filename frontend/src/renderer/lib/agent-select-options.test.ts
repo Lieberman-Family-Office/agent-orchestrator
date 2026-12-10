@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { components } from "../../api/schema";
-import { buildRankedAgentOptions, defaultProjectAgents, isLaunchableAgent, preferredAgentList, preferredAgentNeedsChecks } from "./agent-select-options";
+import { buildRankedAgentOptions, defaultProjectAgents, hasInstalledAgent, isLaunchableAgent, preferredAgentList, preferredAgentNeedsChecks, readyDefaultAgent } from "./agent-select-options";
 
 type Agent = components["schemas"]["AgentReadinessSnapshot"];
 
@@ -232,6 +232,15 @@ describe("preferredAgentNeedsChecks", () => {
 });
 
 describe("defaultProjectAgents", () => {
+	it("keeps Anthropic Native selectable but never picks it automatically", () => {
+		const native = agent("anthropic-native", "installed", "authorized", 99);
+		expect(buildRankedAgentOptions({ agents: [native], priorityRank, fallbackAgents: [] })[0]).toMatchObject({ id: native.id, disabled: false });
+		expect(hasInstalledAgent([native])).toBe(false);
+		expect(defaultProjectAgents([native])).toEqual(defaultProjectAgents([]));
+		expect(readyDefaultAgent([native])).toBe("");
+		expect(readyDefaultAgent([native, agent("codex")])).toBe("codex");
+	});
+
 	it("starts every role on the most preferred agent", () => {
 		expect(defaultProjectAgents([agent("claude-code", "not_installed"), agent("codex")])).toEqual({
 			workerAgent: "codex",

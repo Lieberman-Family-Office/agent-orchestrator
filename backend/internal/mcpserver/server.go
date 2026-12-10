@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -38,6 +39,7 @@ var Version = "dev"
 // Daemon is the daemon API the tools call. Paths are relative to /api/v1/.
 type Daemon interface {
 	GetJSON(ctx context.Context, path string, out any) error
+	Stream(ctx context.Context, path string) (io.ReadCloser, error)
 	PostJSON(ctx context.Context, path string, body, out any) error
 }
 
@@ -69,15 +71,37 @@ type mcpResponse struct {
 	Error   *mcpError       `json:"error,omitempty"`
 }
 
-func (s *server) serveMCP(ctx context.Context, in io.Reader, out io.Writer) error {
+func (s *server) serveMCP(ctx context.Context, in io.Reader, out io.Writer) (err error) {
+	ctx, cancel := context.WithCancel(ctx)
 	reader := bufio.NewReader(in)
 	encoder := json.NewEncoder(out)
 	state := &mcpState{}
+	var waits waitRequests
+	var output sync.Mutex
+	var writeErr error
+	write := func(resp *mcpResponse) error {
+		output.Lock()
+		defer output.Unlock()
+		if writeErr == nil {
+			writeErr = encoder.Encode(resp)
+			if writeErr != nil {
+				cancel()
+			}
+		}
+		return writeErr
+	}
+	defer func() {
+		cancel()
+		waits.Wait()
+		if err == nil {
+			err = writeErr
+		}
+	}()
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		if line = bytes.TrimSpace(line); len(line) > 0 {
-			if resp := s.handleMCP(ctx, state, line); resp != nil {
-				if err := encoder.Encode(resp); err != nil {
+			if resp := s.handleMCP(ctx, state, line, &waits, write); resp != nil {
+				if err := write(resp); err != nil {
 					return err
 				}
 			}
@@ -91,8 +115,14 @@ func (s *server) serveMCP(ctx context.Context, in io.Reader, out io.Writer) erro
 	}
 }
 
-// handleMCP answers one message; a notification gets no reply.
-func (s *server) handleMCP(ctx context.Context, state *mcpState, line []byte) *mcpResponse {
+// Only a long wait runs concurrently; it does not touch the shared CUA state.
+type waitRequests struct {
+	sync.WaitGroup
+	pending sync.Map // request ID -> context.CancelFunc
+}
+
+// handleMCP answers one message; notifications and asynchronous waits get no immediate reply.
+func (s *server) handleMCP(ctx context.Context, state *mcpState, line []byte, waits *waitRequests, write func(*mcpResponse) error) *mcpResponse {
 	var req mcpRequest
 	if err := json.Unmarshal(line, &req); err != nil {
 		if !json.Valid(line) {
@@ -106,6 +136,16 @@ func (s *server) handleMCP(ctx context.Context, state *mcpState, line []byte) *m
 		return &mcpResponse{JSONRPC: "2.0", ID: id, Error: &mcpError{Code: -32600, Message: "invalid request: " + err.Error()}}
 	}
 	if req.ID == nil {
+		if req.Method == "notifications/cancelled" {
+			var p struct {
+				RequestID json.RawMessage `json:"requestId"`
+			}
+			if json.Unmarshal(req.Params, &p) == nil {
+				if stop, ok := waits.pending.Load(string(p.RequestID)); ok {
+					stop.(context.CancelFunc)()
+				}
+			}
+		}
 		return nil
 	}
 	resp := &mcpResponse{JSONRPC: "2.0", ID: req.ID}
@@ -127,7 +167,11 @@ func (s *server) handleMCP(ctx context.Context, state *mcpState, line []byte) *m
 	case "ping":
 		resp.Result = map[string]any{}
 	case "tools/list":
-		tools := append(append([]map[string]any{}, mcpTools...), s.cuaTools(ctx, state)...)
+		tools := append([]map[string]any{}, mcpTools...)
+		if callerSession() != "" {
+			tools = append(tools, sessionWaitTool)
+		}
+		tools = append(tools, s.cuaTools(ctx, state)...)
 		resp.Result = map[string]any{"tools": tools}
 	case "tools/call":
 		var p struct {
@@ -136,6 +180,25 @@ func (s *server) handleMCP(ctx context.Context, state *mcpState, line []byte) *m
 		}
 		_ = json.Unmarshal(req.Params, &p)
 		switch p.Name {
+		case "session_wait":
+			if callerSession() == "" {
+				resp.Error = &mcpError{Code: -32602, Message: `unknown tool "session_wait"`}
+				break
+			}
+			waitCtx, stop := context.WithCancel(ctx)
+			id := string(req.ID)
+			if _, exists := waits.pending.LoadOrStore(id, stop); exists {
+				stop()
+				resp.Error = &mcpError{Code: -32600, Message: "duplicate request id"}
+				break
+			}
+			waits.Go(func() {
+				defer stop()
+				resp.Result = s.waitResult(waitCtx, p.Arguments)
+				waits.pending.Delete(id)
+				_ = write(resp)
+			})
+			return nil
 		case "html_preview":
 			resp.Result = s.callHTMLPreview(ctx, p.Arguments)
 		case "html_render":

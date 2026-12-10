@@ -755,9 +755,10 @@ describe("TaskComposer", () => {
 		expect(await screen.findByRole("button", { name: "Model" })).toHaveTextContent("GPT-6-Astra");
 	});
 
-	it("keeps a standalone task unselected when no agent is ready", () => {
+	it("keeps a standalone task unselected when only the opt-in native agent is ready", () => {
 		h.agentCatalog = {
 			agents: [
+				agentReadiness("anthropic-native", "Anthropic Native"),
 				agentReadiness("claude-code", "Claude Code", { installation: "not_installed" }),
 				agentReadiness("codex", "Codex", { authentication: "unauthorized" }),
 			],
