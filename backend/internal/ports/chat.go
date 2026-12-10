@@ -374,6 +374,8 @@ type ChatStartConfig struct {
 
 // ChatResumeConfig reattaches to a provider conversation after a restart.
 type ChatResumeConfig struct {
+	// AllowResumeWithoutReplay permits native context recovery when the provider's history exceeds its replay budget.
+	AllowResumeWithoutReplay bool
 	// ReconnectOnly forbids launching a replacement provider during a health check.
 	ReconnectOnly bool
 	// See ChatStartConfig.ProviderIDsScoped.

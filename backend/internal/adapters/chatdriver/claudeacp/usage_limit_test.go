@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/claudecode"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/persistenthost"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -61,6 +63,13 @@ func TestClaudeNativeQuotaMetadata(t *testing.T) {
 }
 
 type quotaFixtureClaudePlugin struct{ binary string }
+
+func (quotaFixtureClaudePlugin) NativeSessionConfigDir(ctx context.Context, env map[string]string) (string, error) {
+	return claudecode.New().NativeSessionConfigDir(ctx, env)
+}
+func (quotaFixtureClaudePlugin) LocateTranscript(ctx context.Context, ref ports.NativeSessionRef) (string, bool, error) {
+	return claudecode.New().LocateTranscript(ctx, ref)
+}
 
 func (p quotaFixtureClaudePlugin) ResolveBinary(context.Context) (string, error) {
 	return p.binary, nil
@@ -166,6 +175,53 @@ func TestClaudeDriverNativeQuotaWireAndRecovery(t *testing.T) {
 	}
 }
 
+// Exercise the packaged driver's wire choice without allocating a multi-GB fixture.
+func TestClaudeOversizedHistoryResume(t *testing.T) {
+	const id = "953a22ba-5daf-493b-9172-a96036471a24"
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AO_CLAUDE_ACP_COMMAND", exe)
+	t.Setenv("AO_TEST_CLAUDE_USAGE_LIMIT_RESPONSE", "{}")
+	t.Setenv("CLAUDE_MODEL_CONFIG", `{"availableModels":["fixture-model"]}`)
+	for _, tc := range []struct {
+		name     string
+		size     int64
+		optional bool
+		want     string
+	}{
+		{"large saved chat", 512 << 20, true, "session/resume"}, {"below budget", (512 << 20) - 1, true, "session/load"}, {"required history", 512 << 20, false, "session/load"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := realDir(t)
+			profile := realDir(t)
+			dir := filepath.Join(profile, "projects", claudeProjectKey(work))
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(dir, id+".jsonl")
+			if err := os.WriteFile(file, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(file, tc.size); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AO_TEST_CLAUDE_RESTORE_METHOD", tc.want)
+			conv, err := New(quotaFixtureClaudePlugin{binary: exe}, nil, nil).Resume(t.Context(), ports.ChatResumeConfig{WorkspacePath: work, DataDir: t.TempDir(), SessionID: "ordinary-session", ProviderConversationID: id, HasPriorTurns: true, AllowResumeWithoutReplay: tc.optional, PrepareEnv: func(context.Context) (map[string]string, error) {
+				return map[string]string{"CLAUDE_CONFIG_DIR": profile}, nil
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conv.(ports.ChatProviderTerminator).Terminate()
+			if conv.ProviderConversationID() != id {
+				t.Fatal("provider identity changed")
+			}
+		})
+	}
+}
+
 // serveClaudeUsageLimitFixture is a child-process ACP peer; it never launches Claude.
 func serveClaudeUsageLimitFixture(firstResponse string) error {
 	scanner := bufio.NewScanner(os.Stdin)
@@ -196,6 +252,13 @@ func serveClaudeUsageLimitFixture(firstResponse string) error {
 				return errors.New("Claude sessionFailure extension was not negotiated")
 			}
 			result = `{"protocolVersion":1,"agentCapabilities":{}}`
+			if os.Getenv("AO_TEST_CLAUDE_RESTORE_METHOD") != "" {
+				result = `{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}}}`
+			}
+		case "session/load", "session/resume":
+			if want := os.Getenv("AO_TEST_CLAUDE_RESTORE_METHOD"); request.Method != want {
+				return fmt.Errorf("got %s, want %s", request.Method, want)
+			}
 		case "session/new":
 			result = `{"sessionId":"native-claude-session"}`
 		case "session/prompt":
