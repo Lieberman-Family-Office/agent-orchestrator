@@ -413,7 +413,13 @@ func TestSteerOrSendQueuesFallbackUntilPreviousCompletion(t *testing.T) {
 	}
 	provider.emit(ports.ChatEvent{Kind: ports.ChatEventTurnCompleted, ProviderTurnID: "provider-turn-1", ProviderEventID: "completion", TurnState: domain.TurnStateCompleted})
 	h.awaitSnapshot(t, func(s store.ConversationSnapshot) bool {
-		return turnStateByText(t, s)[msg.Text] == domain.TurnStateRunning
+		// ClaimQueuedBatch marks the fallback running before SendTurn. Wait for its provider binding too.
+		for _, turn := range s.Turns {
+			if turn.ID == result.Turn.ID {
+				return turn.State == domain.TurnStateRunning && turn.ProviderTurnID != ""
+			}
+		}
+		return false
 	})
 	if !provider.acknowledged.Load() {
 		t.Fatal("fallback dispatched before the terminal receipt was acknowledged")

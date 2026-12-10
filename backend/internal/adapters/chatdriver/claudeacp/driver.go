@@ -32,6 +32,31 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
 )
 
+// The bridge reads the whole JSONL for replay. A 512 MiB ASCII transcript already
+// exceeds V8's single-string limit; native resume does not perform that replay.
+func oversizedReplay(ctx context.Context, plugin claudePlugin, id string, env map[string]string) bool {
+	if id == "" {
+		return false
+	}
+	provider, ok := plugin.(interface {
+		ports.AgentNativeSessionConfigProvider
+		ports.AgentTranscriptLocator
+	})
+	if !ok {
+		return false
+	}
+	dir, err := provider.NativeSessionConfigDir(ctx, env)
+	if err != nil {
+		return false
+	}
+	path, found, err := provider.LocateTranscript(ctx, ports.NativeSessionRef{NativeSessionID: id, ConfigDir: dir})
+	if err != nil || !found {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Size() >= 512<<20
+}
+
 const minimumNodeMajor = 22
 
 // claudeTodoToolsEnv switches on Claude Code's to-do tools in SDK sessions.
@@ -170,9 +195,10 @@ func New(plugin claudePlugin, log *slog.Logger, onAuthRejected func()) ports.Cha
 			aliases.record(cfg.SessionID, models)
 			env := claudeACPLaunchEnv(cfg.Env, claudeBinary, cfg.Model, models)
 			return acpdriver.Launch{
-				Command: runtimeLaunch.command,
-				Args:    runtimeLaunch.args,
-				Env:     env,
+				PreferNativeResume: oversizedReplay(ctx, plugin, cfg.ProviderConversationID, env),
+				Command:            runtimeLaunch.command,
+				Args:               runtimeLaunch.args,
+				Env:                env,
 			}, nil
 		},
 		ServedModel:    aliases.servedModel,

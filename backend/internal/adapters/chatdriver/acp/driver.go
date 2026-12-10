@@ -35,9 +35,11 @@ const historyLoadTimeout = 10 * time.Minute
 // protocol bridge or the exact user-installed provider executable resolved by
 // the existing agent plugin.
 type Launch struct {
-	Command string
-	Args    []string
-	Env     map[string]string
+	// PreferNativeResume reports that replaying this provider transcript exceeds the adapter's budget.
+	PreferNativeResume bool
+	Command            string
+	Args               []string
+	Env                map[string]string
 }
 
 // LaunchConfig is the resolved AO session context a provider binding may use to
@@ -845,6 +847,10 @@ func (d *Driver) resumeSession(
 	var configOptions []acpsdk.SessionConfigOption
 	var modes *acpsdk.SessionModeState
 	var historyConversation *refreshableConversation
+	if cfg.AllowResumeWithoutReplay && conv.proc.preferNativeResume && init.AgentCapabilities.SessionCapabilities.Resume != nil {
+		// This controller will not have a typed replay to import.
+		init.AgentCapabilities.LoadSession = false
+	}
 	if init.AgentCapabilities.LoadSession {
 		historyConversation = newRefreshableConversation(conv, acpsdk.LoadSessionRequest{
 			Meta:                  meta,
@@ -1173,6 +1179,7 @@ func (d *Driver) connectProcess(
 	// changes to those take effect only when the provider is explicitly replaced.
 	owner, _ := json.Marshal([]string{filepath.Clean(cfg.WorkspacePath), string(d.cfg.Harness), cfg.ProviderScopeID})
 	identity := fmt.Sprintf("%x", sha256.Sum256(owner))
+	var preferNativeResume bool
 	hostConfig := persistenthost.Config{
 		SessionID: string(cfg.SessionID), DataDir: cfg.DataDir, Workdir: cfg.WorkspacePath,
 		Protocol: persistenthost.ProtocolACP, OwnershipFingerprint: identity,
@@ -1194,6 +1201,7 @@ func (d *Driver) connectProcess(
 			if launch.Command == "" {
 				return persistenthost.PreparedProvider{}, fmt.Errorf("%w: ACP launch command is empty", ports.ErrChatDriverUnavailable)
 			}
+			preferNativeResume = launch.PreferNativeResume
 			return persistenthost.PreparedProvider{
 				Env:  processenv.Merge(launch.Env),
 				Argv: append([]string{launch.Command}, launch.Args...),
@@ -1217,6 +1225,7 @@ func (d *Driver) connectProcess(
 	proc := &process{
 		stdin: transport.Stdin, stdout: gate, gate: gate,
 		reconnected: transport.Reconnected, acpState: transport.ACPState,
+		preferNativeResume: preferNativeResume,
 	}
 	proc.stop = persistentStop(gate, transport.Stdin)
 	if d.cfg.QuickStop {
