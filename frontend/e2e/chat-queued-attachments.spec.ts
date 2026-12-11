@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { installFakeAgent } from "./support/fake-bridge";
+import { installFakeAgent, waitForConversation } from "./support/fake-bridge";
 
 const sessionId = "queued-attachments";
 const path = ".ao/attachments/attachment-queue.png";
@@ -115,7 +115,7 @@ test("queued image edits preserve attachments and the ordinary draft @T0", async
 		}
 		await route.fulfill({ status: 404, json: { error: { code: "NOT_FOUND", message: "not found" } } });
 	});
-	await page.goto(`/#/projects/fake-proj/sessions/${sessionId}`);
+	await Promise.all([waitForConversation(page, sessionId), page.goto(`/#/projects/fake-proj/sessions/${sessionId}`)]);
 	const field = page.getByRole("combobox", { name: "Message the agent" });
 	await expect(field).toBeVisible({ timeout: 15_000 });
 	await field.fill("Keep my ordinary draft");
@@ -142,7 +142,7 @@ test("queued image edits preserve attachments and the ordinary draft @T0", async
 	});
 	await expect(page.getByRole("button", { name: "Retry edit safely", exact: true })).toBeEnabled();
 	expect(message.revision).toBe(1);
-	await page.reload();
+	await Promise.all([waitForConversation(page, sessionId), page.reload()]);
 	await page.getByRole("button", { name: "Retry edit safely", exact: true }).click();
 	await expect.poll(() => edits.length).toBe(2);
 	expect(edits[1]).toEqual(edits[0]);

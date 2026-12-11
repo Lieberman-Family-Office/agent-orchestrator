@@ -632,6 +632,12 @@ export type FakeWorker = {
 	artifactFiles?: components["schemas"]["SessionArtifact"][];
 };
 
+export function waitForConversation(page: Page, sessionId: string) {
+	return page.waitForResponse((response) =>
+		new URL(response.url()).pathname === `/api/v1/sessions/${sessionId}/conversation` &&
+		response.request().method() === "GET" && response.ok());
+}
+
 export type FakeAgentOptions = {
 	version?: string;
 	daemonPort?: number;
