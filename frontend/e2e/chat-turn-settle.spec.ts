@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { installFakeAgent } from "./support/fake-bridge";
+import { installFakeAgent, waitForConversation } from "./support/fake-bridge";
 
 // A turn that finishes hands its live row (orb, step, timer) under the reply over to
 // "Worked for" above it, and folds its steps away in the same commit. These run the
@@ -83,7 +83,7 @@ async function openTurn(page: Page, { withSteps, priorTurns }: { withSteps: bool
 		if (path.endsWith("/interface-transition")) return route.fulfill({ json: { supported: true, targetMode: "tui" } });
 		return route.fulfill({ status: 404, json: { error: { code: "NOT_FOUND", message: "not found" } } });
 	});
-	await page.goto(`/#/projects/fake-proj/sessions/${sessionId}`);
+	await Promise.all([waitForConversation(page, sessionId), page.goto(`/#/projects/fake-proj/sessions/${sessionId}`)]);
 	await expect(page.getByRole("log", { name: "Conversation" })).toBeVisible();
 	await expect(page.locator("[data-turn-live-row]")).toBeVisible();
 	// Past the opening snap, so the follow behaves as it does mid-session.

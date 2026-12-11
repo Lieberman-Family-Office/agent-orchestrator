@@ -209,7 +209,7 @@ func (m *Manager) StartInterfaceTransition(
 			ErrInterfaceAlreadySelected, id, source)
 	}
 	if uncertainWorkspaceLaunch(rec) || unfinishedWorkspaceSetup(rec) {
-		return domain.SessionInterfaceTransition{}, fmt.Errorf("switch interface %s: %w", id, ErrWorkspaceWriterStopUnproven)
+		return domain.SessionInterfaceTransition{}, errors.Errorf("switch interface %s: %w", id, ErrWorkspaceWriterStopUnproven)
 	}
 	if interfaceWorkspaceUnavailable(rec) {
 		return domain.SessionInterfaceTransition{}, errors.Errorf("%w: session %s", ErrInterfaceWorkspaceUnavailable, id)
