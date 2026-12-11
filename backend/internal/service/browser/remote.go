@@ -268,11 +268,13 @@ func classifyFind(rest []string) remoteGate {
 	}
 	locator := strings.ToLower(positional[0])
 	values := 1
+	var nthSelector string
 	if locator == "nth" {
+		if len(positional) < 3 {
+			return unknown
+		}
+		nthSelector = positional[2]
 		values = 2
-	}
-	if len(positional) < 1+values {
-		return unknown
 	}
 	action := "click"
 	if len(positional) > 1+values {
@@ -305,7 +307,7 @@ func classifyFind(rest []string) remoteGate {
 		if _, err := strconv.Atoi(value); err != nil {
 			return unknown
 		}
-		gate.selector, gate.nth = positional[2], value
+		gate.selector, gate.nth = nthSelector, value
 	default:
 		return unknown
 	}
