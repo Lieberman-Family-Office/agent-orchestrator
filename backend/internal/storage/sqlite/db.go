@@ -2638,7 +2638,8 @@ func reconcileHarnessConstraint(db *sql.DB) error {
 	needsOpenInterpreter := !strings.Contains(schema, "'open-interpreter'")
 	needsTau := !strings.Contains(schema, "'tau'")
 	needsMastraCode := !strings.Contains(schema, "'mastra-code'")
-	if !needsMastraCode && !needsNativeAssistant && !needsMemcode && !needsStakpak && !needsMuse && !needsKimchi && !needsPrimeAgent && !needsOMP && !needsGemini && !needsUnreal && !needsCodewhale && !needsMiMo && !needsDeepSeek && !needsOpenHands && !needsCommandCode && !needsDockerAgent && !needsFX && !needsOpenCodeV2 && !needsMiniMaxCode && !needsOpenInterpreter && !needsTau {
+	needsAnthropicNative := !strings.Contains(schema, "'anthropic-native'")
+	if !needsAnthropicNative && !needsMastraCode && !needsNativeAssistant && !needsMemcode && !needsStakpak && !needsMuse && !needsKimchi && !needsPrimeAgent && !needsOMP && !needsGemini && !needsUnreal && !needsCodewhale && !needsMiMo && !needsDeepSeek && !needsOpenHands && !needsCommandCode && !needsDockerAgent && !needsFX && !needsOpenCodeV2 && !needsMiniMaxCode && !needsOpenInterpreter && !needsTau {
 		return nil
 	}
 	if _, err := db.Exec(`PRAGMA writable_schema = ON`); err != nil {
@@ -2705,6 +2706,11 @@ func reconcileHarnessConstraint(db *sql.DB) error {
 			return fmt.Errorf("schema repair: normalize Mastra Code constraint: %w", err)
 		}
 		needsMastraCode = true
+	}
+	if !needsAnthropicNative {
+		if _, err := db.Exec(`UPDATE sqlite_master SET sql = replace(sql, '''anthropic-native'', ', '') WHERE type = 'table' AND name = 'sessions'`); err != nil {
+			return fmt.Errorf("schema repair: normalize Anthropic Native constraint: %w", err)
+		}
 	}
 	type replacement struct {
 		old string
@@ -2851,6 +2857,7 @@ func reconcileHarnessConstraint(db *sql.DB) error {
 	if needsMastraCode {
 		repairs = append(repairs, replacement{"'fake'))", "'mastra-code', 'fake'))"})
 	}
+	repairs = append(repairs, replacement{"'fake'))", "'anthropic-native', 'fake'))"})
 	for _, r := range repairs {
 		if _, err := db.Exec(
 			`UPDATE sqlite_master
@@ -2926,6 +2933,9 @@ WHERE type = 'table' AND name = 'sessions'`,
 	}
 	if !strings.Contains(schema, "'mastra-code'") {
 		return fmt.Errorf("schema repair: sessions harness constraint is missing Mastra Code")
+	}
+	if !strings.Contains(schema, "'anthropic-native'") {
+		return fmt.Errorf("schema repair: sessions harness constraint is missing Anthropic Native")
 	}
 	return nil
 }

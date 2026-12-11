@@ -21,8 +21,8 @@ const daemonHarnesses = [
 		.matchAll(/^\s*Harness\w+\s+AgentHarness = "([^"]+)"$/gm),
 ].map(([, id]) => id);
 
-// The fake harness exists only for tests and intentionally has no brand asset.
-const NO_ASSET = ["fake"];
+// Like desktop, use an initial for Anthropic Native and the test-only fake harness.
+const NO_ASSET = ["anthropic-native", "fake"];
 
 function luminance([red, green, blue]: readonly number[]): number {
 	const linear = (value: number) => {
@@ -164,6 +164,7 @@ describe("harnessInitial", () => {
 	it("gives the uppercase initial", () => {
 		expect(harnessInitial("unknown-agent")).toBe("U");
 		expect(harnessInitial("fake")).toBe("F");
+		expect(harnessInitial("anthropic-native")).toBe("A");
 	});
 
 	it("falls back to a question mark rather than rendering nothing", () => {

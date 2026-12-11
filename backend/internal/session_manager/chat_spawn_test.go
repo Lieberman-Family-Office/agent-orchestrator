@@ -1649,6 +1649,13 @@ func TestChatSpawnPersistsBrowserCapabilityBeforeControllerStart(t *testing.T) {
 }
 
 func TestChatStartsPassTheAOToolServerWithOnlyDaemonCoordinates(t *testing.T) {
+	for _, harness := range []domain.AgentHarness{domain.HarnessCodex, domain.HarnessAnthropicNative} {
+		t.Run(string(harness), func(t *testing.T) { checkChatStartsPassOnlyAOToolServer(t, harness) })
+	}
+}
+
+func checkChatStartsPassOnlyAOToolServer(t *testing.T, harness domain.AgentHarness) {
+	t.Helper()
 	launcher := &recordingLauncher{}
 	mgr, store, _ := newChatManager(launcher)
 	mgr.executable = func() (string, error) { return "/opt/ao/bin/ao", nil }
@@ -1657,12 +1664,12 @@ func TestChatStartsPassTheAOToolServerWithOnlyDaemonCoordinates(t *testing.T) {
 		{token: "spawn-token", verifier: "spawn-verifier"}, {token: "restore-token", verifier: "restore-verifier"},
 	}}
 	project := store.projects[string(chatTestProject)]
-	project.Config.Env = map[string]string{"PROJECT_TOKEN": "secret"}
+	project.Config.Env = map[string]string{"PROJECT_TOKEN": "secret", "ANTHROPIC_API_KEY": "fixture-key"}
 	store.projects[string(chatTestProject)] = project
 	ctx := context.Background()
 
 	rec, _, _, err := mgr.Spawn(ctx, ports.SpawnConfig{
-		ProjectID: chatTestProject, Kind: domain.KindWorker, Harness: domain.HarnessCodex, RequestedMode: domain.SessionModeChat,
+		ProjectID: chatTestProject, Kind: domain.KindWorker, Harness: harness, RequestedMode: domain.SessionModeChat,
 	})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)

@@ -2,11 +2,41 @@ package sessionmanager
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
+
+func TestNativeRouterBindingAtAdmissionAndLaunch(t *testing.T) {
+	m, _, _ := newChatManager(&recordingLauncher{})
+	m.dataDir = t.TempDir()
+	cfg := ports.SpawnConfig{ProjectID: chatTestProject, Harness: domain.HarnessAnthropicNative}
+	const origin = "http://127.0.0.1:20296"
+	if _, err := harnessendpoint.ForDataDir(m.dataDir).Save(string(cfg.Harness), harnessendpoint.Input{BaseURL: origin, APIKey: "fixture", Model: "fixture-model"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	preflight := m.chatPreflightEnv(cfg, nil)
+	launch, _, err := m.launchRuntimeEnvForHarness("session", cfg.ProjectID, "", nil, cfg.Harness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range []map[string]string{preflight, launch} {
+		if env["NINEROUTER_BASE_URL"] != origin || env["NINEROUTER_API_KEY"] != "fixture" || env["ANTHROPIC_MODEL"] != "fixture-model" {
+			t.Fatal("missing saved native router binding")
+		}
+	}
+	project := map[string]string{"NINEROUTER_BASE_URL": "http://127.0.0.1:20297", "ANTHROPIC_API_KEY": "not-a-router-key"}
+	if env := m.chatPreflightEnv(cfg, project); len(env) != 0 {
+		t.Fatal("unsafe project override produced a usable preflight environment")
+	}
+	if env, _, err := m.launchRuntimeEnvForHarness("session", cfg.ProjectID, "", project, cfg.Harness); env != nil || !errors.Is(err, harnessendpoint.ErrIncompleteOverride) {
+		t.Fatalf("expected rejected router override: %v", err)
+	}
+}
 
 type preflightEnvAccounts struct {
 	*transitionAccounts

@@ -27,6 +27,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/attachmentstore"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 	"github.com/aoagents/agent-orchestrator/backend/internal/providerkeys"
@@ -7521,6 +7522,16 @@ func (m *Manager) runtimeEnvChecked(id domain.SessionID, project domain.ProjectI
 		env[EnvAgentBrowserToken] = m.agentBrowserToken
 	}
 	accountErr := m.applyAgentAccountEnv(id, accountID, env, caseInsensitive)
+	if harness == domain.HarnessAnthropicNative {
+		endpoint, err := harnessendpoint.ForDataDir(m.dataDir).ProjectEnv(string(harness), projectEnv, caseInsensitive)
+		if err != nil {
+			// Callers that only inspect env must not fall back to another credential.
+			return map[string]string{}, err
+		}
+		for key, value := range endpoint {
+			setProtectedEnv(env, key, value, caseInsensitive)
+		}
+	}
 	path, err := hookPATHForOS(m.executable, os.Getenv, projectEnv, m.dataDir, caseInsensitive)
 	if err != nil {
 		m.logger.Warn("session PATH not pinned to the daemon binary; `ao hooks` callbacks may resolve to a different ao and activity tracking will stall",
@@ -7617,7 +7628,13 @@ func (m *Manager) launchRuntimeEnv(id domain.SessionID, project domain.ProjectID
 }
 
 func (m *Manager) launchRuntimeEnvForHarness(id domain.SessionID, project domain.ProjectID, issue domain.IssueID, projectEnv map[string]string, harness domain.AgentHarness) (map[string]string, string, error) {
-	env := m.runtimeEnvForHarness(id, project, issue, projectEnv, harness)
+	env, err := m.runtimeEnvChecked(id, project, issue, projectEnv, m.accountOverride(id), harness)
+	if err != nil {
+		if harness == domain.HarnessAnthropicNative {
+			return nil, "", err
+		}
+		m.logger.Warn("session agent account env incomplete", "session", id, "error", err)
+	}
 	if m.browserCapabilities == nil {
 		return env, "", nil
 	}

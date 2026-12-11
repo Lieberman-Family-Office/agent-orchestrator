@@ -37,11 +37,7 @@ import { useAgentReadinessQuery, type AgentReadinessSnapshot } from "../hooks/us
 import { useProjectWorkerDefaults } from "../hooks/useProjectDefaultWorker";
 import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
 import { CLOUD_PROJECT_KIND } from "../types/workspace";
-import {
-	buildRankedAgentOptions,
-	DEFAULT_AGENT_PRIORITY_RANK,
-	isReadyAgent,
-} from "../lib/agent-select-options";
+import { readyDefaultAgent } from "../lib/agent-select-options";
 import {
 	buildRRuleFromSchedule,
 	clampHourDraft,
@@ -553,12 +549,7 @@ function AutomationFormDialog({
 	// Prefer an explicit choice, then the project's resolved worker, then the
 	// first ready harness so Model isn't stuck on "Select agent" before a
 	// project is picked.
-	const fallbackHarness =
-		buildRankedAgentOptions({
-			agents: harnesses,
-			priorityRank: DEFAULT_AGENT_PRIORITY_RANK,
-			fallbackAgents: [],
-		}).find(isReadyAgent)?.id ?? "";
+	const fallbackHarness = readyDefaultAgent(harnesses);
 	const selectedHarness = harness || projectDefaultWorker || fallbackHarness;
 	const awaitingInheritedHarness = Boolean(automation && !automation.harness && !harness && !projectDefaults.loaded);
 	// Match the daemon's base config plus overrides for a matching worker harness.

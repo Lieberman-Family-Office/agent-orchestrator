@@ -21168,6 +21168,7 @@ components:
           - stakpak
           - open-interpreter
           - tau
+          - anthropic-native
           - fake
           type: string
         approvalMode:
@@ -21978,6 +21979,7 @@ components:
           - stakpak
           - open-interpreter
           - tau
+          - anthropic-native
           - cloudflared
           - cua-driver
           type: string
@@ -26548,6 +26550,7 @@ components:
           - stakpak
           - open-interpreter
           - tau
+          - anthropic-native
           type: string
         issueId:
           type: string
