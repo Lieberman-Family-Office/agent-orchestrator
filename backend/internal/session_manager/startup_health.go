@@ -2,19 +2,18 @@ package sessionmanager
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 // ErrWorkspaceWriterStopUnproven preserves an incomplete published workspace
 // until recovery can establish that its prior setup writers stopped.
-var ErrWorkspaceWriterStopUnproven = fmt.Errorf("%w: prior setup writer stop is unproven; preserve workspace and resolve prior writers before manual recovery", ErrIncompleteHandle)
+var ErrWorkspaceWriterStopUnproven = errors.Errorf("%w: prior setup writer stop is unproven; preserve workspace and resolve prior writers before manual recovery", ErrIncompleteHandle)
 
 // uncertainWorkspaceLaunch recognizes an early publication, not a completed
 // controller whose native identity should follow normal recovery. Setup=done
@@ -45,7 +44,7 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 		return nil
 	}
 	if uncertainWorkspaceLaunch(rec) || unfinishedWorkspaceSetup(rec) {
-		return fmt.Errorf("check session %s: %w", rec.ID, ErrWorkspaceWriterStopUnproven)
+		return errors.Errorf("check session %s: %w", rec.ID, ErrWorkspaceWriterStopUnproven)
 	}
 	project, err := m.loadProject(ctx, rec.ProjectID)
 	if err != nil {
@@ -73,7 +72,7 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 			return nil
 		}
 		if rec.Metadata.ProviderConversationID == "" {
-			return fmt.Errorf("check session %s: %w", rec.ID, ErrIncompleteHandle)
+			return errors.Errorf("check session %s: %w", rec.ID, ErrIncompleteHandle)
 		}
 		_, err = m.resumeChatController(ctx, "check session", rec, project,
 			workspaceInfo(rec), false, true, "", domain.SessionInterfaceTransitionHistoryStrict)
@@ -88,7 +87,7 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 	}
 	alive, err := m.runtime.IsAlive(ctx, handle)
 	if err != nil {
-		return fmt.Errorf("check session %s: %w", rec.ID, err)
+		return errors.Errorf("check session %s: %w", rec.ID, err)
 	}
 	if alive {
 		// The start hook may fail without stopping the TUI. Keep a live runtime
@@ -104,7 +103,7 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 // the reaper from reading that death as a crash and archiving the session.
 func (m *Manager) recordTerminalStoppedAtStartup(ctx context.Context, rec domain.SessionRecord) error {
 	if err := m.releaseTerminalRuntime(ctx, rec); err != nil {
-		return fmt.Errorf("check session %s: %w", rec.ID, err)
+		return errors.Errorf("check session %s: %w", rec.ID, err)
 	}
 	return m.recordAgentExited(ctx, rec)
 }

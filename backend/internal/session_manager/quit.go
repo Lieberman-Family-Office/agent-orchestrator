@@ -2,11 +2,10 @@ package sessionmanager
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"sync"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/shutdownreceipt"
 )
 
@@ -20,7 +19,7 @@ func (m *Manager) StopAgentsForQuitObserved(ctx context.Context, report func(str
 	ctx = shutdownreceipt.WithObserver(ctx, report)
 	records, err := m.store.ListAllSessions(ctx)
 	if err != nil {
-		return fmt.Errorf("stop agents for quit: %w", err)
+		return errors.Errorf("stop agents for quit: %w", err)
 	}
 	errs := make(chan error, len(records))
 	var workers sync.WaitGroup
@@ -79,7 +78,7 @@ func (m *Manager) StopAgentsForQuitObserved(ctx context.Context, report func(str
 				report("provider:session", string(rec.ID), status)
 			}
 			if err := errors.Join(shellErr, reviewErr, stopErr); err != nil {
-				errs <- fmt.Errorf("stop agent %s for quit: %w", rec.ID, err)
+				errs <- errors.Errorf("stop agent %s for quit: %w", rec.ID, err)
 			}
 		})
 	}

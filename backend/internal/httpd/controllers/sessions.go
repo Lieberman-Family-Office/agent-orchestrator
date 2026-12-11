@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -32,6 +31,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/attachmentstore"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
@@ -96,7 +96,7 @@ type SessionService interface {
 	SpawnOrchestrator(ctx context.Context, projectID domain.ProjectID, clean bool, requestedMode domain.SessionMode, approval domain.PermissionMode) (domain.Session, error)
 	Get(ctx context.Context, id domain.SessionID) (domain.Session, error)
 	GetRecord(ctx context.Context, id domain.SessionID) (domain.SessionRecord, error)
-	Restore(ctx context.Context, id domain.SessionID) (sessionsvc.RestoreOutcome, error)
+	RestoreWithSettings(ctx context.Context, id domain.SessionID, picks sessionsvc.RestoreSettings) (sessionsvc.RestoreOutcome, error)
 	ExitAgent(ctx context.Context, id domain.SessionID) (sessionsvc.ExitAgentOutcome, error)
 	ResumeAgent(ctx context.Context, id domain.SessionID) (sessionsvc.ResumeAgentOutcome, error)
 	RequestKill(ctx context.Context, id domain.SessionID) (sessionmanager.KillResult, error)
@@ -560,7 +560,7 @@ func (c *SessionsController) uploadAttachment(w http.ResponseWriter, r *http.Req
 			envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_ATTACHMENT_DATA", "attachment is empty", nil)
 			return
 		}
-		envelope.WriteError(w, r, fmt.Errorf("store attachment upload: %w", err))
+		envelope.WriteError(w, r, errors.Errorf("store attachment upload: %w", err))
 		return
 	}
 	envelope.WriteJSON(w, http.StatusCreated, AttachmentUploadResponse{UploadID: id, Bytes: size})
@@ -1180,7 +1180,7 @@ func serveOpenedPreviewFile(w http.ResponseWriter, r *http.Request, file *os.Fil
 		// it that type so the policy and the response cannot disagree.
 		contentType, err := previewServedContentType(w.Header(), info.Name(), file)
 		if err != nil {
-			envelope.WriteError(w, r, fmt.Errorf("read preview file: %w", err))
+			envelope.WriteError(w, r, errors.Errorf("read preview file: %w", err))
 			return
 		}
 		cacheControl := "private, no-cache"
@@ -2280,7 +2280,20 @@ func (c *SessionsController) restore(w http.ResponseWriter, r *http.Request) {
 		apispec.NotImplemented(w, r, "POST", "/api/v1/sessions/{sessionId}/restore")
 		return
 	}
-	out, err := c.Svc.Restore(r.Context(), sessionID(r))
+	var in RestoreSessionRequest
+	if !decodeOptionalJSON(w, r, &in) {
+		return
+	}
+	picks := sessionsvc.RestoreSettings{
+		Model:  strings.TrimSpace(domain.SanitizeControlChars(in.Model)),
+		Effort: strings.TrimSpace(domain.SanitizeControlChars(in.Effort)),
+	}
+	// An oversized pick is refused, not dropped: dropping it would restore on the saved model.
+	if capActivityMeta(picks.Model) != picks.Model || capActivityMeta(picks.Effort) != picks.Effort {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "validation", "RESTORE_PICK_TOO_LONG", "model and effort must be at most 256 bytes", nil)
+		return
+	}
+	out, err := c.Svc.RestoreWithSettings(r.Context(), sessionID(r), picks)
 	if err != nil {
 		envelope.WriteError(w, r, err)
 		return
@@ -3057,7 +3070,7 @@ func parseSessionListFilter(r *http.Request) (sessionsvc.ListFilter, error) {
 	if raw := q.Get("limit"); raw != "" {
 		limit, err := strconv.Atoi(raw)
 		if err != nil || limit < 1 || limit > sessionsvc.MaxListLimit {
-			return sessionsvc.ListFilter{}, fmt.Errorf("limit must be an integer from 1 to %d", sessionsvc.MaxListLimit)
+			return sessionsvc.ListFilter{}, errors.Errorf("limit must be an integer from 1 to %d", sessionsvc.MaxListLimit)
 		}
 		filter.Limit = limit
 	}
@@ -3293,14 +3306,18 @@ func previewFileURL(r *http.Request, id domain.SessionID, entry string) (string,
 func sessionView(r *http.Request, s domain.Session) SessionView {
 	terminalGeneration := s.Metadata.RuntimeLaunchID
 	view := SessionView{
+		InterruptedStartRevision: sessionmanager.InterruptedStartRevision(s.SessionRecord),
 		Session:                  s,
 		Branch:                   s.Metadata.Branch,
 		TerminalGeneration:       terminalGeneration,
-		InterruptedStartRevision: sessionmanager.InterruptedStartRevision(s.SessionRecord),
 		PreviewURL:               s.Metadata.PreviewURL,
 		PreviewRevision:          s.Metadata.PreviewRevision,
 		Model:                    s.Metadata.Model,
 		RoleAgent:                s.Metadata.RoleAgent,
+		Effort:                   s.Metadata.Effort,
+		ModelPending: s.Harness == domain.HarnessMemcode && s.Mode == domain.SessionModeTUI && s.Metadata.ImportSource == nil &&
+			s.Metadata.RuntimeLaunchID == "" && s.Metadata.Model == "" && !s.IsTerminated &&
+			s.Activity.State != domain.ActivityExited && s.ProvisionState != domain.SessionProvisionFailed,
 		LastUserMessageAt: func() *time.Time {
 			if s.Metadata.LatestUserPromptAt.IsZero() {
 				return nil
@@ -3701,4 +3718,18 @@ func (c *SessionsController) listKeptArtifacts(w http.ResponseWriter, r *http.Re
 		})
 	}
 	envelope.WriteJSON(w, http.StatusOK, ListKeptArtifactsResponse{Sets: out})
+}
+
+// decodeOptionalJSON decodes a body that may be empty. Copied from main's
+// devices controller (#8893), which stable does not carry.
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, out any) bool {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err == nil && len(bytes.TrimSpace(body)) > 0 {
+		err = decodeJSON(&http.Request{Body: io.NopCloser(bytes.NewReader(body))}, out)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+		return false
+	}
+	return true
 }

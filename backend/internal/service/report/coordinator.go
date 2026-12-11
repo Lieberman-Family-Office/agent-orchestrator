@@ -4,13 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 
 	"github.com/google/uuid"
 
@@ -368,10 +369,10 @@ func (c *Coordinator) deliverProject(ctx context.Context, projectID domain.Proje
 		now := c.now().UTC()
 		n, err := c.store.DeferDueReportsWithoutRecipient(ctx, projectID, now, now.Add(min(c.retryDelay, OrchestratorBusyRetry)), missingRecipientReason)
 		if err != nil {
-			return fmt.Errorf("defer reports for project %s: %w", projectID, err)
+			return errors.Errorf("defer reports for project %s: %w", projectID, err)
 		}
 		if n == 0 {
-			return fmt.Errorf("defer reports for project %s: no due pending rows advanced", projectID)
+			return errors.Errorf("defer reports for project %s: no due pending rows advanced", projectID)
 		}
 		return nil
 	}
