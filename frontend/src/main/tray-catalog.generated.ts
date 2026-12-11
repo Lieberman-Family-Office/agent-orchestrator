@@ -27,7 +27,8 @@ export const TRAY_MESSAGE_KEYS = [
 	"workbench.terminal",
 	"settings.cloudProvider.label",
 	"zone.merge",
-	"zone.action"
+	"zone.action",
+	"browser.profile.defaultName"
 ] as const;
 
 export type TrayMessageKey = (typeof TRAY_MESSAGE_KEYS)[number];
@@ -59,7 +60,8 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string> & Pa
 		"workbench.terminal": "Terminal",
 		"settings.cloudProvider.label": "Provider",
 		"zone.merge": "Ready to merge",
-		"zone.action": "Needs you"
+		"zone.action": "Needs you",
+		"browser.profile.defaultName": "Personal"
 	},
 	"zh-CN": {
 		"tray.awakeActive": "保持唤醒：正在使此 Mac 保持唤醒",
@@ -87,7 +89,8 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string> & Pa
 		"workbench.terminal": "终端",
 		"settings.cloudProvider.label": "提供方",
 		"zone.merge": "可合并",
-		"zone.action": "需要你处理"
+		"zone.action": "需要你处理",
+		"browser.profile.defaultName": "个人"
 	},
 	"ja": {
 		"tray.awakeActive": "スリープ防止：この Mac を起動状態に維持しています",
@@ -115,7 +118,8 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string> & Pa
 		"workbench.terminal": "ターミナル",
 		"settings.cloudProvider.label": "プロバイダー",
 		"zone.merge": "マージ準備完了",
-		"zone.action": "対応が必要"
+		"zone.action": "対応が必要",
+		"browser.profile.defaultName": "個人"
 	},
 	"ko": {
 		"tray.awakeActive": "잠자기 방지: 이 Mac을 깨어 있게 유지하는 중",
@@ -143,7 +147,8 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string> & Pa
 		"workbench.terminal": "터미널",
 		"settings.cloudProvider.label": "제공자",
 		"zone.merge": "병합 준비 완료",
-		"zone.action": "조치 필요"
+		"zone.action": "조치 필요",
+		"browser.profile.defaultName": "개인"
 	},
 	"es": {
 		"tray.awakeActive": "Mantener despierto: este Mac se mantiene activo",
@@ -172,6 +177,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string> & Pa
 		"settings.cloudProvider.label": "Proveedor",
 		"zone.merge": "Listo para fusionar",
 		"zone.action": "Te necesita",
+		"browser.profile.defaultName": "Personal",
 		"tray.attentionTooltip_many": "{{count}} sesiones requieren atención"
 	},
 	"fr": {
@@ -201,6 +207,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string> & Pa
 		"settings.cloudProvider.label": "Fournisseur",
 		"zone.merge": "Prêt à fusionner",
 		"zone.action": "Action requise",
+		"browser.profile.defaultName": "Personnel",
 		"tray.attentionTooltip_many": "{{count}} sessions nécessitent votre attention"
 	},
 	"de": {
@@ -229,7 +236,8 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string> & Pa
 		"workbench.terminal": "Terminal",
 		"settings.cloudProvider.label": "Anbieter",
 		"zone.merge": "Bereit zum Mergen",
-		"zone.action": "Ihre Aktion nötig"
+		"zone.action": "Ihre Aktion nötig",
+		"browser.profile.defaultName": "Persönlich"
 	},
 	"pt-BR": {
 		"tray.awakeActive": "Manter acordado: este Mac está sendo mantido acordado",
@@ -258,6 +266,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string> & Pa
 		"settings.cloudProvider.label": "Provedor",
 		"zone.merge": "Pronto para merge",
 		"zone.action": "Precisa de você",
+		"browser.profile.defaultName": "Pessoal",
 		"tray.attentionTooltip_many": "{{count}} sessões precisam de atenção"
 	},
 	"ru": {
@@ -287,6 +296,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string> & Pa
 		"settings.cloudProvider.label": "Провайдер",
 		"zone.merge": "Готово к слиянию",
 		"zone.action": "Требуется ваше действие",
+		"browser.profile.defaultName": "Личный",
 		"tray.attentionTooltip_few": "{{count}} сессии требуют внимания",
 		"tray.attentionTooltip_many": "{{count}} сессий требуют внимания"
 	},
@@ -316,6 +326,7 @@ export const trayCatalogs: Record<AppLocale, Record<TrayMessageKey, string> & Pa
 		"workbench.terminal": "Terminal",
 		"settings.cloudProvider.label": "Sağlayıcı",
 		"zone.merge": "Birleştirmeye hazır",
-		"zone.action": "Size ihtiyacı var"
+		"zone.action": "Size ihtiyacı var",
+		"browser.profile.defaultName": "Kişisel"
 	}
 };

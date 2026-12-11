@@ -19,7 +19,10 @@ func TestNativeRouterBindingAtAdmissionAndLaunch(t *testing.T) {
 	if _, err := harnessendpoint.ForDataDir(m.dataDir).Save(string(cfg.Harness), harnessendpoint.Input{BaseURL: origin, APIKey: "fixture", Model: "fixture-model"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	preflight := m.chatPreflightEnv(cfg, nil)
+	preflight, err := m.chatPreflightEnv(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	launch, _, err := m.launchRuntimeEnvForHarness("session", cfg.ProjectID, "", nil, cfg.Harness)
 	if err != nil {
 		t.Fatal(err)
@@ -30,7 +33,7 @@ func TestNativeRouterBindingAtAdmissionAndLaunch(t *testing.T) {
 		}
 	}
 	project := map[string]string{"NINEROUTER_BASE_URL": "http://127.0.0.1:20297", "ANTHROPIC_API_KEY": "not-a-router-key"}
-	if env := m.chatPreflightEnv(cfg, project); len(env) != 0 {
+	if env, err := m.chatPreflightEnv(cfg, project); len(env) != 0 || !errors.Is(err, harnessendpoint.ErrIncompleteOverride) {
 		t.Fatal("unsafe project override produced a usable preflight environment")
 	}
 	if env, _, err := m.launchRuntimeEnvForHarness("session", cfg.ProjectID, "", project, cfg.Harness); env != nil || !errors.Is(err, harnessendpoint.ErrIncompleteOverride) {
@@ -43,12 +46,12 @@ type preflightEnvAccounts struct {
 	ids []domain.SessionID
 }
 
-func (a *preflightEnvAccounts) SessionLaunchEnv(_ context.Context, id domain.SessionID) (map[string]string, error) {
+func (a *preflightEnvAccounts) SessionLaunchEnv(_ context.Context, id domain.SessionID, _ domain.AgentHarness) (map[string]string, error) {
 	a.ids = append(a.ids, id)
 	return map[string]string{}, nil
 }
 
-func (a *preflightEnvAccounts) SessionLaunchEnvWith(_ context.Context, id domain.SessionID, _ string) (map[string]string, error) {
+func (a *preflightEnvAccounts) SessionLaunchEnvWith(_ context.Context, id domain.SessionID, _ domain.AgentHarness, _ string) (map[string]string, error) {
 	a.ids = append(a.ids, id)
 	return map[string]string{}, nil
 }
@@ -62,7 +65,10 @@ func TestChatPreflightEnvDoesNotResolveAnAccountForTheUnbornSession(t *testing.T
 	manager.agentAccounts = accounts
 	for _, accountID := range []string{"", "acct-b"} {
 		cfg := ports.SpawnConfig{ProjectID: "mer", Harness: domain.HarnessDockerAgent, AgentAccountID: accountID}
-		env := manager.chatPreflightEnv(cfg, map[string]string{"OPENAI_API_KEY": "project-key"})
+		env, err := manager.chatPreflightEnv(cfg, map[string]string{"OPENAI_API_KEY": "project-key"})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if env["OPENAI_API_KEY"] != "project-key" {
 			t.Fatalf("account %q: preflight env lost the project key: %v", accountID, env)
 		}

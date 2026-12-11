@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -97,6 +98,7 @@ type trackerIntakeConfig struct {
 	Provider string `json:"provider,omitempty"`
 	Repo     string `json:"repo,omitempty"`
 	Assignee string `json:"assignee,omitempty"`
+	Label    string `json:"label,omitempty"`
 }
 
 // reviewerConfig mirrors domain.ReviewerConfig.
@@ -107,6 +109,11 @@ type reviewerConfig struct {
 
 type containerReapConfig struct {
 	Disabled bool `json:"disabled,omitempty"`
+}
+
+type attributionConfig struct {
+	DisableCommitTrailer bool `json:"disableCommitTrailer,omitempty"`
+	DisablePRFooter      bool `json:"disablePRFooter,omitempty"`
 }
 
 // projectConfig mirrors the daemon's typed domain.ProjectConfig for the CLI
@@ -133,10 +140,17 @@ type projectConfig struct {
 	TrackerIntake         trackerIntakeConfig  `json:"trackerIntake,omitempty"`
 	AutoReview            bool                 `json:"autoReview,omitempty"`
 	TerminateOnPRMerge    *bool                `json:"terminateOnPrMerge,omitempty"`
+	// The auto-fix defaults for new sessions round-trip so a CLI edit keeps them.
+	AutoInjectCI     *bool `json:"autoInjectCI,omitempty"`
+	AutoInjectReview *bool `json:"autoInjectReview,omitempty"`
 	// WorkersRequestReview must round-trip through set-config so a CLI edit
 	// of another field never silently turns it off.
-	WorkersRequestReview bool             `json:"workersRequestReview,omitempty"`
-	Reviewers            []reviewerConfig `json:"reviewers,omitempty"`
+	WorkersRequestReview bool `json:"workersRequestReview,omitempty"`
+	// BrowserTemporary must round-trip through set-config like the other toggles.
+	BrowserTemporary bool             `json:"browserTemporary,omitempty"`
+	Reviewers        []reviewerConfig `json:"reviewers,omitempty"`
+	// Attribution must round-trip too, so a CLI edit keeps a project's opt-out.
+	Attribution *attributionConfig `json:"attribution,omitempty"`
 }
 
 // setConfigRequest mirrors the daemon's SetConfigInput body for
@@ -164,6 +178,7 @@ type projectSetConfigOptions struct {
 	trackerIntake         bool
 	trackerRepo           string
 	trackerAssignee       string
+	trackerLabel          string
 	reviewers             []string
 	configJSON            string
 	clear                 bool
@@ -274,7 +289,15 @@ func newProjectAddCommand(ctx *commandContext) *cobra.Command {
 			if opts.path == "" {
 				return usageError{fmt.Errorf("--path is required")}
 			}
-			req := addProjectRequest{Path: opts.path, AsWorkspace: opts.asWorkspace}
+			path := opts.path
+			if ctx.host == "" && !strings.HasPrefix(path, "~") {
+				abs, err := filepath.Abs(path)
+				if err != nil {
+					return usageError{fmt.Errorf("--path: %w", err)}
+				}
+				path = abs
+			}
+			req := addProjectRequest{Path: path, AsWorkspace: opts.asWorkspace}
 			if opts.id != "" {
 				req.ProjectID = &opts.id
 			}
@@ -306,7 +329,7 @@ func newProjectAddCommand(ctx *commandContext) *cobra.Command {
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&opts.path, "path", "", "Absolute path to the local git repo (required)")
+	f.StringVar(&opts.path, "path", "", "Path to the local git repo, relative to the current directory (required; with --host, a path on that machine)")
 	f.StringVar(&opts.id, "id", "", "Project id (default: derived by the daemon from the path)")
 	f.StringVar(&opts.name, "name", "", "Display name")
 	f.StringVar(&opts.workerAgent, "worker-agent", "", "Default worker session agent (default: the most preferred installed agent)")
@@ -377,6 +400,7 @@ func newProjectSetConfigCommand(ctx *commandContext) *cobra.Command {
 	f.BoolVar(&opts.trackerIntake, "tracker-intake", false, "Opt this project into issue intake (GitHub or GitLab; provider inferred from git origin). Inert unless the daemon also has AO_TRACKER_INTAKE=on")
 	f.StringVar(&opts.trackerRepo, "tracker-repo", "", "Provider-native repo for issue intake (owner/repo or group/subgroup/repo; default: derive from git origin)")
 	f.StringVar(&opts.trackerAssignee, "tracker-assignee", "", "Issue assignee required for intake eligibility")
+	f.StringVar(&opts.trackerLabel, "tracker-label", "", "Issue label also required for intake eligibility (default: any label)")
 	f.StringArrayVar(&opts.reviewers, "reviewer", nil, "Reviewer harness that reviews worker PRs (repeatable; e.g. claude-code)")
 	f.StringVar(&opts.configJSON, "config-json", "", "Full config as a JSON object (overrides field flags)")
 	f.BoolVar(&opts.clear, "clear", false, "Clear all config")
@@ -389,7 +413,7 @@ var projectConfigFlags = []string{
 	"canonical-repo-url", "default-branch", "session-prefix", "model", "permission",
 	"worker-agent", "orchestrator-agent", "agent-rules", "agent-rules-file",
 	"orchestrator-rules", "orchestrator-rules-file", "env", "symlink", "post-create",
-	"pre-remove", "tracker-intake", "tracker-repo", "tracker-assignee", "reviewer",
+	"pre-remove", "tracker-intake", "tracker-repo", "tracker-assignee", "tracker-label", "reviewer",
 }
 
 // buildProjectConfig turns the set-config flags into the typed config sent to
@@ -438,6 +462,7 @@ func buildProjectConfig(opts projectSetConfigOptions, changed func(name string) 
 	setIfChanged("orchestrator-rules-file", &cfg.OrchestratorRulesFile, opts.orchestratorRulesFile)
 	setIfChanged("tracker-repo", &cfg.TrackerIntake.Repo, opts.trackerRepo)
 	setIfChanged("tracker-assignee", &cfg.TrackerIntake.Assignee, opts.trackerAssignee)
+	setIfChanged("tracker-label", &cfg.TrackerIntake.Label, opts.trackerLabel)
 	if changed("tracker-intake") {
 		cfg.TrackerIntake.Enabled = opts.trackerIntake
 	}

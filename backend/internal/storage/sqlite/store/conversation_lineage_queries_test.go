@@ -19,9 +19,9 @@ import (
 
 // Four statements keep a turn only when the active lineage holds one of its
 // messages or activities at or before the fork point. The fork's indexes let
-// that EXISTS seek by globally unique turn_id and sequence. Without those
-// indexes, it can seek upstream's turn_id indexes or the conversation's range.
-// Neither path may scan unrelated turns or conversations. The SQL must retain
+// that EXISTS seek by globally unique turn_id and sequence. Upstream's indexes
+// also constrain conversation_id. Even without the fork indexes, the query
+// must seek the turn's own rows, not the conversation's history. Retain
 // both conversation_id bounds regardless of the index chosen.
 const (
 	lineageMessageBound  = "lineage_message.conversation_id = conversation_turns.conversation_id"
@@ -319,11 +319,9 @@ func TestLineageTurnQueriesAreBoundByConversation(t *testing.T) {
 							continue
 						}
 						found = true
-						conversationSeek := strings.Contains(line, "(conversation_id=?")
-						// An AUTOMATIC index on turn_id is built by reading the whole table.
-						turnSeek := (strings.Contains(line, "(turn_id=? AND sequence<?)") || strings.Contains(line, "(turn_id=?)")) && !strings.Contains(line, "AUTOMATIC")
-						if !strings.HasPrefix(line, "SEARCH "+table+" ") || (!conversationSeek && !turnSeek) || strings.Contains(line, "ANY(") {
-							t.Errorf("%s does not seek by conversation or turn: %q\nfull plan:\n%s", table, line, plan)
+						turnSeek := strings.Contains(line, "(turn_id=? AND sequence<?)") || strings.Contains(line, "(turn_id=? AND conversation_id=? AND sequence<?)")
+						if !strings.HasPrefix(line, "SEARCH "+table+" ") || !turnSeek || strings.Contains(line, "AUTOMATIC") || strings.Contains(line, "ANY(") {
+							t.Errorf("%s does not seek the turn's own rows: %q\nfull plan:\n%s", table, line, plan)
 						}
 					}
 					if !found {

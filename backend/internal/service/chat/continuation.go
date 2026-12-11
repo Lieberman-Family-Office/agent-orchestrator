@@ -15,6 +15,7 @@ import (
 )
 
 const continuationTextBudget = 8 * 1024
+const continuationPrompt = "Continue from where you stopped."
 const continuationContextMarker = "Interrupted task context (JSON):\n"
 const continuationRequestOmission = "\n[Middle of original request omitted]\n"
 
@@ -40,7 +41,7 @@ func (c *Controller) prepareContinuation(ctx context.Context, msg ports.ChatUser
 
 func prepareContinuation(ctx context.Context, store Store, reader SnapshotReader, conversationID string, msg ports.ChatUserMessage) (ports.ChatUserMessage, error) {
 	if !msg.Continuation {
-		return msg, nil
+		return withUnansweredRequest(ctx, store, reader, conversationID, msg), nil
 	}
 	if msg.ClientMessageID != "" {
 		_, found, err := store.ConversationMessageByClientID(ctx, conversationID, msg.ClientMessageID)
@@ -62,7 +63,7 @@ func prepareContinuation(ctx context.Context, store Store, reader SnapshotReader
 	if err != nil {
 		return msg, errors.Errorf("read interrupted conversation: %w", err)
 	}
-	reminder := stoppedContinuationContext(rows)
+	reminder := buildContinuationContext(rows, ContinuableTurnID(rows.Turns), "", "")
 	if reminder == "" {
 		return msg, ErrContinuationUnavailable
 	}
@@ -108,11 +109,14 @@ func continuationRelevantTurn(turn domain.ConversationTurn) bool {
 		(turn.State != domain.TurnStateInterrupted || turn.StartedAt != nil || turn.ProviderTurnID != "")
 }
 
-// stoppedContinuationContext consumes the active-lineage snapshot, never another
+func stoppedContinuationContext(rows ConversationRows) string {
+	return buildContinuationContext(rows, ContinuableTurnID(rows.Turns), "", "")
+}
+
+// buildContinuationContext consumes the active-lineage snapshot, never another
 // session's history. It supplies a task reminder, not a replacement transcript or
 // an execution checkpoint. Reasoning and tool outputs are deliberately omitted.
-func stoppedContinuationContext(rows ConversationRows) string {
-	stoppedID := ContinuableTurnID(rows.Turns)
+func buildContinuationContext(rows ConversationRows, stoppedID, startID, request string) string {
 	if stoppedID == "" {
 		return ""
 	}
@@ -136,13 +140,22 @@ func stoppedContinuationContext(rows ConversationRows) string {
 	// through continuation/provider-started turns to their dispatched request.
 	// Promoted sources are absent from Turns, even when their messages remain.
 	var original domain.ConversationMessage
-	var request string
 	var saved continuationContext
 	var acceptedAt time.Time
 	var acceptedSequence int64
 	chain := make(map[string]bool)
-	for i := len(turns) - 1; i >= 0; i-- {
+	stop := slices.IndexFunc(turns, func(turn domain.ConversationTurn) bool { return turn.ID == stoppedID })
+	for i := stop; i >= 0; i-- {
 		turn := turns[i]
+		if startID != "" {
+			// Usage-limit recovery supplies all refused requests in dispatch order.
+			chain[turn.ID] = true
+			if turn.ID == startID {
+				original = prompts[startID]
+				break
+			}
+			continue
+		}
 		message, found := prompts[turn.ID]
 		if acceptedSequence != 0 && ((found && message.Sequence >= acceptedSequence) ||
 			(!acceptedAt.IsZero() && continuationTurnTime(turn).After(acceptedAt))) {
@@ -266,8 +279,8 @@ func stoppedContinuationContext(rows ConversationRows) string {
 		}
 	}
 
-	requestTruncated := saved.RequestTruncated || len(request) > continuationTextBudget
-	if len(request) > continuationTextBudget && !saved.RequestTruncated {
+	requestTruncated := saved.RequestTruncated || startID == "" && len(request) > continuationTextBudget
+	if startID == "" && len(request) > continuationTextBudget && !saved.RequestTruncated {
 		request = truncateUTF8Head(request, continuationTextBudget/2) +
 			continuationRequestOmission + continuationTail(request, continuationTextBudget/2)
 	}
@@ -336,4 +349,65 @@ func continuationTail(text string, limit int) string {
 		start++
 	}
 	return text[start:]
+}
+
+// unansweredRequestNote is what a message carries when the turn before it was
+// stopped before the agent wrote anything. A provider that restarts in between
+// (a model change does) resumes its own history, and a turn stopped that early
+// may never have reached it, so the next message would arrive with no task.
+// The note is reference only: the new message decides what to do.
+const unansweredRequestNote = "For reference only: your previous turn was interrupted before you replied, " +
+	"and it may be missing from your history. The request it carried is quoted below. " +
+	"Act on it only if the new message asks you to; otherwise follow the new message.\n\n" +
+	"Interrupted request:\n"
+
+// withUnansweredRequest adds unansweredRequestNote to msg when the latest turn
+// was interrupted after it started but before any reply. Any failure to read
+// the turn leaves msg unchanged: the note is a safeguard, never a reason to
+// refuse a send.
+func withUnansweredRequest(ctx context.Context, store Store, reader SnapshotReader, conversationID string, msg ports.ChatUserMessage) ports.ChatUserMessage {
+	latest, ok := store.(promptSuggestionTurnReader)
+	if !ok || reader == nil || msg.ClientMessageID != "" && messageAlreadyRecorded(ctx, store, conversationID, msg.ClientMessageID) {
+		return msg
+	}
+	turn, err := latest.LatestConversationTurn(ctx, conversationID)
+	// An interrupted latest turn may be a queued message Stop swept without
+	// starting it; the request that matters is the latest turn that did run.
+	if err != nil || turn.State != domain.TurnStateInterrupted {
+		return msg
+	}
+	rows, err := reader.LoadConversationSnapshot(ctx, conversationID)
+	if err != nil {
+		return msg
+	}
+	stoppedID := ContinuableTurnID(rows.Turns)
+	if stoppedID == "" {
+		return msg
+	}
+	turn.ID = stoppedID
+	var request string
+	for _, message := range rows.Messages {
+		if message.TurnID != turn.ID {
+			continue
+		}
+		if message.Role == domain.MessageRoleAssistant && strings.TrimSpace(message.Text) != "" {
+			return msg
+		}
+		if message.Role == domain.MessageRoleUser && request == "" {
+			request = message.Text
+		}
+	}
+	if strings.TrimSpace(request) == "" {
+		return msg
+	}
+	if len(request) > continuationTextBudget {
+		request = truncateUTF8Head(request, continuationTextBudget)
+	}
+	msg.Content = append(msg.Content, ports.ChatContent{Type: "text", Text: unansweredRequestNote + request, Internal: true})
+	return msg
+}
+
+func messageAlreadyRecorded(ctx context.Context, store Store, conversationID, clientMessageID string) bool {
+	_, found, err := store.ConversationMessageByClientID(ctx, conversationID, clientMessageID)
+	return err == nil && found
 }

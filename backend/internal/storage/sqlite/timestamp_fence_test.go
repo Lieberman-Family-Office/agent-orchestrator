@@ -106,27 +106,48 @@ func TestTimestampRepairTriggerInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rows.Close()
-	hash := sha256.New()
+	hash, forkHash := sha256.New(), sha256.New()
 	for rows.Next() {
 		var name, sql string
 		if err := rows.Scan(&name, &sql); err != nil {
 			t.Fatal(err)
 		}
-		fmt.Fprintf(hash, "%s\n%s\n", name, sql)
+		dst := hash
+		switch name {
+		case "projects_revision_guard", "projects_revision_update", "pr_evidence_refresh_cdc":
+			dst = forkHash
+		}
+		fmt.Fprintf(dst, "%s\n%s\n", name, sql)
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
+	// Fork project guards add one verified revision write per repaired project;
+	// timestamp repair does not update evidence_stale. Check the fork additions
+	// separately so the upstream fingerprint still guards every shared trigger.
+	if got := fmt.Sprintf("%x", forkHash.Sum(nil)); got != "fc14a9fa3b7fac26749aff3026c7b78f45af956abb1a82952ac8c29210d922aa" {
+		t.Fatalf("fork timestamp trigger inventory changed: %s", got)
+	}
 	// review_run_worker_notice_pending only fires on status updates. Timestamp
 	// repair preserves notice state (TestTimestampRepairPreservesReviewDoneNotices).
 	// pr_cdc_update also watches the merge queue columns, which repair never writes.
-	// sessions_cdc_update also watches role_agent, which repair never writes.
-	// Fork project guards add one verified revision write per repaired project.
-	// TestRepairProjectRevisionWritesRemainGuarded covers that write and rejects extras.
-	// pr_evidence_refresh_cdc fires only on evidence_stale updates; timestamp repair never sets it.
+	// sessions_cdc_update also watches role_agent and owner_name, which repair never writes,
+	// and stamps CURRENT_TIMESTAMP into change_log.created_at when updated_at
+	// is preserved; repair already removes emitted CDC rows transactionally.
 	// telemetry_lifetime_work_sessions_* fire on INSERT and on
 	// is_task_preparation updates; repair does neither.
-	const reviewed = "b50faf5b4e3b32b95875236f7d27fb2441753e15a2366c29ab883f029821aa14"
+	// chat_attachment_leases_commit_* fire on inserts, or on updates OF text and
+	// delivery_content_json only, so a representation-only timestamp rewrite
+	// never fires them.
+	// bots_cdc_update watches no timestamp column (it was recreated without
+	// objective when that column was dropped), and bots_cdc_delete fires
+	// only on DELETE, which repair never does. bot_repos_cdc_*
+	// fire on any bot_repos write, but bot rows only ever hold canonical
+	// timestamps (they postdate the legacy encodings), so repair has nothing
+	// to rewrite there; a stray event would only be a harmless invalidation.
+	// usage_bindings_cdc_update fires only on state or last_error_code changes,
+	// which repair never writes.
+	const reviewed = "822cdb77debee2aec81654ec3a1e1aeff092d12b7cf8fabb51206d27560d8311"
 	if got := fmt.Sprintf("%x", hash.Sum(nil)); got != reviewed {
 		t.Fatalf("timestamp trigger inventory changed; review preservation logic before updating fingerprint: %s", got)
 	}
