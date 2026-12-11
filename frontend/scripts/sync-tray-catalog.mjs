@@ -38,6 +38,8 @@ const KEYS = [
 	"settings.cloudProvider.label",
 	"zone.merge",
 	"zone.action",
+	// Not tray text: the main process names the first-run browser profile.
+	"browser.profile.defaultName",
 ];
 
 const catalogs = {};

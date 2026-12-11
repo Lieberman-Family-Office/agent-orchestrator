@@ -1,11 +1,11 @@
 -- name: CreateReport :one
 INSERT INTO reports (
     id, session_id, project_id, state, note, message, created_at, available_at,
-    settlement_deadline, repeat_count, original_due_at
+    settlement_deadline, repeat_count, original_due_at, target_session_id
 )
 VALUES (sqlc.arg(id), sqlc.arg(session_id), sqlc.arg(project_id), sqlc.arg(state), sqlc.arg(note),
         sqlc.arg(message), sqlc.arg(created_at), sqlc.arg(available_at), sqlc.arg(settlement_deadline),
-        sqlc.arg(repeat_count), sqlc.arg(available_at))
+        sqlc.arg(repeat_count), sqlc.arg(available_at), sqlc.arg(target_session_id))
 RETURNING *;
 
 -- name: CreateReportOutput :exec
@@ -38,22 +38,22 @@ LIMIT ?;
 
 -- name: ListPendingReportsByProjectSchedule :many
 SELECT * FROM reports
-WHERE project_id = ? AND delivery_state = 'pending'
+WHERE project_id = ? AND target_session_id = ? AND delivery_state = 'pending'
 ORDER BY available_at, created_at, id
 LIMIT ?;
 
 -- name: ListPendingReportsOfDoneProjects :many
 SELECT * FROM reports
-WHERE delivery_state = 'pending' AND project_id IN (
-  SELECT project_id FROM reports WHERE delivery_state = 'pending' AND state = 'done'
+WHERE delivery_state = 'pending' AND (project_id, target_session_id) IN (
+  SELECT project_id, target_session_id FROM reports WHERE delivery_state = 'pending' AND state = 'done'
 )
-ORDER BY project_id, available_at, created_at, id;
+ORDER BY project_id, target_session_id, available_at, created_at, id;
 
 -- name: AssignPendingReportsToBatch :exec
 UPDATE reports
 SET delivery_batch_id = sqlc.arg(delivery_batch_id)
-WHERE project_id = sqlc.arg(project_id) AND delivery_state = 'pending'
-  AND delivery_batch_id = '';
+WHERE project_id = sqlc.arg(project_id) AND target_session_id = sqlc.arg(target_session_id)
+  AND delivery_state = 'pending' AND delivery_batch_id = '';
 
 -- name: ClaimPendingReportsByBatch :many
 UPDATE reports
@@ -81,7 +81,8 @@ RETURNING *;
 
 -- name: DeferDueReportsWithoutRecipient :execrows
 UPDATE reports SET available_at = sqlc.arg(retry_at), last_error = sqlc.arg(reason)
-WHERE project_id = sqlc.arg(project_id) AND delivery_state = 'pending' AND available_at <= sqlc.arg(due_by);
+WHERE project_id = sqlc.arg(project_id) AND target_session_id = sqlc.arg(target_session_id)
+  AND delivery_state = 'pending' AND available_at <= sqlc.arg(due_by);
 
 -- name: DeferReportBatch :many
 UPDATE reports

@@ -11,13 +11,15 @@ import (
 )
 
 func TestPlainSendReceipt(t *testing.T) {
+	clearCallerEnv(t)
+	t.Setenv("AO_SESSION_ID", "")
 	const prompt = "synthetic-canary-content"
 	for _, tc := range []struct {
 		name, body, want string
 		status           int
 	}{
 		{"accepted", `{"ok":true,"sessionId":"s1","state":"accepted"}`, "accepted", 200},
-		{"old daemon", `{"ok":true,"sessionId":"s1","message":"synthetic-canary-content"}`, "accepted", 200},
+		{"old daemon", `{"ok":true,"sessionId":"s1","message":"[via ao send] synthetic-canary-content"}`, "accepted", 200},
 		{"legacy conflicting echo", `{"ok":true,"sessionId":"s1","message":"previous request"}`, "unknown", 200},
 		{"legacy empty echo", `{"ok":true,"sessionId":"s1","message":""}`, "unknown", 200},
 		{"legacy null echo", `{"ok":true,"sessionId":"s1","message":null}`, "unknown", 200},
@@ -54,7 +56,7 @@ func TestPlainSendReceipt(t *testing.T) {
 						return
 					}
 					var req sendAPIRequest
-					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Message != prompt || !req.ReceiptOnly {
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Message != "[via ao send] "+prompt || !req.ReceiptOnly {
 						t.Errorf("fixture did not receive the receipt-only submission: %v", err)
 					}
 					writes.Add(1)

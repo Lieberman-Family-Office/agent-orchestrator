@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/persistenthost"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 )
 
 // ACP 0.13.5 removed the legacy model selector from its generated API while
@@ -35,10 +35,13 @@ type legacyACPTransport struct {
 	reader                *io.PipeReader
 	updateProcessed       <-chan string
 	streamDone            <-chan struct{}
-	asyncTask             func(json.RawMessage) bool
+	rawNotification       func(string, json.RawMessage) bool
 	toolCallToRPCID       map[string]string
 	latestPermissionRPCID string
 	pendingAnswers        map[string]map[string]string
+	// clientCapabilities are added to the initialize request: capabilities
+	// the pinned SDK's ClientCapabilities has no field for.
+	clientCapabilities map[string]any
 }
 
 type lockedWriteCloser struct {
@@ -117,11 +120,9 @@ func (t *legacyACPTransport) forward(source io.Reader) {
 		var intercepted bool
 		if decoded {
 			intercepted = t.interceptEnvelope(notification, line)
-			// Only native async-task notifications bypass the SDK. Ordinary
-			// frames retain their bytes and the ordered acknowledgment barrier.
-			if !intercepted && notification.ID == nil && notification.Method == acpsdk.ClientMethodSessionUpdate &&
-				t.asyncTask != nil && bytes.Contains(notification.Params, []byte("async_task")) {
-				intercepted = t.asyncTask(notification.Params)
+			// Ordinary frames retain their bytes and the ordered acknowledgment barrier.
+			if !intercepted && notification.ID == nil && t.rawNotification != nil {
+				intercepted = t.rawNotification(notification.Method, notification.Params)
 			}
 		} else {
 			// Legacy responses historically ignore unrelated malformed envelope fields.
@@ -367,8 +368,11 @@ type permissionResponseRewriter struct {
 
 func (r *permissionResponseRewriter) Write(data []byte) (int, error) {
 	originalLength := len(data)
-	if r.transport != nil && r.transport.hasPendingAnswers() {
-		data = r.transport.rewriteResponse(data)
+	if r.transport != nil {
+		data = r.transport.rewriteInitialize(data)
+		if r.transport.hasPendingAnswers() {
+			data = r.transport.rewriteResponse(data)
+		}
 	}
 	n, err := r.inner.Write(data)
 	if err != nil {
@@ -378,6 +382,57 @@ func (r *permissionResponseRewriter) Write(data []byte) (int, error) {
 		return 0, io.ErrShortWrite
 	}
 	return originalLength, nil
+}
+
+// advertiseClientCapability adds a client capability to the initialize
+// request.
+func (t *legacyACPTransport) advertiseClientCapability(name string, value any) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.clientCapabilities == nil {
+		t.clientCapabilities = map[string]any{}
+	}
+	t.clientCapabilities[name] = value
+}
+
+func (t *legacyACPTransport) rewriteInitialize(data []byte) []byte {
+	t.mu.Lock()
+	added := t.clientCapabilities
+	t.mu.Unlock()
+	if len(added) == 0 || !bytes.Contains(data, []byte(`"`+acpsdk.AgentMethodInitialize+`"`)) {
+		return data
+	}
+	var frame, params map[string]json.RawMessage
+	if json.Unmarshal(data, &frame) != nil || string(frame["method"]) != `"`+acpsdk.AgentMethodInitialize+`"` ||
+		json.Unmarshal(frame["params"], &params) != nil {
+		return data
+	}
+	capabilities := map[string]json.RawMessage{}
+	if raw := params["clientCapabilities"]; len(raw) > 0 && json.Unmarshal(raw, &capabilities) != nil {
+		return data
+	}
+	for name, value := range added {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return data
+		}
+		capabilities[name] = encoded
+	}
+	var err error
+	if params["clientCapabilities"], err = json.Marshal(capabilities); err != nil {
+		return data
+	}
+	if frame["params"], err = json.Marshal(params); err != nil {
+		return data
+	}
+	rewritten, err := json.Marshal(frame)
+	if err != nil {
+		return data
+	}
+	t.mu.Lock()
+	t.clientCapabilities = nil
+	t.mu.Unlock()
+	return append(rewritten, '\n')
 }
 
 func (r *permissionResponseRewriter) Close() error {

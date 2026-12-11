@@ -466,6 +466,7 @@ func (untouchedEmptyTransitionAgent) InspectTerminalSurface(string) ports.Termin
 type transitionRuntime struct {
 	*fakeRuntime
 	log                        *[]string
+	budgets                    []time.Duration
 	stopErrors                 []error
 	runtimeOccupied            bool
 	outputForCall              func(int) string
@@ -532,6 +533,9 @@ func (r *transitionRuntime) Destroy(ctx context.Context, handle ports.RuntimeHan
 
 func (r *transitionRuntime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.RuntimeHandle, error) {
 	*r.log = append(*r.log, "start:tui")
+	if deadline, ok := ctx.Deadline(); ok {
+		r.budgets = append(r.budgets, time.Until(deadline))
+	}
 	if r.onCreate != nil {
 		r.onCreate()
 	}
@@ -1659,7 +1663,7 @@ func TestInterfaceTransitionProviderHistoryRecoverySurvivesDaemonRestart(t *test
 		t.Fatalf("close pre-restart store: %v", err)
 	}
 
-	afterRestart, err := sqlite.Open(dataDir)
+	afterRestart, err := sqlite.OpenPreMigrated(dataDir)
 	if err != nil {
 		t.Fatalf("reopen durable store: %v", err)
 	}
