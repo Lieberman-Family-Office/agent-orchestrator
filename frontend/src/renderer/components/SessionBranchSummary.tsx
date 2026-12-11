@@ -304,7 +304,7 @@ export function SessionBranchSummary({
 			<section aria-label={t("inspector.branch")} className="flex flex-col" data-testid="inspector-branch">
 				{issue ? <SessionIssueLine issue={issue} /> : null}
 				{/* A PR's card names its own branches; the line is for a branch without one. */}
-				{(checkoutBranch || naming) && !pullRequests ? <BranchLine base={facts.base} branch={checkoutBranch} naming={naming} /> : null}
+				{checkoutBranch || naming ? <BranchLine base={facts.base} branch={checkoutBranch} naming={naming} /> : null}
 				{renderCards(workInPR ? { content: rows, hasRows: hasWork, git: gitStep, diff: commitsRow ? { additions: committedAdditions, deletions: committedDeletions } : undefined } : undefined)}
 				{workInPR ? null : workRows}
 			</section>
