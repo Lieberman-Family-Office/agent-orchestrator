@@ -202,6 +202,17 @@ func TestReportDeliveryWithoutExactOptInStaysManual(t *testing.T) {
 	}
 }
 
+// crashDaemonOnly preserves the provider processes for reattachment on restart.
+func (d *daemon) crashDaemonOnly() {
+	d.t.Helper()
+	if err := d.cmd.Process.Kill(); err != nil {
+		d.t.Fatal(err)
+	}
+	_, _ = d.cmd.Process.Wait()
+	d.cmd = nil
+	d.waitPortFree()
+}
+
 func checkManualReportDelivery(t *testing.T) {
 	t.Helper()
 	callsPath := setupReportACP(t)
@@ -226,7 +237,8 @@ func checkManualReportDelivery(t *testing.T) {
 			"sessionId": worker, "state": state, "note": "Stored report " + state,
 		}, nil)
 	}
-	// Recreate one accepted report turn left queued by the prior build.
+	// Seed the legacy queue offline; the daemon and fixture must not race as SQLite writers.
+	d.crashDaemonOnly()
 	st, err := sqlite.Open(dataDir)
 	if err != nil {
 		t.Fatal(err)
@@ -257,15 +269,12 @@ func checkManualReportDelivery(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
+	d = startDaemon(t, dataDir)
+	d.awaitLiveController(orchestrator, 30*time.Second)
 	typed := "  Only my typed words\n\n  Preserve this spacing.\n\n"
 	send(t, d, orchestrator, typed, "verbatim-human")
 	// Restart only the daemon; the fake provider host survives like production ACP.
-	if err := d.cmd.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	_, _ = d.cmd.Process.Wait()
-	d.cmd = nil
-	d.waitPortFree()
+	d.crashDaemonOnly()
 	d = startDaemon(t, dataDir)
 	d.awaitLiveController(orchestrator, 30*time.Second)
 	deadline := time.Now().Add(2 * time.Second)
@@ -585,12 +594,7 @@ func TestFirstTaskWorkspacePreservedAfterDaemonOnlySIGKILL(t *testing.T) {
 	}
 	assertPreserved(false)
 	daemonPID := d.cmd.Process.Pid
-	if err := d.cmd.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	_, _ = d.cmd.Process.Wait()
-	d.cmd = nil
-	d.waitPortFree()
+	d.crashDaemonOnly()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
