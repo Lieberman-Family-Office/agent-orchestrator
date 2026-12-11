@@ -268,6 +268,10 @@ func (s *Service) Preview(ctx context.Context, rawURL string) (Preview, error) {
 	}
 	fetchCtx := context.WithoutCancel(ctx)
 	results := s.flight.DoChan(key, func() (any, error) {
+		// A previous flight may have filled the cache after this caller's lookup.
+		if e, ok := s.lookup(key); ok {
+			return e.result()
+		}
 		detached, cancel := context.WithTimeout(fetchCtx, s.fetchTimeout)
 		defer cancel()
 		p, failure, fetchErr := s.fetchRecovered(detached, pageURL)
