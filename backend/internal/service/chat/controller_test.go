@@ -5204,7 +5204,10 @@ func TestSendWhileBusyQueuesUntilTheTurnEnds(t *testing.T) {
 	})
 
 	snapshot := h.awaitSnapshot(t, func(s store.ConversationSnapshot) bool {
-		return turnStateByText(t, s)["second"] == domain.TurnStateRunning
+		// Claiming the turn marks it running before SendTurn returns its provider ID.
+		return slices.ContainsFunc(s.Turns, func(turn domain.ConversationTurn) bool {
+			return turn.ID == queued.ID && turn.State == domain.TurnStateRunning && turn.ProviderTurnID != ""
+		})
 	})
 	states := turnStateByText(t, snapshot)
 	if states["first"] != domain.TurnStateCompleted {
