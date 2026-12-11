@@ -3,12 +3,12 @@ package chat
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -45,7 +45,7 @@ func prepareContinuation(ctx context.Context, store Store, reader SnapshotReader
 	if msg.ClientMessageID != "" {
 		_, found, err := store.ConversationMessageByClientID(ctx, conversationID, msg.ClientMessageID)
 		if err != nil {
-			return msg, fmt.Errorf("read continuation delivery: %w", err)
+			return msg, errors.Errorf("read continuation delivery: %w", err)
 		}
 		if found {
 			// AppendUserMessage performs the fingerprint/conflict check. A duplicate
@@ -54,13 +54,13 @@ func prepareContinuation(ctx context.Context, store Store, reader SnapshotReader
 		}
 	}
 	if reader == nil {
-		return msg, fmt.Errorf("prepare continuation: history reader is unavailable")
+		return msg, errors.Errorf("prepare continuation: history reader is unavailable")
 	}
 	// Continue only runs while the agent is idle, so one full read is acceptable
 	// and guarantees the stopped turn's request is present.
 	rows, err := reader.LoadConversationSnapshot(ctx, conversationID)
 	if err != nil {
-		return msg, fmt.Errorf("read interrupted conversation: %w", err)
+		return msg, errors.Errorf("read interrupted conversation: %w", err)
 	}
 	reminder := stoppedContinuationContext(rows)
 	if reminder == "" {

@@ -117,6 +117,9 @@ export async function installFakeBridge(page: Page, opts: FakeBridgeOptions = {}
 					onKeyboardShortcutsHelp: unsubscribe,
 					onQuitConfirmRequest: unsubscribe,
 					resolveQuitConfirm: () => undefined,
+					onExitFeedbackRequest: () => () => undefined,
+					onExitFeedbackSecondClose: () => () => undefined,
+					reportExitFeedback: () => undefined,
 					onNewShellTerminalShortcut: unsubscribe,
 					onCloseShellTerminalShortcut: unsubscribe,
 					setCloseShellTerminalShortcutEnabled: () => undefined,
@@ -275,11 +278,16 @@ export async function installFakeBridge(page: Page, opts: FakeBridgeOptions = {}
 					setAnalyticsOptOut: async (optedOut: boolean) => optedOut,
 					onAnalyticsOptOut: () => () => undefined,
 					setCloudUser: async () => false,
+					setPlan: async () => false,
 					getGithubLogin: async () => null,
 					getLifetimeSessions: async () => null,
+					getDaemonVersion: async () => null,
+					getSessionStates: async () => null,
 					takeLaunchStart: async () => null,
 					takeResourceSummary: async () => null,
+					launchSteps: async () => null,
 					claimFirstOpen: async () => "ineligible" as const,
+					sendExitFeedbackEvent: () => undefined,
 					getPolicy: async () => ({ eventsEnabled: false, consentGeneration: "e2e", updatedAt: new Date(0).toISOString(), acknowledged: false, consentRenewalRequired: false, state: "applied", environmentVeto: true, durabilitySupported: false, reason: "environment_veto" }),
 					setEventsEnabled: async () => ({ eventsEnabled: false, consentGeneration: "e2e", updatedAt: new Date(0).toISOString(), acknowledged: false, consentRenewalRequired: false, state: "applied", environmentVeto: true, durabilitySupported: false, reason: "environment_veto" }),
 					onPolicy: () => () => false,
@@ -427,10 +435,10 @@ export async function installFakeBridge(page: Page, opts: FakeBridgeOptions = {}
 					markFirstRunProjectPromptSeen: async () => { if (firstRun) localStorage.setItem("fixture.firstRunSeen", "true"); },
 				},
 				cliLink: {
-					setEnabled: async () => undefined,
 					inspect: async () => ({ ok: false as const, code: "unsupported" as const, message: "unavailable" }),
 					link: async () => ({ ok: false as const, code: "unsupported" as const, message: "unavailable" }),
 					unlink: async () => ({ ok: false as const, code: "unsupported" as const, message: "unavailable" }),
+					addToPath: async () => ({ ok: false as const, code: "unsupported" as const, message: "unavailable" }),
 				},
 				cliShadow: {
 					inspect: async () => ({ kind: "unknown" as const }),
@@ -573,6 +581,12 @@ export type FakeWorker = {
 	previewRevision?: number;
 	artifactFiles?: components["schemas"]["SessionArtifact"][];
 };
+
+export function waitForConversation(page: Page, sessionId: string) {
+	return page.waitForResponse((response) =>
+		new URL(response.url()).pathname === `/api/v1/sessions/${sessionId}/conversation` &&
+		response.request().method() === "GET" && response.ok());
+}
 
 export type FakeAgentOptions = {
 	version?: string;
@@ -1146,6 +1160,9 @@ export async function installFakeAgent(page: Page, opts: FakeAgentOptions = {}):
 					onKeyboardShortcutsHelp: unsubscribe,
 					onQuitConfirmRequest: unsubscribe,
 					resolveQuitConfirm: () => undefined,
+					onExitFeedbackRequest: () => () => undefined,
+					onExitFeedbackSecondClose: () => () => undefined,
+					reportExitFeedback: () => undefined,
 					onNewShellTerminalShortcut: unsubscribe,
 					onCloseShellTerminalShortcut: unsubscribe,
 					setCloseShellTerminalShortcutEnabled: () => undefined,
@@ -1300,11 +1317,16 @@ export async function installFakeAgent(page: Page, opts: FakeAgentOptions = {}):
 					setAnalyticsOptOut: async (optedOut: boolean) => optedOut,
 					onAnalyticsOptOut: () => () => undefined,
 					setCloudUser: async () => false,
+					setPlan: async () => false,
 					getGithubLogin: async () => null,
 					getLifetimeSessions: async () => null,
+					getDaemonVersion: async () => null,
+					getSessionStates: async () => null,
 					takeLaunchStart: async () => null,
 					takeResourceSummary: async () => null,
+					launchSteps: async () => null,
 					claimFirstOpen: async () => "ineligible" as const,
+					sendExitFeedbackEvent: () => undefined,
 					getPolicy: async () => ({ eventsEnabled: false, consentGeneration: "e2e", updatedAt: new Date(0).toISOString(), acknowledged: false, consentRenewalRequired: false, state: "applied", environmentVeto: true, durabilitySupported: false, reason: "environment_veto" }),
 					setEventsEnabled: async () => ({ eventsEnabled: false, consentGeneration: "e2e", updatedAt: new Date(0).toISOString(), acknowledged: false, consentRenewalRequired: false, state: "applied", environmentVeto: true, durabilitySupported: false, reason: "environment_veto" }),
 					onPolicy: () => () => false,
@@ -1443,10 +1465,10 @@ export async function installFakeAgent(page: Page, opts: FakeAgentOptions = {}):
 				tray: { setAttentionState: () => undefined, onOpenSession: unsubscribe },
 				appState: { getMigration: async () => ({ status: "completed" }), setMigration: async () => undefined, getExperimentCohort: async () => null, claimFirstRunExperimentExposure: async () => false, getFirstRunProjectPrompt: async () => "seen", markFirstRunProjectPromptSeen: async () => undefined },
 				cliLink: {
-					setEnabled: async () => undefined,
 					inspect: async () => ({ ok: false as const, code: "unsupported" as const, message: "unavailable" }),
 					link: async () => ({ ok: false as const, code: "unsupported" as const, message: "unavailable" }),
 					unlink: async () => ({ ok: false as const, code: "unsupported" as const, message: "unavailable" }),
+					addToPath: async () => ({ ok: false as const, code: "unsupported" as const, message: "unavailable" }),
 				},
 				cliShadow: {
 					inspect: async () => ({ kind: "unknown" as const }),
