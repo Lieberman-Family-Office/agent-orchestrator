@@ -7,6 +7,7 @@ import (
 	"time"
 )
 
+// ToolCall is a model request to invoke a named tool with JSON input.
 type ToolCall struct {
 	ID    string          `json:"id"`
 	Name  string          `json:"name"`
@@ -16,6 +17,7 @@ type ToolCall struct {
 const maxWait = 60 * time.Second
 const waitDefinition = `{"type":"wait_20261101","name":"wait","max_wait_seconds":60}`
 
+// Answer validates the tool calls in a model reply, then dispatches calls before waits.
 func (c *Calls) Answer(ctx context.Context, blocks []json.RawMessage, dispatch func(ToolCall) (Result, error)) ([]Result, error) {
 	var calls []ToolCall
 	ids := map[string]bool{}

@@ -8,8 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/anthropicnative"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/anthropicnative"
 )
 
 func TestNativeSessionWaitUsesSessionScopedMCP(t *testing.T) {

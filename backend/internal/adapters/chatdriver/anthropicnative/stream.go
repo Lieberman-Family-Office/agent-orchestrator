@@ -14,12 +14,13 @@ const maxStreamEventBytes = 1 << 20
 
 var errInvalidStream = errors.New("invalid Anthropic Messages stream")
 
+// StreamMessage delivers text as it arrives and returns the assembled message.
 func (c MessagesClient) StreamMessage(ctx context.Context, key string, request MessagesRequest, onText func(string)) (MessagesResponse, error) {
 	r, err := c.send(ctx, key, request, true)
 	if err != nil {
 		return MessagesResponse{}, err
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	scanner := bufio.NewScanner(io.LimitReader(r, maxMessagesResponseBytes))
 	scanner.Buffer(make([]byte, 4096), maxStreamEventBytes)
 	var state messageStream
@@ -38,7 +39,7 @@ func (c MessagesClient) StreamMessage(ctx context.Context, key string, request M
 				name = string(value)
 			case "data":
 				if data.Len()+len(value)+1 > maxStreamEventBytes {
-					return MessagesResponse{}, errors.New("Anthropic Messages stream event exceeds 1 MiB")
+					return MessagesResponse{}, errors.New("received an Anthropic Messages stream event larger than 1 MiB")
 				}
 				data.Write(value)
 				data.WriteByte('\n')
@@ -91,7 +92,7 @@ type messageStream struct {
 func (s *messageStream) apply(e streamEventData, onText func(string)) error {
 	switch e.Type {
 	case "error":
-		return errors.New("Anthropic Messages stream reported an error")
+		return errors.New("received an error from the Anthropic Messages stream")
 	case "message_start":
 		if s.reply.Type != "" || e.Message.Type != "message" || e.Message.Role != "assistant" || e.Message.Content == nil || len(e.Message.Content) != 0 || e.Message.StopReason != "" {
 			return errInvalidStream

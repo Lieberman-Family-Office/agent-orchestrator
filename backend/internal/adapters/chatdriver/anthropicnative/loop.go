@@ -8,6 +8,7 @@ import (
 	"time"
 )
 
+// Result reports a tool call's status or final output to the model.
 type Result struct {
 	Type      string `json:"type"`
 	ToolUseID string `json:"tool_use_id"`
@@ -16,6 +17,7 @@ type Result struct {
 	IsError   bool   `json:"is_error,omitempty"`
 }
 
+// Calls tracks tool call IDs and pending results for one turn.
 type Calls struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -28,13 +30,16 @@ type Calls struct {
 	save     func([]Message) error
 }
 
+// NewCalls ties pending calls to the lifetime of parent.
 func NewCalls(parent context.Context) *Calls {
 	ctx, cancel := context.WithCancel(parent)
 	return &Calls{ctx: ctx, cancel: cancel, seen: make(map[string]bool), ready: make(chan Result)}
 }
 
+// Close cancels pending calls and waits.
 func (c *Calls) Close() { c.cancel() }
 
+// Start requests authorization and starts the tool asynchronously only if approved.
 func (c *Calls) Start(id string, authorize func(context.Context) error, run func(context.Context) (string, error)) (Result, error) {
 	if id == "" || authorize == nil || run == nil {
 		return Result{}, errors.New("invalid tool call")
@@ -53,7 +58,7 @@ func (c *Calls) Start(id string, authorize func(context.Context) error, run func
 	if err := authorize(c.ctx); err != nil {
 		r.Content = "Permission denied"
 		r.IsError = true
-		return r, nil
+		return r, nil //nolint:nilerr // Report denial as a tool result without exposing the authorization error.
 	}
 	if err := c.ctx.Err(); err != nil {
 		return Result{}, err
@@ -78,6 +83,7 @@ func (c *Calls) Start(id string, authorize func(context.Context) error, run func
 	return r, nil
 }
 
+// Next waits for the next completed tool result or cancellation.
 func (c *Calls) Next(ctx context.Context) (Result, error) {
 	return c.next(ctx, nil)
 }
@@ -113,6 +119,7 @@ func (c *Calls) next(ctx context.Context, input <-chan func() string) (Result, e
 	}
 }
 
+// Wait answers a model wait request when a result arrives, input arrives, or the limit expires.
 func (c *Calls) Wait(ctx context.Context, id string, limit time.Duration) ([]Result, error) {
 	if id == "" || limit < 0 {
 		return nil, errors.New("invalid wait")

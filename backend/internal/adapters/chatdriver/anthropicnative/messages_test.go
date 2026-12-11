@@ -31,7 +31,7 @@ func TestMessagesRoundTrip(t *testing.T) {
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || payload.Stream == nil || *payload.Stream || payload.Model != "test-model" || payload.MaxTokens != 512 || len(payload.Messages) != 1 || payload.Messages[0].Role != "assistant" || len(payload.Messages[0].Content) != 1 || string(payload.Messages[0].Content[0]) != signed || len(payload.Tools) != 1 || string(payload.Tools[0]) != tool {
 			t.Fatalf("unexpected message payload: %+v (%v)", payload, err)
 		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"type":"message","role":"assistant","content":[` + signed + `],"stop_reason":"end_turn"}`))}, nil
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"type":"message","role":"assistant","content":[` + signed + `],"stop_reason":"end_turn"}`))}, nil
 	})}
 	res, err := client.CreateMessage(ctx, key, MessagesRequest{Model: "test-model", MaxTokens: 512, Messages: []Message{{Role: "assistant", Content: []json.RawMessage{json.RawMessage(signed)}}}, Tools: []json.RawMessage{json.RawMessage(tool)}})
 	if err != nil || res.StopReason != "end_turn" || len(res.Content) != 1 || string(res.Content[0]) != signed {

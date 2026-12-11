@@ -25,7 +25,7 @@ func ValidRouterOrigin(raw string) bool {
 	return err == nil && addr.IsLoopback() && addr.Zone() == ""
 }
 
-// Preserve the endpoint.json format used by the native harness.
+// Input holds the router settings stored in the native harness's endpoint.json.
 type Input struct {
 	BaseURL string `json:"baseUrl"`
 	APIKey  string `json:"apiKey"`
@@ -38,8 +38,10 @@ type config struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
+// Store reads and writes the native harness's router configuration.
 type Store struct{ path string }
 
+// ForDataDir returns the router store for an absolute AO data directory.
 func ForDataDir(dataDir string) Store {
 	if !filepath.IsAbs(dataDir) {
 		return Store{}
@@ -89,7 +91,7 @@ func (s Store) Save(harness string, in Input, now time.Time) (bool, error) {
 		return false, err
 	}
 	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return false, err
 	}
 	f, err := os.CreateTemp(dir, ".endpoint-*.tmp")
@@ -113,6 +115,7 @@ func (s Store) Save(harness string, in Input, now time.Time) (bool, error) {
 	return true, nil
 }
 
+// ErrIncompleteOverride indicates missing or conflicting settings for a router override.
 var ErrIncompleteOverride = errors.New("changing the native router origin requires its own API key")
 
 // ProjectEnv binds a saved key to its origin. Other origins must supply their own key.
@@ -131,7 +134,7 @@ func (s Store) ProjectEnv(harness string, project map[string]string, caseInsensi
 	overrides := make(map[string]string)
 	for _, name := range []string{"NINEROUTER_BASE_URL", "NINEROUTER_API_KEY", "ANTHROPIC_MODEL"} {
 		for k, v := range project {
-			if k != name && !(caseInsensitive && strings.EqualFold(k, name)) {
+			if k != name && (!caseInsensitive || !strings.EqualFold(k, name)) {
 				continue
 			}
 			if prev, ok := overrides[name]; ok && prev != v {

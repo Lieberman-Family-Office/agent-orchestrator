@@ -14,7 +14,9 @@ import (
 )
 
 var (
-	ErrAsyncToolsUnknown     = errors.New("native async tool support is unknown")
+	// ErrAsyncToolsUnknown means the origin did not establish model support.
+	ErrAsyncToolsUnknown = errors.New("native async tool support is unknown")
+	// ErrAsyncToolsUnsupported means the model explicitly lacks async tool support.
 	ErrAsyncToolsUnsupported = errors.New("model does not support native async tools")
 )
 
@@ -38,6 +40,7 @@ func (m modelMetadata) requireAsyncTools(model string) error {
 	return nil
 }
 
+// RequireAsyncTools checks that the selected origin explicitly advertises support for the model.
 func (c MessagesClient) RequireAsyncTools(ctx context.Context, apiKey, model string) error {
 	endpoint, err := c.endpoint()
 	if err != nil {
@@ -83,7 +86,7 @@ func (c MessagesClient) RequireAsyncTools(ctx context.Context, apiKey, model str
 }
 
 func (c MessagesClient) readModelMetadata(ctx context.Context, apiKey, endpoint string, result any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
 		return ErrAsyncToolsUnknown
 	}
@@ -101,7 +104,7 @@ func (c MessagesClient) readModelMetadata(ctx context.Context, apiKey, endpoint 
 		}
 		return fmt.Errorf("%w: Models API request failed", ErrAsyncToolsUnknown)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("%w: Models API returned HTTP %d", ErrAsyncToolsUnknown, res.StatusCode)
 	}

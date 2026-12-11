@@ -51,7 +51,7 @@ func TestNativeSteerDuringProviderRoundTrip(t *testing.T) {
 							switch len(req.Messages) {
 							case 1:
 								body = startEvent + toolStart + endTool + stopReasonEvent + stopEvent
-								return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+								return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 							case 3:
 								var result Result
 								if json.Unmarshal(req.Messages[2].Content[0], &result) != nil || result.Status != "running" {
@@ -71,7 +71,7 @@ func TestNativeSteerDuringProviderRoundTrip(t *testing.T) {
 						}
 						body = startEvent + streamEvent("content_block_start", `,"index":0,"content_block":{"type":"text","text":"done"}`) + endTool + streamEvent("message_delta", `,"delta":{"stop_reason":"end_turn"}`) + stopEvent
 					}
-					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 				})}
 				if runtime.GOOS == "windows" {
 					t.Skip("native checkpoints require private directory permissions")

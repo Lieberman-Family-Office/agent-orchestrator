@@ -18,14 +18,16 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type driver struct{}
 
+// New returns the native Anthropic chat driver.
 func New() ports.ChatDriver { return driver{} }
 
 func (driver) Harness() domain.AgentHarness { return domain.HarnessAnthropicNative }
@@ -162,7 +164,7 @@ func (d driver) open(ctx context.Context, cfg ports.ChatStartConfig, id string) 
 		if err != nil {
 			return nil, err
 		}
-		if err = root.Close(); err != nil {
+		if err := root.Close(); err != nil {
 			return nil, err
 		}
 	}
@@ -207,7 +209,7 @@ func sessionWaitCommand(cfg ports.ChatStartConfig) (*exec.Cmd, error) {
 	case ao.Command == exe && slices.Equal(ao.Args, []string{"mcp"}):
 	case filepath.Base(exe) == "ao" && ao.Command == filepath.Join(filepath.Dir(exe), "ao-mcp") && len(ao.Args) == 0:
 		st, err := os.Lstat(ao.Command)
-		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
+		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
 			return nil, errors.New("invalid AO MCP helper")
 		}
 	default:

@@ -142,7 +142,9 @@ func (s *server) handleMCP(ctx context.Context, state *mcpState, line []byte, wa
 			}
 			if json.Unmarshal(req.Params, &p) == nil {
 				if stop, ok := waits.pending.Load(string(p.RequestID)); ok {
-					stop.(context.CancelFunc)()
+					if cancelWait, ok := stop.(context.CancelFunc); ok {
+						cancelWait()
+					}
 				}
 			}
 		}

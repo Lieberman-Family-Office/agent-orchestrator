@@ -15,6 +15,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
+// Permissions tracks one-time approval requests for native tool calls.
 type Permissions struct {
 	emit    func(context.Context, ports.ChatEvent) error
 	mu      sync.Mutex
@@ -26,10 +27,12 @@ type pendingDecision struct {
 	answer chan bool
 }
 
+// NewPermissions uses emit to send approval events to the supervisor.
 func NewPermissions(emit func(context.Context, ports.ChatEvent) error) *Permissions {
 	return &Permissions{emit: emit, pending: make(map[string]pendingDecision)}
 }
 
+// Start validates the tool input and requests approval before execution.
 func (p *Permissions) Start(calls *Calls, turnID string, call ToolCall, run func(context.Context, ToolCall) (string, error)) (Result, error) {
 	if calls == nil || run == nil || strings.TrimSpace(turnID) == "" || strings.TrimSpace(call.ID) == "" || strings.TrimSpace(call.Name) == "" {
 		return Result{}, errors.New("invalid permission request")
@@ -90,6 +93,7 @@ func (p *Permissions) authorize(ctx context.Context, turnID string, call ToolCal
 	}
 }
 
+// ResolveRequest applies an offered decision to a pending approval exactly once.
 func (p *Permissions) ResolveRequest(ctx context.Context, requestID string, decision ports.ChatDecision) error {
 	if err := ctx.Err(); err != nil {
 		return err

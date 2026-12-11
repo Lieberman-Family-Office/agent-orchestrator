@@ -14,9 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestMain(m *testing.M) {
@@ -97,7 +98,7 @@ func TestDriverSessionScopeAndResume(t *testing.T) {
 		}
 		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer router-fixture" {
 			t.Error("wrong credential or request path")
-			http.Error(w, "denied", 403)
+			http.Error(w, "denied", http.StatusForbidden)
 			return
 		}
 		fmt.Fprint(w, `{"data":[{"id":"cc/exact(high)","capabilities":{"async_tools":{"supported":true}}}]}`)

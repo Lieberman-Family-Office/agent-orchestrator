@@ -8,6 +8,7 @@ import (
 	"slices"
 )
 
+// Tool pairs a model-visible tool definition with its local implementation.
 type Tool struct {
 	Name        string
 	Description string
@@ -15,10 +16,12 @@ type Tool struct {
 	Execute     func(context.Context, ToolCall) (string, error)
 }
 
+// RunTurn processes a turn without loading or saving a checkpoint.
 func (client MessagesClient) RunTurn(ctx context.Context, key string, req MessagesRequest, turnID string, permissions *Permissions, tools []Tool, input <-chan func() string, emit func(string)) error {
 	return client.runTurn(ctx, key, req, turnID, permissions, tools, input, emit, nil)
 }
 
+// RunSessionTurn adds user input to the saved conversation and checkpoints progress.
 func (client MessagesClient) RunSessionTurn(ctx context.Context, key string, req MessagesRequest, turnID, dataDir, conversationID string, permissions *Permissions, tools []Tool, input <-chan func() string, emit func(string)) error {
 	if len(req.Messages) != 1 || req.Messages[0].Role != "user" || len(req.Messages[0].Content) != 1 {
 		return errors.New("expected a single user message")
@@ -41,7 +44,7 @@ func (client MessagesClient) RunSessionTurn(ctx context.Context, key string, req
 	if len(history) > 0 && history[len(history)-1].Role != "assistant" {
 		return errors.New("native turn did not finish; refusing to append new input")
 	}
-	req.Messages = append(history, req.Messages[0])
+	req.Messages = slices.Concat(history, req.Messages)
 	return client.runTurn(ctx, key, req, turnID, permissions, tools, input, emit, func(m []Message) error { return SaveCheckpoint(ctx, dataDir, conversationID, origin, req.Model, m) })
 }
 
@@ -107,7 +110,7 @@ func (c *Calls) run(ctx context.Context, req MessagesRequest, send func(context.
 		hasCall := false
 		for _, block := range reply.Content {
 			var b struct{ Type, Text string }
-			if err = json.Unmarshal(block, &b); err != nil {
+			if err := json.Unmarshal(block, &b); err != nil {
 				return err
 			}
 			switch b.Type {

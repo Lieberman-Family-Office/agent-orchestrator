@@ -87,7 +87,7 @@ func TestStreamMessageAcceptsEmptyWaitFragment(t *testing.T) {
 		streamEvent("content_block_delta", `,"index":1,"delta":{"type":"input_json_delta","partial_json":""}`) +
 		streamEvent("content_block_stop", `,"index":1`) + stopReasonEvent + stopEvent
 	client := MessagesClient{Transport: messagesRoundTrip(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(stream))}, nil
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(stream))}, nil
 	})}
 	var text string
 	got, err := client.StreamMessage(t.Context(), "fixture", MessagesRequest{}, func(delta string) { text += delta })
@@ -111,7 +111,7 @@ func TestStreamMessageRefusesIncompleteTools(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			client := MessagesClient{Transport: messagesRoundTrip(func(*http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(startEvent + toolStart + stream))}, nil
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(startEvent + toolStart + stream))}, nil
 			})}
 			got, err := client.StreamMessage(t.Context(), "fixture", MessagesRequest{}, nil)
 			if err == nil || strings.Contains(err.Error(), "fixture") || len(got.Content) != 0 {

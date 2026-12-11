@@ -57,7 +57,7 @@ func TestRequireAsyncTools(t *testing.T) {
 				if body == "" || reads > 2 {
 					t.Fatal("unexpected lookup")
 				}
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})}
 			if err := client.RequireAsyncTools(t.Context(), "fixture", tc.id); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
@@ -82,7 +82,7 @@ func TestCapabilityCredentialBoundary(t *testing.T) {
 		if r.URL.Host != "api.anthropic.com" {
 			t.Fatal("followed credential-bearing redirect")
 		}
-		return &http.Response{StatusCode: 307, Header: http.Header{"Location": {"https://untrusted.invalid/fixture"}}, Body: io.NopCloser(strings.NewReader("fixture"))}, nil
+		return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: http.Header{"Location": {"https://untrusted.invalid/fixture"}}, Body: io.NopCloser(strings.NewReader("fixture"))}, nil
 	})}
 	err := c.RequireAsyncTools(t.Context(), "fixture", "model")
 	if !errors.Is(err, ErrAsyncToolsUnknown) || strings.Contains(err.Error(), "fixture") {

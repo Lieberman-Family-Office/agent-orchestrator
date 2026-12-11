@@ -9,6 +9,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// SessionWaitTool binds the session_wait tool advertised by the AO MCP session.
 func SessionWaitTool(ctx context.Context, session *mcp.ClientSession) (Tool, error) {
 	if session == nil {
 		return Tool{}, errors.New("AO MCP session is required")

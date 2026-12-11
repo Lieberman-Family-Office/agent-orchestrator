@@ -15,16 +15,19 @@ import (
 
 const maxMessagesResponseBytes = 8 << 20
 
+// MessagesClient sends Anthropic Messages requests directly or through a loopback gateway.
 type MessagesClient struct {
 	Gateway   string
 	Transport http.RoundTripper
 }
 
+// Message holds a conversation role and its ordered content blocks.
 type Message struct {
 	Role    string            `json:"role"`
 	Content []json.RawMessage `json:"content"`
 }
 
+// MessagesRequest specifies a model, conversation history, and optional tools.
 type MessagesRequest struct {
 	Model     string            `json:"model"`
 	MaxTokens int               `json:"max_tokens"`
@@ -34,6 +37,7 @@ type MessagesRequest struct {
 	Beta      string            `json:"-"`
 }
 
+// MessagesResponse contains the assistant's content blocks and stop reason.
 type MessagesResponse struct {
 	Type       string            `json:"type"`
 	Role       string            `json:"role"`
@@ -46,14 +50,14 @@ func (c MessagesClient) endpoint() (string, error) {
 		return "https://api.anthropic.com/v1/messages", nil
 	}
 	if !harnessendpoint.ValidRouterOrigin(c.Gateway) {
-		return "", errors.New("Messages gateway must use a loopback address and port")
+		return "", errors.New("gateway for Anthropic Messages must use a loopback address and port")
 	}
 	return c.Gateway + "/v1/messages", nil
 }
 
 func (c MessagesClient) send(ctx context.Context, apiKey string, request MessagesRequest, stream bool) (io.ReadCloser, error) {
 	if strings.TrimSpace(apiKey) == "" {
-		return nil, errors.New("Anthropic API key is required")
+		return nil, errors.New("missing Anthropic API key")
 	}
 	endpoint, err := c.endpoint()
 	if err != nil {
@@ -85,21 +89,22 @@ func (c MessagesClient) send(ctx context.Context, apiKey string, request Message
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("Anthropic Messages request failed")
+		return nil, errors.New("failed to send Anthropic Messages request")
 	}
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return nil, fmt.Errorf("Anthropic Messages returned HTTP %d", resp.StatusCode)
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("received HTTP %d from Anthropic Messages", resp.StatusCode)
 	}
 	return resp.Body, nil
 }
 
+// CreateMessage returns a complete, non-streaming assistant message.
 func (c MessagesClient) CreateMessage(ctx context.Context, apiKey string, request MessagesRequest) (MessagesResponse, error) {
 	r, err := c.send(ctx, apiKey, request, false)
 	if err != nil {
 		return MessagesResponse{}, err
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	body, err := io.ReadAll(io.LimitReader(r, maxMessagesResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
@@ -108,7 +113,7 @@ func (c MessagesClient) CreateMessage(ctx context.Context, apiKey string, reques
 		return MessagesResponse{}, errors.New("cannot read Anthropic Messages response")
 	}
 	if len(body) > maxMessagesResponseBytes {
-		return MessagesResponse{}, errors.New("Anthropic Messages response exceeds 8 MiB")
+		return MessagesResponse{}, errors.New("received an Anthropic Messages response larger than 8 MiB")
 	}
 	var result MessagesResponse
 	if json.Unmarshal(body, &result) != nil || result.Type != "message" || result.Role != "assistant" || result.Content == nil || result.StopReason == "" {

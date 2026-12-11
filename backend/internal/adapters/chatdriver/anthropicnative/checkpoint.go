@@ -19,6 +19,7 @@ import (
 
 const checkpointDirectory = "anthropicnative-checkpoints"
 
+// ErrPendingTools prevents replay of a tool call whose outcome is unknown.
 var ErrPendingTools = errors.New("native checkpoint contains unresolved tool calls; refusing to replay them")
 var checkpointID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
 var checkpointWrites sync.Mutex
@@ -48,10 +49,10 @@ func checkpointRoot(dataDir, id, origin, model string, create bool) (*os.Root, e
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	if create {
-		if err := root.Mkdir(checkpointDirectory, 0700); err == nil {
-			if err = syncCheckpointDir(root); err != nil {
+		if err := root.Mkdir(checkpointDirectory, 0o700); err == nil {
+			if err := syncCheckpointDir(root); err != nil {
 				return nil, err
 			}
 		} else if !errors.Is(err, fs.ErrExist) {
@@ -62,7 +63,7 @@ func checkpointRoot(dataDir, id, origin, model string, create bool) (*os.Root, e
 	if err != nil {
 		return nil, err
 	}
-	if !st.IsDir() || st.Mode().Perm()&0077 != 0 {
+	if !st.IsDir() || st.Mode().Perm()&0o077 != 0 {
 		return nil, errors.New("native checkpoint directory is not private")
 	}
 	return root.OpenRoot(checkpointDirectory)
@@ -73,8 +74,7 @@ func syncCheckpointDir(root *os.Root) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return f.Sync()
+	return errors.Join(f.Sync(), f.Close())
 }
 
 func (c checkpoint) messages() ([]Message, []string, error) {
@@ -129,14 +129,14 @@ func readCheckpoint(root *os.Root, id, origin, model string) (checkpoint, error)
 	if err != nil {
 		return c, err
 	}
-	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 {
 		return c, errors.New("native checkpoint is not a private file")
 	}
 	data, err := root.ReadFile(name)
 	if err != nil {
 		return c, err
 	}
-	if err = json.Unmarshal(data, &c); err != nil {
+	if err := json.Unmarshal(data, &c); err != nil {
 		return c, err
 	}
 	if c.Version != 1 || c.ID != id || c.Origin != origin || c.Model != model {
@@ -145,7 +145,7 @@ func readCheckpoint(root *os.Root, id, origin, model string) (checkpoint, error)
 	return c, nil
 }
 
-// Save the entire history, including new tool calls, before any tool can execute.
+// SaveCheckpoint persists the entire history, including tool calls awaiting execution.
 func SaveCheckpoint(ctx context.Context, dataDir, id, origin, model string, messages []Message) error {
 	checkpointWrites.Lock()
 	defer checkpointWrites.Unlock()
@@ -156,7 +156,7 @@ func SaveCheckpoint(ctx context.Context, dataDir, id, origin, model string, mess
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	c := checkpoint{Version: 1, ID: id, Origin: origin, Model: model}
 	for _, m := range messages {
 		s := storedMessage{Role: m.Role}
@@ -186,7 +186,7 @@ func SaveCheckpoint(ctx context.Context, dataDir, id, origin, model string, mess
 		return err
 	}
 	tmp := ".part-" + rand.Text()
-	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -195,15 +195,16 @@ func SaveCheckpoint(ctx context.Context, dataDir, id, origin, model string, mess
 	if err == nil {
 		err = f.Sync()
 	}
-	if err = errors.Join(err, f.Close(), ctx.Err()); err != nil {
+	if err := errors.Join(err, f.Close(), ctx.Err()); err != nil {
 		return err
 	}
-	if err = root.Rename(tmp, id+".json"); err != nil {
+	if err := root.Rename(tmp, id+".json"); err != nil {
 		return err
 	}
 	return syncCheckpointDir(root)
 }
 
+// ResumeCheckpoint loads the bound history only if no tool calls are unresolved.
 func ResumeCheckpoint(ctx context.Context, dataDir, id, origin, model string) ([]Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -212,7 +213,7 @@ func ResumeCheckpoint(ctx context.Context, dataDir, id, origin, model string) ([
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	c, err := readCheckpoint(root, id, origin, model)
 	if err != nil {
 		return nil, err
