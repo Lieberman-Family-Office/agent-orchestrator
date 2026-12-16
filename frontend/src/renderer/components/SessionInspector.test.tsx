@@ -1035,11 +1035,13 @@ describe("SessionInspector PR section", () => {
     );
   };
   // The PR's own tab, where its conversation lives.
-  const servePRTab = (summary: SessionPRSummary, props: Partial<ComponentProps<typeof PRTabPane>> = {}) => {
+  // gets answers a test's own reads ahead of the defaults, from the first
+  // render on: the pane reads its PR's files as soon as it shows the PR.
+  const servePRTab = (summary: SessionPRSummary, props: Partial<ComponentProps<typeof PRTabPane>> = {}, gets?: (path: string) => unknown) => {
     const respond = commonGetsResponder();
-    getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+    getMock.mockImplementation(async (path: string) => gets?.(path) ?? (path === "/api/v1/sessions/{sessionId}/pr"
       ? { data: { prs: [summary], linkedPrs: [] } }
-      : respond(path));
+      : respond(path)));
     return renderWithQuery(
       <PRTabPane session={session([pr(summary.number, summary.state, { url: summary.url })])} url={summary.url} {...props} />,
       undefined,
@@ -1155,24 +1157,43 @@ describe("SessionInspector PR section", () => {
   });
 
   // The right sidebar has no Files panel by default, so the PR carries its own
-  // changed files, as a provider's Files tab does.
-  it("offers the PR's changed files as a tab, read only once it is opened", async () => {
-    servePRTab(prSummary(7, "open", { url: "https://example.com/pr/7", changedFiles: 3 }));
+  // changed files, as a provider's Files tab does. They are read while the PR
+  // is on screen, straight from the PR: never the worktree's manifest or branch
+  // list, which the PR doesn't need and which would only hold the tab up.
+  it("offers the PR's changed files as a tab, read before it is opened", async () => {
+    servePRTab(prSummary(7, "open", { url: "https://example.com/pr/7", changedFiles: 3, headSha: "sha-7" }), {}, (path) => path === "/api/v1/sessions/{sessionId}/workspace/history"
+      ? { data: { sessionId: "sess-1", commits: [], commitsTruncated: false, view: { kind: "pull_request", name: "feat/7", tipSha: "sha-7", baseSha: "base-7", baseRef: "main", rangeMode: "since_base" } }, error: undefined }
+      : undefined);
+    const reads = (wanted: string) => getMock.mock.calls.filter(([path]) => path === wanted);
     const pane = within(await screen.findByTestId("pr-tab-pane"));
-    const manifestReads = () => getMock.mock.calls.filter(([path]) => path === "/api/v1/sessions/{sessionId}/workspace/manifest").length;
     const files = pane.getByRole("tab", { name: /^Files/ });
     expect(files).toHaveTextContent("3");
     expect(pane.getByTestId("pr-tab-side")).toBeInTheDocument();
-    const before = manifestReads();
+    await waitFor(() => expect(reads("/api/v1/sessions/{sessionId}/workspace/history").map(([, options]) => (options as { params: { query?: unknown } }).params.query))
+      .toContainEqual({ prNumber: 7, sourceUrl: "https://example.com/pr/7" }));
+    const manifestReads = reads("/api/v1/sessions/{sessionId}/workspace/manifest").length;
 
     await userEvent.click(files);
 
     expect(files).toHaveAttribute("aria-selected", "true");
     // The files take the whole width.
     expect(pane.queryByTestId("pr-tab-side")).not.toBeInTheDocument();
-    await waitFor(() => expect(manifestReads()).toBeGreaterThan(before));
-    // This daemon's manifest reads only the worktree, which would show the
-    // session's own changes under the PR's name: the tab says so instead.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(reads("/api/v1/sessions/{sessionId}/workspace/manifest")).toHaveLength(manifestReads);
+    expect(reads("/api/v1/sessions/{sessionId}/workspace/branches")).toHaveLength(0);
+    expect(pane.queryByText("This pull request's files can't be read here.")).not.toBeInTheDocument();
+  });
+
+  // An older daemon ignores the PR and reads the worktree's history, which
+  // would show the session's own changes under the PR's name.
+  it("says so when the daemon can't read the PR's files", async () => {
+    servePRTab(prSummary(7, "open", { url: "https://example.com/pr/7", changedFiles: 3 }), {}, (path) => path === "/api/v1/sessions/{sessionId}/workspace/history"
+      ? { data: { sessionId: "sess-1", commits: [], commitsTruncated: false }, error: undefined }
+      : undefined);
+    const pane = within(await screen.findByTestId("pr-tab-pane"));
+
+    await userEvent.click(pane.getByRole("tab", { name: /^Files/ }));
+
     expect(await pane.findByText("This pull request's files can't be read here.")).toBeInTheDocument();
   });
 
@@ -1181,13 +1202,8 @@ describe("SessionInspector PR section", () => {
   // unpushed commits, so the tab stays on the PR's own range.
   it("reads the PR's own commits in its Files tab, not a local branch that carries it", async () => {
     let current = prSummary(7, "open", { url: "https://example.com/pr/7", headSha: "sha-7" });
-    const { queryClient } = servePRTab(current);
-    const respond = getMock.getMockImplementation()!;
-    getMock.mockImplementation(async (path: string, ...rest: unknown[]) => {
+    const { queryClient } = servePRTab(current, {}, (path) => {
       if (path === "/api/v1/sessions/{sessionId}/pr") return { data: { prs: [current], linkedPrs: [] } };
-      if (path === "/api/v1/sessions/{sessionId}/workspace/manifest") {
-        return { data: { sessionId: "sess-1", files: [], truncated: false, sections: { uncommitted: [], staged: [], unstaged: [], untracked: [], committed: [] } }, error: undefined };
-      }
       if (path === "/api/v1/sessions/{sessionId}/workspace/branches") {
         return { data: { sessionId: "sess-1", supported: true, truncated: false, branches: [
           { kind: "local", name: "feat/7", checkedOut: true, isDefault: false, tipSha: "sha-7", prNumber: 7, prUrl: "https://example.com/pr/7" },
@@ -1197,7 +1213,7 @@ describe("SessionInspector PR section", () => {
       if (path === "/api/v1/sessions/{sessionId}/workspace/history") {
         return { data: { sessionId: "sess-1", commits: [], commitsTruncated: false, view: { kind: "pull_request", name: "feat/7", tipSha: current.headSha, baseSha: "base-7", baseRef: "main", rangeMode: "since_base" } }, error: undefined };
       }
-      return respond(path, ...rest);
+      return undefined;
     });
     const historyQueries = () => getMock.mock.calls
       .filter(([path]) => path === "/api/v1/sessions/{sessionId}/workspace/history")
@@ -1207,14 +1223,14 @@ describe("SessionInspector PR section", () => {
     await userEvent.click(pane.getByRole("tab", { name: /^Files/ }));
 
     await waitFor(() => expect(historyQueries()).toContainEqual({ prNumber: 7, sourceUrl: "https://example.com/pr/7" }));
-    await waitFor(() => expect(getMock.mock.calls.some(([path]) => path === "/api/v1/sessions/{sessionId}/workspace/branches")).toBe(true));
     // Give a move to the local branch the chance to happen; it must not.
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
     expect(historyQueries()).not.toContainEqual(expect.objectContaining({ branch: expect.anything() }));
     expect(pane.queryByText("This pull request's files can't be read here.")).not.toBeInTheDocument();
 
     // A push to the PR moves its head: its history is read again, still as the PR.
-    // The first read succeeded, so nothing retries it: the second read is the head's.
+    // The first read succeeded, so nothing retries it, and the open tab shares
+    // the prefetch's read: the second read is the head's.
     const prReads = () => historyQueries().filter((query) => (query as { prNumber?: number } | undefined)?.prNumber === 7).length;
     expect(prReads()).toBe(1);
     current = { ...current, headSha: "sha-7-pushed" };
@@ -2054,6 +2070,118 @@ describe("SessionInspector PR section", () => {
     expect(pane.getByRole("tab", { name: /^Comments/ })).toHaveAttribute("aria-selected", "true");
   });
 
+  describe("focus on an explicit open", () => {
+    function Opening({ tabSession, url, variant }: { tabSession: WorkspaceSession; url: string; variant?: "sidebar" }) {
+      const [key, setKey] = useState<number | undefined>(undefined);
+      return (
+        <>
+          <button onClick={() => setKey((key ?? 0) + 1)} type="button">Open PR</button>
+          <button type="button">Elsewhere</button>
+          <PRTabPane request={key === undefined ? undefined : { section: "summary", key }} session={tabSession} url={url} variant={variant} />
+        </>
+      );
+    }
+    const serveSummaries = (prs: () => Promise<SessionPRSummary[]>) => {
+      const respond = commonGetsResponder();
+      getMock.mockImplementation(async (path: string) => path === "/api/v1/sessions/{sessionId}/pr"
+        ? { data: { prs: await prs(), linkedPrs: [] } }
+        : respond(path));
+    };
+
+    it("focuses a loaded PR's scroll area, so Page Down scrolls it", async () => {
+      const summary = conversationPR();
+      serveSummaries(async () => [summary]);
+      renderWithQuery(<Opening tabSession={session([pr(7, "open", { url: summary.url })])} url={summary.url} />, undefined, (client) => seedPRSummaries(client, [summary]));
+      const scroll = await screen.findByTestId("pr-tab-scroll");
+      const link = screen.getByRole("button", { name: "Open PR" });
+      link.focus();
+      await userEvent.keyboard("{Enter}");
+      await waitFor(() => expect(scroll).toHaveFocus());
+    });
+
+    it("keeps navigation focused on session return and focuses the PR on a fresh open", async () => {
+      const summary = conversationPR();
+      serveSummaries(async () => [summary]);
+      const tabSession = session([pr(7, "open", { url: summary.url })]);
+      function Sessions() {
+        const [visible, setVisible] = useState(true);
+        const [request, setRequest] = useState({ section: "comments" as const, key: 1 });
+        return (
+          <>
+            <button type="button" onClick={() => setVisible(!visible)}>Switch session</button>
+            <button type="button" onClick={() => setRequest({ ...request, key: request.key + 1 })}>Open again</button>
+            {visible && <PRTabPane request={request} session={tabSession} url={summary.url} />}
+          </>
+        );
+      }
+      renderWithQuery(<Sessions />, undefined, (client) => seedPRSummaries(client, [summary]));
+      await waitFor(() => expect(screen.getByTestId("pr-tab-scroll")).toHaveFocus());
+      const navigation = screen.getByRole("button", { name: "Switch session" });
+      await userEvent.click(navigation);
+      await userEvent.click(navigation);
+      const scroll = await screen.findByTestId("pr-tab-scroll");
+      await new Promise(requestAnimationFrame);
+      expect(navigation).toHaveFocus();
+      expect(screen.getByRole("tab", { name: /comments/i })).toHaveAttribute("aria-selected", "true");
+      await userEvent.click(screen.getByRole("button", { name: "Open again" }));
+      await waitFor(() => expect(scroll).toHaveFocus());
+    });
+
+    it("hands focus to the scroll area once a PR still loading arrives", async () => {
+      const summary = conversationPR();
+      let arrive!: (prs: SessionPRSummary[]) => void;
+      const arrived = new Promise<SessionPRSummary[]>((resolve) => { arrive = resolve; });
+      serveSummaries(() => arrived);
+      renderWithQuery(<Opening tabSession={session([])} url={summary.url} />);
+      await userEvent.click(screen.getByRole("button", { name: "Open PR" }));
+      expect(screen.getByText("Loading pull request…")).toBeInTheDocument();
+      await act(async () => { arrive([summary]); });
+      const scroll = await screen.findByTestId("pr-tab-scroll");
+      await waitFor(() => expect(scroll).toHaveFocus());
+    });
+
+    it("keeps focus the user moved elsewhere before the PR arrived", async () => {
+      const summary = conversationPR();
+      let arrive!: (prs: SessionPRSummary[]) => void;
+      const arrived = new Promise<SessionPRSummary[]>((resolve) => { arrive = resolve; });
+      serveSummaries(() => arrived);
+      renderWithQuery(<Opening tabSession={session([])} url={summary.url} />);
+      await userEvent.click(screen.getByRole("button", { name: "Open PR" }));
+      const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
+      elsewhere.focus();
+      await act(async () => { arrive([summary]); });
+      await screen.findByTestId("pr-tab-scroll");
+      await act(async () => { await new Promise((resolve) => requestAnimationFrame(resolve)); });
+      expect(elsewhere).toHaveFocus();
+    });
+
+    it("leaves focus alone on a background refresh", async () => {
+      const summary = conversationPR();
+      serveSummaries(async () => [summary]);
+      const { queryClient } = renderWithQuery(<Opening tabSession={session([pr(7, "open", { url: summary.url })])} url={summary.url} />, undefined, (client) => seedPRSummaries(client, [summary]));
+      const scroll = await screen.findByTestId("pr-tab-scroll");
+      await userEvent.click(screen.getByRole("button", { name: "Open PR" }));
+      await waitFor(() => expect(scroll).toHaveFocus());
+      const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
+      elsewhere.focus();
+      await act(async () => { seedPRSummaries(queryClient, [{ ...summary, title: "Refreshed title" }]); });
+      expect(await screen.findByText("Refreshed title")).toBeInTheDocument();
+      await act(async () => { await new Promise((resolve) => requestAnimationFrame(resolve)); });
+      expect(elsewhere).toHaveFocus();
+    });
+
+    it("leaves focus where it is when the PR shows in the right sidebar", async () => {
+      const summary = conversationPR();
+      serveSummaries(async () => [summary]);
+      renderWithQuery(<Opening tabSession={session([pr(7, "open", { url: summary.url })])} url={summary.url} variant="sidebar" />, undefined, (client) => seedPRSummaries(client, [summary]));
+      await screen.findByTestId("pr-tab-scroll");
+      const link = screen.getByRole("button", { name: "Open PR" });
+      await userEvent.click(link);
+      await act(async () => { await new Promise((resolve) => requestAnimationFrame(resolve)); });
+      expect(link).toHaveFocus();
+    });
+  });
+
   it("keeps a half-written comment while the description is on screen", async () => {
     servePRTab(conversationPR(), { request: { section: "comments", key: 1 } });
     const pane = within(await screen.findByTestId("pr-tab-pane"));
@@ -2619,9 +2747,6 @@ describe("SessionInspector PR section", () => {
         .closest("[data-slot='inspector-policy-row']") as HTMLElement;
     const ciRow = policyRow("Automatically fix CI failures");
     const reviewRow = policyRow("Automatically fix review comments");
-    const terminateRow = policyRow(
-      "Archive session when pull requests merge",
-    );
     const prCard = prSection("Pull request")
       .getByText("PR #7")
       .closest("section") as HTMLElement;
@@ -2632,8 +2757,7 @@ describe("SessionInspector PR section", () => {
       );
 
     expect(appearsBefore(prCard, ciRow)).toBe(true);
-    expect(ciRow.className).toBe(terminateRow.className);
-    expect(reviewRow.className).toBe(terminateRow.className);
+    expect(ciRow.className).toBe(reviewRow.className);
     expect(ciRow.parentElement).not.toHaveClass(
       "rounded-lg",
       "border",
@@ -2644,7 +2768,6 @@ describe("SessionInspector PR section", () => {
     for (const name of [
       "Automatically fix CI failures",
       "Automatically fix review comments",
-      "Archive session when pull requests merge",
     ]) {
       const toggle = screen.getByRole("switch", { name });
       expect(toggle).toHaveClass("h-4", "w-8", "rounded-full");
@@ -2656,11 +2779,6 @@ describe("SessionInspector PR section", () => {
     expect(
       screen.getByRole("button", {
         name: "Sends CI failures and merge conflicts to the worker for this session's PRs.",
-      }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", {
-        name: "When disabled, Orchestrator keeps this session open after all pull requests merge.",
       }),
     ).toBeInTheDocument();
 
@@ -3124,8 +3242,18 @@ describe("SessionInspector usage", () => {
 });
 
 describe("SessionInspector completion controls", () => {
-  it("persists the terminate-on-merge preference", async () => {
+  it("does not render an archive-on-merge switch for an active worker session", async () => {
     renderWithQuery(<SessionInspector session={session([pr(7, "open")])} />);
+
+    expect(
+      screen.queryByRole("switch", {
+        name: "Archive session when pull requests merge",
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the archive-on-merge switch for a session on a remote host and saves it there", async () => {
+    renderWithQuery(<SessionInspector hostId="box-a" session={session([pr(7, "open")])} />);
 
     await userEvent.click(
       screen.getByRole("switch", {
@@ -4093,7 +4221,6 @@ describe("SessionInspector tabs", () => {
     const tabs = screen.getAllByRole("tab").map((el) => el.textContent?.trim());
     expect(tabs).toEqual(["Summary", "Files", "Reviews", "Browser", "Computer use", "Side chat"]);
     expect(screen.getByTestId("computer-use-panel")).toBeInTheDocument();
-    expect(await screen.findByRole("button", { name: "Runs on" })).toHaveTextContent("This computer");
   });
 
   it("leaves the Computer Use tab out until the session makes a computer-use call", async () => {
@@ -7638,32 +7765,42 @@ describe("SessionInspector branch summary", () => {
     expect(await screen.findByRole("button", { name: "Create PR" })).toBeInTheDocument();
   });
 
-  it("shows how far behind the base the branch is and flags conflicts", async () => {
+  // Without a conflicting PR to name them, conflicts are a note on the commits row; being behind gets no row of its own.
+  it("notes conflicts with the base on the commits row, with no behind row", async () => {
     mockGitState({ committed: [changedFile("src/a.ts", 5, 0)] });
     renderWithQuery(<SessionInspector session={session([], { branchState: { ...pushed(2), base: "main", behind: 3, conflicts: true } })} />);
 
-    expect(await branch().findByText("3 commits behind main")).toBeInTheDocument();
-    expect(branch().getByText("conflicts")).toBeInTheDocument();
+    expect(await branch().findByText("2 commits")).toBeInTheDocument();
+    expect(branch().getByText("conflicts with main")).toBeInTheDocument();
+    expect(branch().queryByText("pushed")).not.toBeInTheDocument();
+    expect(screen.queryByText(/behind main/)).not.toBeInTheDocument();
   });
 
-  it("offers to update a clean, pushed branch from its base once the base moves", async () => {
+  it("keeps an unpushed warning beside the conflicts note", async () => {
+    mockGitState({ committed: [changedFile("src/a.ts", 5, 0)] });
+    renderWithQuery(<SessionInspector session={session([], { branchState: { ...pushed(2), unpushed: 1, base: "main", behind: 3, conflicts: true } })} />);
+
+    expect(await branch().findByText("conflicts with main · 1 not pushed")).toBeInTheDocument();
+  });
+
+  // Behind blocks no merge here and the base moves constantly, so it is not a reason to act.
+  it("offers no update while the branch is only behind its base", async () => {
     mockGitState({
       committed: [changedFile("src/a.ts", 5, 0)],
-      // A review still required keeps merge off the button, so the update leads.
+      // A review still required keeps merge off the button, so an update would lead if one were offered.
       prs: [branchPR("open", { review: { decision: "review_required", hasUnresolvedHumanComments: false, unresolvedBy: [] } })],
     });
     renderWithQuery(<SessionInspector session={session([pr(7, "open")], { branchState: { ...pushed(2), base: "main", behind: 3 } })} />);
 
-    await userEvent.click(await screen.findByRole("button", { name: "Update from main" }));
-
-    await waitFor(() => expect(sendCalls()).toHaveLength(1));
-    const message = sendCalls()[0][1].body.message;
-    expect(message).toContain("Bring this branch up to date with `main` the way this repository does it");
-    expect(message).toContain("push this branch to update PR #7");
-    expect(await screen.findByRole("button", { name: "Updating from main…" })).toBeDisabled();
+    const card = within(await screen.findByTestId("pr-card"));
+    expect(card.queryByRole("button", { name: "Update from main" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/behind main/)).not.toBeInTheDocument();
+    await userEvent.click(card.getByRole("button", { name: "More actions for PR #7" }));
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Update from main" })).not.toBeInTheDocument();
   });
 
-  it("leads with merge when the PR can merge, and keeps the update in the menu", async () => {
+  it("leads with merge when the PR can merge, with no update to offer", async () => {
     const ready = prSummary(7, "open", { sourceBranch: "feat/ns", review: { decision: "approved", hasUnresolvedHumanComments: false, unresolvedBy: [] } });
     mockGitState({ committed: [changedFile("src/a.ts", 5, 0)], prs: [ready] });
     renderWithQuery(
@@ -7673,14 +7810,15 @@ describe("SessionInspector branch summary", () => {
     );
 
     // Being behind main doesn't hold up a merge GitHub allows.
-    expect(await screen.findByText("3 commits behind main")).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "Squash and merge: PR #7" })).toBeEnabled();
+    expect(screen.queryByText(/behind main/)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Update from main" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "More actions for PR #7" }));
-    expect(await screen.findByRole("menuitem", { name: "Update from main" })).toBeInTheDocument();
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Update from main" })).not.toBeInTheDocument();
   });
 
-  it("waits for the stack before replacing update with a separate merge button", async () => {
+  it("keeps merge disabled until the stack is known, without offering an update", async () => {
     const ready = prSummary(7, "open", { provider: "github", sourceBranch: "feat/ns", review: { decision: "approved", hasUnresolvedHumanComments: false, unresolvedBy: [] } });
     let resolveStack!: (value: { data: unknown }) => void;
     const stackRead = new Promise<{ data: unknown }>((resolve) => { resolveStack = resolve; });
@@ -7693,14 +7831,11 @@ describe("SessionInspector branch summary", () => {
       (client) => seedPRSummaries(client, [ready]),
     );
 
-    const update = await screen.findByRole("button", { name: "Update from main" });
-    expect(update).toBeDisabled();
-    fireEvent.mouseDown(update);
-    await act(async () => resolveStack({ data: {} }));
     const merge = await screen.findByRole("button", { name: "Squash and merge: PR #7" });
-    expect(merge).toBeEnabled();
-    expect(merge).not.toBe(update);
-    fireEvent.mouseUp(update);
+    expect(merge).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Update from main" })).not.toBeInTheDocument();
+    await act(async () => resolveStack({ data: {} }));
+    await waitFor(() => expect(merge).toBeEnabled());
     expect(postCallsFor("/api/v1/prs/{id}/merge")).toHaveLength(0);
     expect(postCallsFor("/api/v1/prs/{id}/stack/merge")).toHaveLength(0);
   });
@@ -7716,6 +7851,12 @@ describe("SessionInspector branch summary", () => {
       undefined,
       (client) => seedPRSummaries(client, [conflicting]),
     );
+
+    // The PR's Conflicts row already shows the conflict, so the commits row under it says only where the push stands.
+    expect(await screen.findByTestId("pr-status-fact")).toHaveTextContent("Found");
+    expect(await branch().findByText("2 commits")).toBeInTheDocument();
+    expect(branch().getByText("pushed")).toBeInTheDocument();
+    expect(screen.queryByText("conflicts with main")).not.toBeInTheDocument();
 
     await userEvent.click(await screen.findByRole("button", { name: "Resolve conflicts" }));
 
@@ -7895,13 +8036,14 @@ describe("SessionInspector branch summary", () => {
     }
   });
 
-  it("keeps committing first and puts the update in the menu while work is uncommitted", async () => {
+  it("keeps committing first and puts resolving conflicts in the menu while work is uncommitted", async () => {
     mockGitState({ uncommitted: [changedFile("src/c.ts", 1, 0)], committed: [changedFile("src/a.ts", 5, 0)], prs: [branchPR()] });
-    renderWithQuery(<SessionInspector session={session([pr(7, "open")], { branchState: { ...pushed(2), base: "main", behind: 3 } })} />);
+    renderWithQuery(<SessionInspector session={session([pr(7, "open")], { branchState: { ...pushed(2), base: "main", behind: 3, conflicts: true } })} />);
 
     expect(await screen.findByRole("button", { name: "Commit & push to #7" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "More actions for PR #7" }));
-    expect(await screen.findByRole("menuitem", { name: "Update from main" })).toBeInTheDocument();
+    expect(await screen.findByRole("menuitem", { name: "Resolve conflicts" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Update from main" })).not.toBeInTheDocument();
   });
 
   it("gives the PR card one action button at its foot: the branch's next step first, with the PR's actions in the same menu", async () => {
@@ -8661,6 +8803,38 @@ describe("SessionInspector modular sidebar", () => {
     await userEvent.click(screen.getByRole("button", { name: "Close Reviews" }));
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent?.trim())).toEqual(["Summary"]);
     expect(screen.getByRole("tab", { name: "Summary" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("names an orchestrator's Summary after its bot, in the tab and the + menu, with the bot's details on top", async () => {
+    useUiStore.setState({ developerMode: true, modularSidebar: true });
+    renderWithQuery(
+      <SessionInspector
+        orchestrator
+        session={session([], { kind: "orchestrator" })}
+        summaryTab={{ label: "Juno", icon: <span data-testid="bot-face" />, lead: <div data-testid="bot-details" /> }}
+      />,
+    );
+
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent?.trim())).toEqual(["Juno"]);
+    expect(screen.queryByRole("tab", { name: "Summary" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("bot-face")).toBeInTheDocument();
+    // Its own sections stay, under the bot's details.
+    expect(screen.getByTestId("bot-details")).toBeInTheDocument();
+    expect(screen.getByTestId("session-account-summary")).toBeInTheDocument();
+    expect(screen.getByTestId("bot-details").compareDocumentPosition(screen.getByTestId("session-account-summary")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await userEvent.click(screen.getByTestId("inspector-add-tab"));
+    expect(screen.getByTestId("inspector-launcher-item-summary")).toHaveTextContent("Juno");
+    expect(screen.getByTestId("inspector-launcher-item-browser")).toHaveTextContent("Browser");
+  });
+
+  it("leaves Archive out of a standalone bot's Summary, where it would end the bot", () => {
+    const home = session([], { kind: undefined, botHome: true, workspaceId: STANDALONE_WORKSPACE_ID, workspaceName: "Scratchpad", status: "idle" });
+    renderWithQuery(
+      <SessionInspector orchestrator session={home} summaryTab={{ label: "Juno", icon: <span />, lead: <div data-testid="bot-details" /> }} />,
+    );
+    expect(screen.getByTestId("bot-details")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Archive session" })).not.toBeInTheDocument();
   });
 
   it("closes Summary like any tab and brings it back from the + menu", async () => {

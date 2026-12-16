@@ -4,7 +4,7 @@
 		"useDefineForClassFields": true,
 		"module": "ESNext",
 		"moduleResolution": "Bundler",
-		"lib": ["ES2023", "DOM", "DOM.Iterable"],
+		"lib": ["ES2023", "ES2024.Promise", "DOM", "DOM.Iterable"],
 		"jsx": "react-jsx",
 		"types": ["vite/client", "vitest/globals"],
 		"strict": true,

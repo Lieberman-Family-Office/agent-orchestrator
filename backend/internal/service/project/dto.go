@@ -17,6 +17,9 @@ type AddInput struct {
 	Config             *domain.ProjectConfig `json:"config,omitempty"`
 	AsWorkspace        bool                  `json:"asWorkspace,omitempty"`
 	ClonePreparationID string                `json:"clonePreparationId,omitempty"`
+	// Repos, with no Path, creates a project whose root Orchestrator owns
+	// under its data folder, holding these repos (possibly none).
+	Repos []AddRepoInput `json:"repos,omitempty"`
 }
 
 // CloneInput is the body shape for POST /api/v1/projects/clone. The daemon
@@ -115,6 +118,8 @@ type UpdateSettingsInput struct {
 type SetConfigInput struct {
 	Config           domain.ProjectConfig `json:"config"`
 	ExpectedRevision *int64               `json:"expectedRevision,omitempty" minimum:"0" format:"int64" nullable:"false"`
+	// BaseRevision, when set, refuses the write if the config changed since it was read (configRevision).
+	BaseRevision string `json:"baseRevision,omitempty"`
 }
 
 // RemoveResult reports what DELETE /api/v1/projects/{id} actually did.
