@@ -3,10 +3,11 @@ package anthropicnative
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 )
 
 // SessionWaitTool binds the session_wait tool advertised by the AO MCP session.

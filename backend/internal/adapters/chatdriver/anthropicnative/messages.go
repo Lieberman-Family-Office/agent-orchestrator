@@ -4,12 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/harnessendpoint"
 )
 
@@ -93,7 +92,7 @@ func (c MessagesClient) send(ctx context.Context, apiKey string, request Message
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("received HTTP %d from Anthropic Messages", resp.StatusCode)
+		return nil, errors.Errorf("received HTTP %d from Anthropic Messages", resp.StatusCode)
 	}
 	return resp.Body, nil
 }

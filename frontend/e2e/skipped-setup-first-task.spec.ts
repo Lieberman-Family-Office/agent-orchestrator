@@ -47,7 +47,7 @@ test("desktop: a confirmed setup skip leads to one explicit first task", async (
 		expect(await page.evaluate(() => localStorage.getItem("ao.firstRun.agentSetupSkipped"))).toBe("true");
 		await page.reload();
 		await page.getByRole("link", { name: "Finish agent setup" }).click();
-		await expect(page.getByRole("textbox", { name: "Search harnesses" })).toBeVisible();
+		await expect(page.getByRole("textbox", { name: "Search agents" })).toBeVisible();
 		// Complete sign-in at the synthetic provider; the real daemon must verify it.
 		await writeFile(process.env.AO_FIRST_TASK_SIGN_IN!, "ready");
 		await checkReadiness("ready");

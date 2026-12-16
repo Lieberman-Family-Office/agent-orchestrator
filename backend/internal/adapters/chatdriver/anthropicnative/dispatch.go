@@ -3,8 +3,9 @@ package anthropicnative
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 )
 
 // ToolCall is a model request to invoke a named tool with JSON input.

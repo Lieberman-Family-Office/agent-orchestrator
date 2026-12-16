@@ -11,6 +11,7 @@ import type { WorkspaceSummary, WorkspaceSession } from "../types/workspace";
 import { ApprovalCard } from "./chat/ChatTimelineItems";
 import { ElicitationDock } from "./chat/ElicitationDock";
 import { PRActionButton } from "./PRActions";
+import { Pressable } from "./ui/pressable";
 
 // Detail observers share the session views' query keys and existing CDC transport.
 // A row opens the existing action, never submits it. Re-read before exposing a control.
@@ -38,11 +39,11 @@ function DecisionRow({ label, context, at, ready, refresh, children }: {
 		return () => observer.disconnect();
 	}, [open, ready]);
 	return <div className="border-b border-border py-2">
-		<button className="w-full rounded px-2 py-1 text-left focus-visible:outline disabled:opacity-60" type="button" disabled={!ready} aria-expanded={open && ready}
+		<Pressable className="w-full rounded px-2 py-1 hover:bg-interactive-hover focus-visible:outline disabled:opacity-60" disabled={!ready} aria-expanded={open && ready}
 			onClick={async () => { if (open) setOpen(false); else { try { await refresh(); setOpen(true); } catch { setOpen(false); } } }}>
 			<span className="block text-control font-medium">{label}</span>
-			<span className="text-caption text-muted-foreground">{context} · {at && Number.isFinite(Date.parse(at)) ? formatTimeCompact(at) : t("decisions.ageUnknown")}{!ready && ` · ${t("usage.unavailable")}`}</span>
-		</button>
+			<span className="text-caption text-muted-foreground">{context} · {at && Number.isFinite(Date.parse(at)) ? formatTimeCompact(at) : t("decisions.ageUnknown")}{!ready && ` · ${t("device.statusUnavailable")}`}</span>
+		</Pressable>
 		{open && ready && <div ref={target} tabIndex={-1} className="p-2">{children}</div>}
 	</div>;
 }

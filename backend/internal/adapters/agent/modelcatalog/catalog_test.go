@@ -1554,7 +1554,7 @@ func TestClaudeGatewayHelperOffersConfiguredModelsOnly(t *testing.T) {
 		t.Fatal("helper-only gateway must not list models with a stored login")
 		return nil, nil
 	})
-	if err != nil || catalog.Source != "config" || !catalog.AllowCustom || len(catalog.Models) != 2 ||
+	if err != nil || catalog.Source != "configured" || !catalog.AllowCustom || len(catalog.Models) != 2 ||
 		catalog.Models[0].ID != "primary" || !catalog.Models[0].IsDefault || catalog.Models[1].ID != "secondary" {
 		t.Fatalf("configured catalog = %+v, err = %v", catalog, err)
 	}

@@ -23,7 +23,10 @@ describe.each(["enter", "mod-enter"] as const)("IME Enter in %s mode", (mode) =>
 			{ action: "Ctrl+Enter steer", delivery: "steer", willQueue: true, metaKey: false, ctrlKey: true },
 			{ action: "interrupt", delivery: "interrupt", willQueue: true, metaKey: false, ctrlKey: false },
 		] as const)("does not $action, and retains the draft for the next Enter", async ({ delivery, willQueue, metaKey, ctrlKey }) => {
-			useUiStore.setState({ chatSendMode: delivery === "interrupt" ? "interrupt" : "steer" });
+			useUiStore.setState({
+				chatSendMode: delivery === "interrupt" ? "interrupt" : "steer",
+				chatFollowUpMode: mode === "enter" && (metaKey || ctrlKey) ? "queue" : "steer",
+			});
 			const onSend = vi.fn().mockResolvedValue(undefined);
 			const onSteer = vi.fn().mockResolvedValue(undefined);
 			const onInterruptSend = vi.fn().mockResolvedValue(undefined);

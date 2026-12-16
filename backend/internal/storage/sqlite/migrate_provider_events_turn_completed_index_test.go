@@ -3,7 +3,6 @@
 package sqlite
 
 import (
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -61,14 +60,6 @@ func TestMigrationIndexesOnlyTurnCompletedProviderEvents(t *testing.T) {
 	var integrity string
 	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
 		t.Fatalf("integrity after downgrade = %q, %v", integrity, err)
-	}
-}
-
-func assertTurnCompletedIndexColumns(t *testing.T, db *sql.DB, want string) {
-	t.Helper()
-	var columns string
-	if err := db.QueryRow(`SELECT COALESCE(group_concat(name, ','), '') FROM (SELECT name FROM pragma_index_info('idx_conversation_provider_events_turn_completed') ORDER BY seqno)`).Scan(&columns); err != nil || columns != want {
-		t.Fatalf("turn.completed index columns = %q, err = %v; want %q", columns, err, want)
 	}
 }
 

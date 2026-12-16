@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -13,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -66,7 +65,7 @@ func (c *conversation) SendTurn(ctx context.Context, msg ports.ChatUserMessage) 
 		return ports.ChatTurnRef{}, err
 	}
 	if msg.Settings.Model != "" && msg.Settings.Model != c.request.Model {
-		return ports.ChatTurnRef{}, fmt.Errorf("%w: this native conversation is bound to %q", ports.ErrChatConfigOptionInvalid, c.request.Model)
+		return ports.ChatTurnRef{}, errors.Errorf("%w: this native conversation is bound to %q", ports.ErrChatConfigOptionInvalid, c.request.Model)
 	}
 	if msg.Settings.Approval != "" && msg.Settings.Approval != ports.PermissionModeDefault {
 		return ports.ChatTurnRef{}, ports.ErrChatPermissionModeUnsupported

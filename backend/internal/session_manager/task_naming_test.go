@@ -603,14 +603,14 @@ func BenchmarkTaskNameParsing(b *testing.B) {
 
 func TestTaskNamingDoesNotRequireSetupCheckpoint(t *testing.T) {
 	in := asyncChatSpawn{cfg: ports.SpawnConfig{NameFromPrompt: true}}
-	if plan := provisionPlan(in, true, false); !slices.Equal(plan, []domain.SessionProvisionStepID{domain.SessionProvisionStepAgent}) {
+	if plan := new(Manager).provisionPlan(t.Context(), in, true, false); !slices.Equal(plan, []domain.SessionProvisionStepID{domain.SessionProvisionStepAgent}) {
 		t.Fatalf("cosmetic branch naming added setup: %v", plan)
 	}
 }
 
 func TestTaskNamingRetryPlanRetainsCheckpointOnce(t *testing.T) {
 	in := asyncChatSpawn{retry: true, cfg: ports.SpawnConfig{NameFromPrompt: true}, record: domain.SessionRecord{ProvisionSteps: []domain.SessionProvisionStep{{ID: domain.SessionProvisionStepFetch, Status: domain.SessionProvisionStepDone}, {ID: domain.SessionProvisionStepWorktree}, {ID: domain.SessionProvisionStepSetup}, {ID: domain.SessionProvisionStepAgent}}}}
-	plan := provisionPlan(in, false, false)
+	plan := new(Manager).provisionPlan(t.Context(), in, false, false)
 	if len(plan) != 3 || plan[0] != domain.SessionProvisionStepWorktree || plan[1] != domain.SessionProvisionStepSetup || plan[2] != domain.SessionProvisionStepAgent {
 		t.Fatalf("retry plan = %v", plan)
 	}

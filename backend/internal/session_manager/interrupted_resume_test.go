@@ -25,7 +25,7 @@ func TestInterruptedResume(t *testing.T) {
 	chat := chatsvc.New(chatsvc.Options{Store: st, Sessions: st, NewID: func() string { return fmt.Sprintf("fixture-%d", ids.Add(1)) }, Drivers: integrationChatRegistry{domain.HarnessCodex: integrationChatDriver{harness: domain.HarnessCodex, start: func() ports.ChatConversation { starts.Add(1); return provider }}}, Log: slog.New(slog.DiscardHandler)})
 	t.Cleanup(func() { chat.StopAll(context.Background()) })
 	launcher := integrationChatLauncher{service: chat}
-	m, _, _ := newChatManager(launcher)
+	m, _, _ := newChatManager(t, launcher)
 	m.store = st
 	m.lcm = lifecycle.New(st, nil)
 	m.dataDir = t.TempDir()
@@ -68,7 +68,7 @@ func TestInterruptedResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := launcher.QueueChatPrompt(ctx, rec.ID, "synthetic opening task"); err != nil {
+	if _, err := launcher.QueueChatPrompt(ctx, rec.ID, "synthetic opening task", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.FailInterruptedProvisioning(ctx); err != nil {
@@ -149,15 +149,19 @@ func TestInterruptedResumeRefuses(t *testing.T) {
 		{"user stopped", func(r *domain.SessionRecord, _ *domain.ProjectRecord) { r.IsTerminated = true }, ErrInterruptedStartChanged},
 		{"ordinary failure", func(r *domain.SessionRecord, _ *domain.ProjectRecord) { r.ProvisionError = "git failed" }, ErrInterruptedStartChanged},
 		{"setup script", func(_ *domain.SessionRecord, p *domain.ProjectRecord) { p.Config.PostCreate = []string{"false"} }, ErrInterruptedSetup},
+		{"child setup script", func(_ *domain.SessionRecord, p *domain.ProjectRecord) { p.Kind = domain.ProjectKindWorkspace }, ErrInterruptedSetup},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := &recordingLauncher{}
-			m, st, _ := newChatManager(l)
+			m, st, _ := newChatManager(t, l)
 			rec := domain.SessionRecord{ID: "s", ProjectID: "mer", Kind: domain.KindWorker, Mode: domain.SessionModeChat, Harness: domain.HarnessCodex, Revision: 7, CreatedAt: time.Now(), ProvisionState: domain.SessionProvisionFailed, ProvisionError: interruptedProvisioningError}
 			p := st.projects["mer"]
 			tc.change(&rec, &p)
 			st.sessions[rec.ID] = rec
 			st.projects["mer"] = p
+			if p.Kind == domain.ProjectKindWorkspace {
+				st.workspaceRepo["mer"] = []domain.WorkspaceRepoRecord{{Name: "child", Setup: domain.WorkspaceRepoSetup{PostCreate: []string{"false"}}}}
+			}
 			_, err := m.ResumeInterrupted(context.Background(), rec.ID, rec.ProjectID, rec.CreatedAt, rec.Revision)
 			if !errors.Is(err, tc.want) || len(l.started) != 0 || len(l.drained) != 0 {
 				t.Fatalf("err=%v starts=%d drains=%d", err, len(l.started), len(l.drained))

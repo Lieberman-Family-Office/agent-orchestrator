@@ -244,7 +244,7 @@ func checkManualReportDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	batch, err := st.ClaimPendingReportBatch(ctx, domain.ProjectID(project), "legacy-claim", time.Now())
+	batch, err := st.ClaimPendingReportBatch(ctx, domain.ReportLane{ProjectID: domain.ProjectID(project)}, "legacy-claim", time.Now())
 	if err != nil || len(batch) != 2 || batch[0].DeliveryBatchID == "" {
 		t.Fatalf("claim legacy report: %+v, err=%v", batch, err)
 	}
@@ -263,7 +263,7 @@ func checkManualReportDelivery(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("seed legacy queue: created=%v err=%v", created, err)
 	}
-	if _, err := st.AcknowledgeReportBatch(ctx, domain.ProjectID(project), "legacy-claim", time.Now()); err != nil {
+	if _, err := st.AcknowledgeReportBatch(ctx, domain.ProjectID(project), "legacy-claim", time.Now(), "legacy-report-turn"); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {

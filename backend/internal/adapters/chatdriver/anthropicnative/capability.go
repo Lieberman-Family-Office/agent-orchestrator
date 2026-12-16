@@ -3,14 +3,14 @@ package anthropicnative
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 )
 
 var (
@@ -44,16 +44,16 @@ func (m modelMetadata) requireAsyncTools(model string) error {
 func (c MessagesClient) RequireAsyncTools(ctx context.Context, apiKey, model string) error {
 	endpoint, err := c.endpoint()
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrAsyncToolsUnknown, err)
+		return errors.Errorf("%w: %w", ErrAsyncToolsUnknown, err)
 	}
 	if model == "" || strings.IndexFunc(model, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 || strings.TrimSpace(apiKey) == "" {
-		return fmt.Errorf("%w: model ID and origin credential required", ErrAsyncToolsUnknown)
+		return errors.Errorf("%w: model ID and origin credential required", ErrAsyncToolsUnknown)
 	}
 	modelsURL := strings.TrimSuffix(endpoint, "/v1/messages") + "/v1/models"
 	var entry modelMetadata
 	if c.Gateway == "" {
 		if strings.ContainsAny(model, `/\`) || model == "." || model == ".." {
-			return fmt.Errorf("%w: invalid first-party model ID", ErrAsyncToolsUnknown)
+			return errors.Errorf("%w: invalid first-party model ID", ErrAsyncToolsUnknown)
 		}
 		if err := c.readModelMetadata(ctx, apiKey, modelsURL+"/"+url.PathEscape(model), &entry); err != nil {
 			return err
@@ -70,7 +70,7 @@ func (c MessagesClient) RequireAsyncTools(ctx context.Context, apiKey, model str
 	for _, item := range catalog.Data {
 		if item.ID == model {
 			if found {
-				return fmt.Errorf("%w: duplicate model ID in gateway catalog", ErrAsyncToolsUnknown)
+				return errors.Errorf("%w: duplicate model ID in gateway catalog", ErrAsyncToolsUnknown)
 			}
 			entry, found = item, true
 		}
@@ -102,11 +102,11 @@ func (c MessagesClient) readModelMetadata(ctx context.Context, apiKey, endpoint 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("%w: Models API request failed", ErrAsyncToolsUnknown)
+		return errors.Errorf("%w: Models API request failed", ErrAsyncToolsUnknown)
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("%w: Models API returned HTTP %d", ErrAsyncToolsUnknown, res.StatusCode)
+		return errors.Errorf("%w: Models API returned HTTP %d", ErrAsyncToolsUnknown, res.StatusCode)
 	}
 	const maxMetadataBytes = 2 << 20
 	body, err := io.ReadAll(io.LimitReader(res.Body, maxMetadataBytes+1))
@@ -114,7 +114,7 @@ func (c MessagesClient) readModelMetadata(ctx context.Context, apiKey, endpoint 
 		return ctx.Err()
 	}
 	if err != nil || len(body) > maxMetadataBytes || json.Unmarshal(body, result) != nil {
-		return fmt.Errorf("%w: invalid model metadata", ErrAsyncToolsUnknown)
+		return errors.Errorf("%w: invalid model metadata", ErrAsyncToolsUnknown)
 	}
 	return nil
 }

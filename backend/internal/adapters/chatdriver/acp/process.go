@@ -23,8 +23,9 @@ type process struct {
 	terminate func() error
 	// quickStop: the provider answered session/close or never exits on stdin
 	// closing, so a persistent host signals it without the stdin grace.
-	preferNativeResume bool
 	quickStop          atomic.Bool
+	preferNativeResume bool
+	shared             bool
 	reconnected        bool
 	gate               *gatedReader
 	acpState           *persistenthost.ACPState

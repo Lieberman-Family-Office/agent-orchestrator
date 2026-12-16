@@ -272,13 +272,6 @@ func TestChatMigrationsEmitConversationCDC(t *testing.T) {
 	}
 }
 
-func mustExec(t *testing.T, db *sql.DB, query string, args ...any) {
-	t.Helper()
-	if _, err := db.Exec(query, args...); err != nil {
-		t.Fatalf("exec %s: %v", query, err)
-	}
-}
-
 func countChangeLog(t *testing.T, db *sql.DB, eventType string) int {
 	t.Helper()
 	var n int
