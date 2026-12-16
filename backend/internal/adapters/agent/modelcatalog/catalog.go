@@ -451,9 +451,7 @@ func withOpenCodeCredentialPresence(env map[string]string, credentialType string
 	return next
 }
 
-// discoverClaudeCatalog reports only provider-discovered models. Errors leave
-// the shared service to retain the matching cached catalog or allow manual
-// entry when no successful catalog has been saved yet.
+// Helper-backed gateways use configured models, not a provider listing.
 func discoverClaudeCatalog(
 	ctx context.Context,
 	request ports.AgentModelDiscoveryRequest,
@@ -462,6 +460,19 @@ func discoverClaudeCatalog(
 	base := Manual(request.AgentID)
 	if list == nil {
 		return base, errors.New("claude-code model discovery is unavailable")
+	}
+	settings := agentcreds.ResolveClaudeSettings(ctx, request.WorkingDir, request.Env, agentcreds.ResolveOptions{})
+	if settings.GatewayHelper {
+		models := endpointModelInfos(request.AgentID, settings.Model, request.Env)
+		for _, key := range []string{"ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"} {
+			models = append(models, ports.AgentModelInfo{ID: settings.Env[key]})
+		}
+		base.Models = normalizeModels(models, false)
+		if len(base.Models) > 0 {
+			base.SelectionMode = ports.ModelSelectionCatalog
+			base.Source = "configured"
+		}
+		return base, nil
 	}
 	models, err := list(ctx, request)
 	if errors.Is(err, ports.ErrAgentModelDiscoveryNoListing) {
@@ -476,7 +487,6 @@ func discoverClaudeCatalog(
 	if len(normalized) == 0 {
 		return base, errors.New("claude-code model discovery returned no models")
 	}
-	settings := agentcreds.ResolveClaudeSettings(ctx, request.WorkingDir, request.Env, agentcreds.ResolveOptions{})
 	// An explicitly configured alias may accompany the provider's concrete
 	// models; use the discovered catalog to resolve its display version.
 	base.Models = LabelClaudeAliasVersions(applyClaudeConfiguredDefault(normalized, settings.Model), normalized)

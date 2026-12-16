@@ -144,6 +144,9 @@ func hasNativeCredential(ctx context.Context, env map[string]string) bool {
 		AllowKeychain: true,
 		CommandEnv:    env,
 	}).WithClaudeSettings(ctx)
+	if opts.GatewayHelper {
+		return true
+	}
 	_, found := agentcreds.ResolveLocal(ctx, agentcreds.ProviderFirstParty, opts)
 	return found
 }

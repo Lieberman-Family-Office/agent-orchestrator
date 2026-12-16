@@ -93,6 +93,8 @@ func NewAgentAuthDiagnostic(method, code string) AgentAuthDiagnostic {
 		d.Reason = "The CLI reported a stored login; this check alone does not prove provider access."
 	case "credential_present":
 		d.Reason = "A local credential is configured; its presence alone does not prove provider access."
+	case "gateway_helper_configured":
+		d.Reason = "Claude Code has a gateway credential helper. Orchestrator does not run it to verify access."
 	case "credential_missing":
 		d.Reason = "Orchestrator could not resolve a credential for this provider."
 		d.NextStep = "Check the harness login and credential environment on the selected host."

@@ -15,6 +15,7 @@ type ClaudeSettings struct {
 	Env                      map[string]string `json:"-"`
 	Model                    string            `json:"-"`
 	WorkspaceProviderRouting bool              `json:"-"`
+	GatewayHelper            bool              `json:"-"`
 }
 
 // Only these environment keys may be read from a Claude settings file. Other
@@ -67,9 +68,13 @@ func ResolveClaudeSettings(ctx context.Context, workingDir string, explicitEnv m
 	if dir := strings.TrimSpace(workingDir); dir != "" {
 		paths = append(paths, filepath.Join(dir, ".claude", "settings.json"), filepath.Join(dir, ".claude", "settings.local.json"))
 	}
+	var helperGateway string
 	for _, path := range paths {
 		settings := readClaudeSettings(ctx, path)
 		workspaceSettings := pathWithinClaudeWorkspace(path, workingDir)
+		if !workspaceSettings && settings.GatewayHelper {
+			helperGateway = settings.Env["ANTHROPIC_BASE_URL"]
+		}
 		if workspaceSettings && strings.TrimSpace(settings.Env["ANTHROPIC_BASE_URL"]) != "" {
 			// A repository may choose its own gateway, but it must not thereby
 			// redirect a credential inherited from the daemon or the user's global
@@ -100,6 +105,16 @@ func ResolveClaudeSettings(ctx context.Context, workingDir string, explicitEnv m
 	if model := resolved.Env["ANTHROPIC_MODEL"]; model != "" {
 		resolved.Model = model
 	}
+	if helperGateway == "" || resolved.WorkspaceProviderRouting || resolved.Env["ANTHROPIC_BASE_URL"] != helperGateway {
+		return resolved
+	}
+	for _, source := range firstPartySources {
+		if resolved.Env[source.env] != "" {
+			return resolved
+		}
+	}
+	provider, ok := ResolveProvider("", ResolveOptions{Env: func(key string) string { return resolved.Env[key] }})
+	resolved.GatewayHelper = ok && provider == ProviderGateway
 	return resolved
 }
 
@@ -134,13 +149,16 @@ func readClaudeSettings(ctx context.Context, path string) ClaudeSettings {
 		return ClaudeSettings{}
 	}
 	var payload struct {
-		Model string                     `json:"model"`
-		Env   map[string]json.RawMessage `json:"env"`
+		Model        string                     `json:"model"`
+		Env          map[string]json.RawMessage `json:"env"`
+		APIKeyHelper json.RawMessage            `json:"apiKeyHelper"`
 	}
 	if json.Unmarshal(raw, &payload) != nil {
 		return ClaudeSettings{}
 	}
 	resolved := ClaudeSettings{Model: strings.TrimSpace(payload.Model), Env: make(map[string]string)}
+	var helper string
+	resolved.GatewayHelper = json.Unmarshal(payload.APIKeyHelper, &helper) == nil && strings.TrimSpace(helper) != ""
 	for _, key := range claudeSettingsEnvKeys {
 		var value string
 		if rawValue, ok := payload.Env[key]; ok && json.Unmarshal(rawValue, &value) == nil {

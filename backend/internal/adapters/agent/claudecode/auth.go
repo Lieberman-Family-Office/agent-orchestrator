@@ -237,6 +237,9 @@ func (p *Plugin) resolveProviderContext(
 		WorkingDir:    workingDir,
 		CommandEnv:    env,
 	}).WithClaudeSettings(ctx)
+	if opts.GatewayHelper {
+		return claudeProviderContext{opts: opts, provider: agentcreds.ProviderGateway, providerOK: true}
+	}
 	// `claude auth status` renews an expired stored login on its own, and a
 	// refused renewal wipes the login (#8724). Every Claude Code process that
 	// finds the token expired tries that renewal, and the refresh token is
@@ -292,6 +295,11 @@ func (p *Plugin) probeResolvedAuthDiagnostics(ctx context.Context, resolved clau
 	}
 	if !resolved.providerOK || !agentcreds.ValidatesProvider(resolved.provider) {
 		return ports.AgentAuthStatusUnknown, false, diagnostic("provider_unsupported")
+	}
+	if resolved.opts.GatewayHelper {
+		step := diagnostic("gateway_helper_configured")
+		step.Source = "apiKeyHelper"
+		return ports.AgentAuthStatusConfigured, true, step
 	}
 	if resolved.found && resolved.credential.ExpiredButRenewable(claudeNow()) {
 		return ports.AgentAuthStatusConfigured, true, diagnostic("token_renewal_pending")
@@ -621,7 +629,9 @@ func ProviderCatalogFingerprint(ctx context.Context, binary, workingDir string, 
 		reported = strings.TrimSpace(resolved.report.APIProvider)
 	}
 	credential := ""
-	if resolved.found {
+	if resolved.opts.GatewayHelper {
+		credential = "apiKeyHelper"
+	} else if resolved.found {
 		credential = resolved.credential.Fingerprint()
 	}
 	return string(resolved.provider) + "\x00" + reported + "\x00" + credential
@@ -665,6 +675,9 @@ func (e modelDiscoveryAuthError) Unwrap() error { return e.kind }
 func providerModelsFor(probeCtx context.Context, resolved claudeProviderContext) ([]ports.AgentModelInfo, error) {
 	if !resolved.providerOK {
 		return nil, errors.New("configured provider is unsupported")
+	}
+	if resolved.opts.GatewayHelper {
+		return nil, errors.New("Claude Code manages the gateway credential; use configured models")
 	}
 	// An expired stored login cannot list models until Claude Code renews it,
 	// and asking would only earn a 401 that reads like a sign-out.
