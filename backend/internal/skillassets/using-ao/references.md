@@ -25,6 +25,7 @@ Natural-language-to-command mappings for common Orchestrator tasks.
 | Set up Orchestrator for a new user | Choose the repository, then run `ao setup --path <repo> --json`; see [commands/setup.md](commands/setup.md) |
 | Register a repo as a project | `ao project add --path <abs-path> --name <name>` |
 | List projects | `ao project ls` |
+| Save an instruction or command as a local project Cue | Check for duplicates with `ao cue list --json`. Use `ao cue create --name "..." --prompt "..."` for an instruction or `--command "..."` for an exact shell command. |
 | Check installed agent harnesses and readiness | `ao agent ls --refresh` |
 | Start on, or move a session to, another Claude Code or Codex account | `ao account ls`, then `ao spawn --account <id>` or `ao account switch <session> <id>`; see [commands/account.md](commands/account.md) |
 | Rename a worker session (not the orchestrator) | `ao session rename <id> "<name>"` |

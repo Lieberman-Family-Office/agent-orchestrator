@@ -108,3 +108,19 @@ type OpenCommandTerminalInput struct {
 	// harnesses whose input is harmless at any point after startup.
 	SendInitialInputOnReadyTimeout bool
 }
+
+// RunCueCommandInput selects the project, optional session, shell and command for a Cue.
+type RunCueCommandInput struct {
+	ProjectID domain.ProjectID
+	SessionID domain.SessionID
+	Shell     string
+	Command   string
+}
+
+// CueCommandSessionTarget identifies the recorded worktree and session state before dispatch.
+type CueCommandSessionTarget struct {
+	ProjectID     domain.ProjectID
+	WorkspacePath string
+	Activity      domain.ActivityState
+	IsTerminated  bool
+}
