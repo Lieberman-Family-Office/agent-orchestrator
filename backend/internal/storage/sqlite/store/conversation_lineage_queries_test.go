@@ -237,7 +237,8 @@ func TestReplayActivitiesKeepLineageAndSeekCandidateIdentities(t *testing.T) {
 	if strings.Contains(plan, "SEARCH conversation_activities USING INDEX idx_conversation_activities_order") {
 		t.Errorf("replay scans every activity in the conversation:\n%s", plan)
 	}
-	if !strings.Contains(plan, "SEARCH by_turn USING INDEX idx_conversation_activities_turn_sequence (turn_id=?)") &&
+	if !strings.Contains(plan, "SEARCH by_turn USING INDEX idx_conversation_activities_turn_lineage (turn_id=?)") &&
+		!strings.Contains(plan, "SEARCH by_turn USING INDEX idx_conversation_activities_turn_sequence (turn_id=?)") &&
 		!strings.Contains(plan, "SEARCH by_turn USING INDEX idx_conversation_activities_turn (turn_id=?)") {
 		t.Errorf("replay does not seek candidate turns:\n%s", plan)
 	}

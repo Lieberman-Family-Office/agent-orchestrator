@@ -28,7 +28,7 @@ var timestampFenceTables = map[string]bool{
 	"sessions": true, "conversation_turns": true, "session_agent_accounts": true,
 	"session_cleanup_facts": true, "usage_sources": true, "usage_bindings": true,
 	"model_usage_events": true, "session_interface_transitions": true,
-	"codex_account_switches": true,
+	"codex_account_switches": true, "orchestrator_follow_ups": true, "worker_turns": true, "orchestrator_routine_runs": true,
 
 	"review": true, "review_run": true,
 	"conversations": true, "conversation_branches": true, "conversation_messages": true, "conversation_activities": true,
@@ -395,7 +395,7 @@ func applyTimestampUpdate(ctx context.Context, tx *sql.Conn, stmt *sql.Stmt, col
 				return 0, false, err
 			}
 			if revision == math.MaxInt64 || current != revision+1 {
-				return 0, false, fmt.Errorf("project timestamp repair revision: got %d, want one increment from %d", current, revision)
+				return 0, false, errors.Errorf("project timestamp repair revision: got %d, want one increment from %d", current, revision)
 			}
 			return 2, true, nil
 		}

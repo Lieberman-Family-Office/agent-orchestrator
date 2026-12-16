@@ -4,7 +4,6 @@ package amp
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	workeramp "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/amp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/modelcatalog"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -83,7 +83,7 @@ func reviewerModeArgs(config domain.AgentConfig) []string {
 
 func writeReviewerSettings(root string) (string, error) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
-		return "", fmt.Errorf("create amp reviewer settings directory: %w", err)
+		return "", errors.Errorf("create amp reviewer settings directory: %w", err)
 	}
 	settings := map[string]any{
 		"amp.dangerouslyAllowAll":          false,
@@ -102,11 +102,11 @@ func writeReviewerSettings(root string) (string, error) {
 	}
 	data, err := json.Marshal(settings)
 	if err != nil {
-		return "", fmt.Errorf("encode amp reviewer settings: %w", err)
+		return "", errors.Errorf("encode amp reviewer settings: %w", err)
 	}
 	path := filepath.Join(root, "amp-settings.json")
 	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
-		return "", fmt.Errorf("write amp reviewer settings: %w", err)
+		return "", errors.Errorf("write amp reviewer settings: %w", err)
 	}
 	return path, nil
 }

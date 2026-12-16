@@ -12,7 +12,7 @@ import (
 )
 
 func TestNativeRouterBindingAtAdmissionAndLaunch(t *testing.T) {
-	m, _, _ := newChatManager(&recordingLauncher{})
+	m, _, _ := newChatManager(t, &recordingLauncher{})
 	m.dataDir = t.TempDir()
 	cfg := ports.SpawnConfig{ProjectID: chatTestProject, Harness: domain.HarnessAnthropicNative}
 	const origin = "http://127.0.0.1:20296"

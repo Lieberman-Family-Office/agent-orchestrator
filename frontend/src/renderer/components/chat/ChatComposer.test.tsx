@@ -10,6 +10,7 @@ import { Activity, Profiler } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useUiStore } from "../../stores/ui-store";
 import { ChatComposer } from "./ChatComposer";
+import { SendsDirectly } from "./chatBubble";
 import { captureFileReference } from "../../../shared/chat-file-reference";
 import { sendReferenceToChat } from "../../lib/chat-context-bus";
 import { attachmentURL } from "./messageAttachments";
@@ -614,7 +615,7 @@ describe("send keys", () => {
  it("does not steal selection when the same composer becomes enabled", () => {
   const view=render(<ChatComposer onSend={vi.fn()} autoFocusKey="same-session" disabled />);
   const field=screen.getByLabelText("Message the agent");
-  const host=document.createElement("diffs-container");const root=host.attachShadow({mode:"open"});root.textContent="selected file text";document.body.append(host);
+  const host=document.createElement("diffs-container");const root=host.shadowRoot??host.attachShadow({mode:"open"});root.textContent="selected file text";document.body.append(host);
   Object.assign(root,{getSelection:()=>({anchorNode:root.firstChild,anchorOffset:0,focusNode:root.firstChild,focusOffset:8})});
   view.rerender(<ChatComposer onSend={vi.fn()} autoFocusKey="same-session" />);
   expect(document.activeElement).not.toBe(field);host.remove();
@@ -622,7 +623,7 @@ describe("send keys", () => {
 
  it.each(["focus", "visibilitychange"])("preserves a native shadow selection on passive %s", event => {
   const {field} = renderComposer({autoFocusKey:"session-1"});field.blur();
-  const host=document.createElement("diffs-container");const root=host.attachShadow({mode:"open"});
+  const host=document.createElement("diffs-container");const root=host.shadowRoot??host.attachShadow({mode:"open"});
   root.textContent="selected file text";document.body.append(host);
   Object.assign(root,{getSelection:()=>({isCollapsed:true,anchorNode:root.firstChild,anchorOffset:0,focusNode:root.firstChild,focusOffset:8})});
   act(()=>{if(event==="focus")window.dispatchEvent(new Event(event));else document.dispatchEvent(new Event(event));});
@@ -1242,6 +1243,9 @@ describe("send keys", () => {
 		["CHAT_SIDE_UNSUPPORTED", "side chats support Codex, Claude Code, and OpenCode"],
 		["CHAT_SIDE_UNAVAILABLE", "side chats are unavailable"],
 		["CHAT_OPEN_ELSEWHERE", "open in another process", "This chat is open in another Claude Code session, such as a terminal or an IDE. Quit it there, then send your message again."],
+		// A rollback the agent has not settled refuses the send with the way out.
+		["CHAT_ROLLBACK_UNCONFIRMED", "the agent may have discarded this turn, but AO could not confirm it; roll back the same turn again to finish"],
+		["CHAT_ROLLBACK_DIVERGED", "the agent's history no longer matches this chat; roll back to an earlier turn to bring them back in line"],
 	])("unlocks a definitively rejected first send (%s) and gives the edited send a new identity", async (code, message, shown = message) => {
 		const sessionId = `composer-first-send-refused-${code}`;
 		const onSend = vi.fn()
@@ -2193,6 +2197,30 @@ describe("steering", () => {
 		expect(onSend).not.toHaveBeenCalled();
 	});
 
+	it("sends directly despite a saved interrupt preference, with no queue or interrupt on offer", async () => {
+		useUiStore.setState({ chatSendMode: "interrupt" });
+		const onSend = vi.fn();
+		const onSteer = vi.fn().mockResolvedValue(undefined);
+		const onInterruptSend = vi.fn();
+		render(<SendsDirectly.Provider value><ChatComposer onSend={onSend} onSteer={onSteer} onInterruptSend={onInterruptSend} canSteer willQueue showSteerButton /></SendsDirectly.Provider>);
+		expect(screen.queryByLabelText("Send while agent is working")).toBeNull();
+		const field = screen.getByLabelText("Message the agent") as HTMLElement;
+		expect(document.body.textContent).not.toMatch(/queue/i);
+
+		await typeInComposer(field, "first");
+		expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
+		expect(screen.queryByRole("button", { name: /queue/i })).toBeNull();
+		await userEvent.keyboard("{Enter}");
+		await waitFor(() => expect(onSteer).toHaveBeenCalledWith("first"));
+
+		// The modifier does not turn it into a queued message either.
+		await typeInComposer(field, "second");
+		await userEvent.keyboard("{Meta>}{Enter}{/Meta}");
+		await waitFor(() => expect(onSteer).toHaveBeenCalledWith("second"));
+		expect(onSend).not.toHaveBeenCalled();
+		expect(onInterruptSend).not.toHaveBeenCalled();
+	});
+
 	it("steers on bare Enter and queues on Cmd/Ctrl+Enter when steer is the default", async () => {
 		useUiStore.getState().setChatFollowUpMode("steer");
 		const { onSend, onSteer, field } = renderSteerable();
@@ -2251,7 +2279,7 @@ describe("steering", () => {
 		const { onSend, onSteer, field } = renderSteerable();
 
 		await typeInComposer(field, "pointer agrees with the chip");
-		expect(screen.getByRole("button", { name: "Steer message" })).toBeEnabled();
+		expect(screen.getByRole("button", { name: "Queue message" })).toBeEnabled();
 		act(() => {
 			window.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", metaKey: true }));
 		});
@@ -2263,6 +2291,7 @@ describe("steering", () => {
 	});
 
 	it("releasing the modifier keeps the selected steering send action", async () => {
+		useUiStore.getState().setChatFollowUpMode("steer");
 		const { onSend, onSteer, field } = renderSteerable();
 
 		await typeInComposer(field, "back to the queue");
@@ -2605,6 +2634,21 @@ describe("slash commands", () => {
 		expect(screen.getByText("Loading skills…")).toBeInTheDocument();
 		await userEvent.keyboard("{Escape}");
 		expect(screen.queryByText("Loading skills…")).toBeNull();
+	});
+
+	it("closes the skills failure note with Escape and keeps the key from stopping the turn", async () => {
+		const { field } = renderComposer({ skills: [], skillsFailed: true });
+		await typeInComposer(field, "/zzzz");
+		expect(screen.getByText("Couldn't load this session's skills.")).toBeInTheDocument();
+		const reachedPage = vi.fn();
+		document.addEventListener("keydown", reachedPage);
+		try {
+			await userEvent.keyboard("{Escape}");
+		} finally {
+			document.removeEventListener("keydown", reachedPage);
+		}
+		expect(screen.queryByText("Couldn't load this session's skills.")).toBeNull();
+		expect(reachedPage).not.toHaveBeenCalled();
 	});
 
 	it("says the files are loading on the first @, and closes with Escape", async () => {

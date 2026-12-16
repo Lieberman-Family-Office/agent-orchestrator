@@ -1372,7 +1372,7 @@ func TestSpawnPostCreatePublicationFailurePreventsShell(t *testing.T) {
 		for _, failure := range []string{"refused", "error", "cancelled"} {
 			t.Run(fmt.Sprintf("async=%v/%s", async, failure), func(t *testing.T) {
 				launcher := &recordingLauncher{}
-				m, st, rt := newChatManager(launcher)
+				m, st, rt := newChatManager(t, launcher)
 				m.dataDir = t.TempDir()
 				workspace := t.TempDir()
 				m.workspace.(*fakeWorkspace).path = workspace
@@ -1421,7 +1421,7 @@ func (s *failedSetupCheckpointStore) SetSessionProvisionSteps(context.Context, d
 func TestSpawnPostCreateRequiresDurableSetupCheckpoint(t *testing.T) {
 	for _, async := range []bool{false, true} {
 		t.Run(fmt.Sprint(async), func(t *testing.T) {
-			m, st, _ := newChatManager(&recordingLauncher{})
+			m, st, _ := newChatManager(t, &recordingLauncher{})
 			m.dataDir = t.TempDir()
 			m.store = &failedSetupCheckpointStore{st}
 			deferred := deferredBackground(m)
@@ -1758,7 +1758,7 @@ func TestEarlyPublishedLaunchPreservesUncertainWorkspace(t *testing.T) {
 func TestInterruptedAsyncPublishedWorkspaceRefusesRecovery(t *testing.T) {
 	for _, setup := range []domain.SessionProvisionStepStatus{domain.SessionProvisionStepRunning, domain.SessionProvisionStepDone, ""} {
 		t.Run(string(setup), func(t *testing.T) {
-			m, st, rt := newChatManager(&recordingLauncher{})
+			m, st, rt := newChatManager(t, &recordingLauncher{})
 			rec := domain.SessionRecord{ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex,
 				Mode: domain.SessionModeChat, ProvisionState: domain.SessionProvisionProvisioning,
 				Metadata:       domain.SessionMetadata{WorkspacePath: t.TempDir(), Branch: "returned-branch", Prompt: "durably queued task"},

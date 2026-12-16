@@ -697,7 +697,7 @@ func TestResumeFailedAsyncChatSpawnReusesPublishedWorkspace(t *testing.T) {
 func TestResumeFailedAsyncChatSpawnRerunsUnfinishedSetup(t *testing.T) {
 	for _, setupStatus := range []domain.SessionProvisionStepStatus{"", domain.SessionProvisionStepRunning} {
 		t.Run(string(setupStatus), func(t *testing.T) {
-			m, st, _ := newChatManager(&recordingLauncher{})
+			m, st, _ := newChatManager(t, &recordingLauncher{})
 			m.dataDir = t.TempDir()
 			deferred := deferredBackground(m)
 			workspace := t.TempDir()

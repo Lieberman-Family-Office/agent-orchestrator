@@ -675,7 +675,7 @@ func TestSendLeavesAnOutsideSlashCommandBare(t *testing.T) {
 	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
 		t.Fatal(err)
 	}
-	if want := (sendAPIRequest{Message: "/compact", SenderName: "ao send", UserAuthored: true}); req != want {
+	if want := (sendAPIRequest{Message: "/compact", SenderName: "ao send", UserAuthored: true, ReceiptOnly: true}); req != want {
 		t.Fatalf("request = %+v, want %+v", req, want)
 	}
 }

@@ -228,11 +228,14 @@ describe("mention chips", () => {
 	it("keeps a file pick as a file chip", async () => {
 		const { field, onSend } = renderComposer({ mentions: mentions() });
 		await typeInLexicalEditor(field, "@cart");
-		await userEvent.keyboard("{Enter}{Enter}");
-		await waitFor(() => expect(onSend).toHaveBeenCalledWith("src/checkout/cart.ts"));
+		await userEvent.keyboard("{Enter}");
+		expect(field.querySelector('[data-composer-token="file"]')).toHaveAttribute("data-value", "src/checkout/cart.ts");
+		await userEvent.keyboard("{Enter}");
+		await waitFor(() => expect(onSend).toHaveBeenCalledExactlyOnceWith("src/checkout/cart.ts "));
 	});
 
 	it("carries the chips on a steer", async () => {
+		useUiStore.setState({ chatFollowUpMode: "queue" });
 		const onSteer = vi.fn().mockResolvedValue(undefined);
 		const { field, onSend } = renderComposer({ mentions: mentions(), onSteer, canSteer: true, willQueue: true });
 		await typeInLexicalEditor(field, "@che");

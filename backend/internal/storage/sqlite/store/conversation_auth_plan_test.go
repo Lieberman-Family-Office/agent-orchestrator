@@ -93,10 +93,12 @@ func TestSelectConversationTurnsUsesLineageIndexes(t *testing.T) {
 		plan = append(plan, detail)
 	}
 	mustNoError(t, rows.Err())
+	text := strings.Join(plan, "\n")
 	for _, table := range []string{"messages", "activities"} {
-		want := "USING INDEX idx_conversation_" + table + "_turn_sequence (turn_id=? AND sequence<?)"
-		if !strings.Contains(strings.Join(plan, "\n"), want) {
-			t.Errorf("lineage query does not use %s:\n%s", want, strings.Join(plan, "\n"))
+		covering := "USING COVERING INDEX idx_conversation_" + table + "_turn_lineage (turn_id=? AND conversation_id=? AND sequence<?)"
+		sequence := "USING INDEX idx_conversation_" + table + "_turn_sequence (turn_id=? AND sequence<?)"
+		if !strings.Contains(text, covering) && !strings.Contains(text, sequence) {
+			t.Errorf("lineage query does not seek %s by turn and sequence:\n%s", table, text)
 		}
 	}
 }

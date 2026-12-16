@@ -470,7 +470,7 @@ func TestSendWaitRechecksATurnThatEndsWithoutAnActivityChange(t *testing.T) {
 			mu.Lock()
 			sent = true
 			mu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
+			_, _ = io.WriteString(w, `{"ok":true,"sessionId":"api-1","state":"accepted","message":""}`)
 		case "GET /api/v1/sessions/api-1/history":
 			_ = json.NewEncoder(w).Encode(map[string]any{"total": 1})
 		case "GET /api/v1/sessions/api-1":
@@ -514,7 +514,7 @@ func TestSendWaitIgnoresTheStateFromBeforeTheMessage(t *testing.T) {
 		switch r.Method + " " + r.URL.Path {
 		case "POST /api/v1/sessions/api-1/send":
 			sent = true
-			w.WriteHeader(http.StatusNoContent)
+			_, _ = io.WriteString(w, `{"ok":true,"sessionId":"api-1","state":"accepted","message":""}`)
 		case "GET /api/v1/sessions/api-1/history":
 			_ = json.NewEncoder(w).Encode(map[string]any{"turns": []any{}, "total": turns})
 		case "GET /api/v1/sessions/api-1":
@@ -613,7 +613,7 @@ func TestSendWaitExitsOneWhenTheTurnFails(t *testing.T) {
 		switch r.Method + " " + r.URL.Path {
 		case "POST /api/v1/sessions/api-1/send":
 			sent, polls = true, 0
-			w.WriteHeader(http.StatusNoContent)
+			_, _ = io.WriteString(w, `{"ok":true,"sessionId":"api-1","state":"accepted","message":""}`)
 		case "GET /api/v1/sessions/api-1/history":
 			_ = json.NewEncoder(w).Encode(map[string]any{"total": 1, "turns": []any{map[string]any{
 				"userRequest": "run the tests", "agentResponse": "(turn failed: Insufficient balance)", "unfinished": true}}})
@@ -642,7 +642,8 @@ func TestSendWaitExitsOneWhenTheTurnFails(t *testing.T) {
 
 	out, _, err := executeCLI(t, deps, "send", "--session", "api-1", "--message", "run the tests", "--wait", "--json")
 	var result sendResult
-	if ExitCode(err) != 1 || json.Unmarshal([]byte(out), &result) != nil || result.Wait == nil || result.Wait.State != "turn_failed" || result.Reply != "" {
+	if ExitCode(err) != 1 || json.Unmarshal([]byte(out), &result) != nil || result.State != "accepted" || result.SessionID != "api-1" ||
+		result.Wait == nil || result.Wait.State != "turn_failed" || result.Reply != "" {
 		t.Fatalf("send --wait --json on a failed turn: exit %d, out %s", ExitCode(err), out)
 	}
 	if polls != len(afterSend) || !strings.Contains(err.Error(), "the agent's turn in api-1 failed: Insufficient balance") || strings.Contains(err.Error(), "old failure") {

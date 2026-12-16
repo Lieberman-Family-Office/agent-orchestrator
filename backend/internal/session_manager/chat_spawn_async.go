@@ -73,7 +73,7 @@ func (m *Manager) beginAsyncChatSpawn(ctx context.Context, in asyncChatSpawn) (d
 		m.logAsyncChatSpawnStage(id, "spawn_attachments", stageStarted)
 	}
 	if in.prompt != "" {
-		if _, err := m.chat.QueueChatPrompt(ctx, id, in.prompt); err != nil {
+		if _, err := m.chat.QueueChatPrompt(ctx, id, in.prompt, ""); err != nil {
 			rollback()
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnDeliverPrompt, err)
 		}
@@ -85,7 +85,7 @@ func (m *Manager) beginAsyncChatSpawn(ctx context.Context, in asyncChatSpawn) (d
 	}
 	in.record = rec
 	// Each Setup step has its own limit; the start budget leaves room for all of them.
-	bg, cancel := context.WithTimeout(m.backgroundContext, postCreateBudget(asyncChatSpawnBudget, in.project.Config.PostCreate))
+	bg, cancel := context.WithTimeout(m.backgroundContext, postCreateBudget(asyncChatSpawnBudget, m.setupSteps(ctx, in.project)))
 	// The outcome event reads this start's steps from the request's trace.
 	bg = carrySpawnTrace(ctx, bg)
 	NoteSpawnLaunch(ctx, domain.SessionModeChat, true)
@@ -160,7 +160,7 @@ func (m *Manager) completeAsyncChatSpawn(ctx context.Context, in asyncChatSpawn)
 		return step.ID == domain.SessionProvisionStepSetup && step.Status == domain.SessionProvisionStepDone ||
 			step.ID == domain.SessionProvisionStepAgent && (step.Status == domain.SessionProvisionStepRunning || step.Status == domain.SessionProvisionStepDone)
 	})
-	plan := provisionPlan(in, reusePublishedWorkspace, setupCompleted)
+	plan := m.provisionPlan(ctx, in, reusePublishedWorkspace, setupCompleted)
 	progress := m.startProvisionProgress(ctx, id, plan)
 	if reusePublishedWorkspace {
 		ws = workspaceInfo(in.record)
@@ -198,7 +198,8 @@ func (m *Manager) completeAsyncChatSpawn(ctx context.Context, in asyncChatSpawn)
 	defer releaseWorkspaceGate()
 	if ws.Path == "" {
 		fetched := BeginSpawnStep(ctx, SpawnStepBranchFetch)
-		baseRefs := m.refreshDefaultBranchesBestEffort(ctx, in.project)
+		baseRefs := m.refreshDefaultBranchesBestEffort(ctx, in.project, strings.TrimSpace(in.cfg.BaseBranch) != "")
+		m.fetchRequestedBranchBestEffort(ctx, in.project, in.cfg.Branch)
 		fetched(nil)
 		m.logAsyncChatSpawnStage(id, "default_branch_refresh", stageStarted)
 		progress.complete(ctx, domain.SessionProvisionStepFetch)
@@ -395,7 +396,7 @@ func (p *provisionProgress) publish(ctx context.Context) {
 }
 
 // provisionPlan lists the stages completeAsyncChatSpawn will run, in order.
-func provisionPlan(in asyncChatSpawn, reusePublishedWorkspace, setupCompleted bool) []domain.SessionProvisionStepID {
+func (m *Manager) provisionPlan(ctx context.Context, in asyncChatSpawn, reusePublishedWorkspace, setupCompleted bool) []domain.SessionProvisionStepID {
 	var plan []domain.SessionProvisionStepID
 	if !reusePublishedWorkspace && (!in.retry || len(in.record.ProvisionSteps) == 0) {
 		if in.preparation == nil {
@@ -410,7 +411,7 @@ func provisionPlan(in asyncChatSpawn, reusePublishedWorkspace, setupCompleted bo
 			}
 		}
 	}
-	if !setupCompleted && !slices.Contains(plan, domain.SessionProvisionStepSetup) && (len(in.project.Config.Symlinks) > 0 || slices.ContainsFunc(in.project.Config.PostCreate, func(command string) bool {
+	if !setupCompleted && !slices.Contains(plan, domain.SessionProvisionStepSetup) && (len(in.project.Config.Symlinks) > 0 || m.hasRepoSetup(ctx, in.project) || slices.ContainsFunc(in.project.Config.PostCreate, func(command string) bool {
 		return strings.TrimSpace(command) != ""
 	})) {
 		plan = append(plan, domain.SessionProvisionStepSetup)
@@ -538,12 +539,21 @@ func (m *Manager) retryFailedChatSpawn(ctx context.Context, rec domain.SessionRe
 		}
 		return resumed, false, nil
 	}
-	project, err := m.loadProject(ctx, rec.ProjectID)
+	project, err := m.loadSessionProject(ctx, rec)
 	if err != nil {
 		return RestoreResult{}, false, err
 	}
-	if selection != nil && len(project.Config.PostCreate) > 0 {
-		return RestoreResult{}, false, ErrInterruptedSetup
+	if selection != nil {
+		var repos []domain.WorkspaceRepoRecord
+		if project.Kind.WithDefault() == domain.ProjectKindWorkspace {
+			repos, err = m.workspaceReposFor(ctx, project)
+			if err != nil {
+				return RestoreResult{}, false, errors.Join(ErrInterruptedSetup, err)
+			}
+		}
+		if len(project.SetupSteps(repos)) > 0 {
+			return RestoreResult{}, false, ErrInterruptedSetup
+		}
 	}
 	attribution := spawnAttribution{coAuthor: m.recordSpawnAttributionFor(ctx, project, rec.ID), decided: true}
 	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, true)

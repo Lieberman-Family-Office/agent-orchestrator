@@ -7,6 +7,21 @@ import (
 	"testing"
 )
 
+func mustExec(t *testing.T, db *sql.DB, query string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatalf("exec %s: %v", query, err)
+	}
+}
+
+func assertTurnCompletedIndexColumns(t *testing.T, db *sql.DB, want string) {
+	t.Helper()
+	var columns string
+	if err := db.QueryRow(`SELECT COALESCE(group_concat(name, ','), '') FROM (SELECT name FROM pragma_index_info('idx_conversation_provider_events_turn_completed') ORDER BY seqno)`).Scan(&columns); err != nil || columns != want {
+		t.Fatalf("turn.completed index columns = %q, err = %v; want %q", columns, err, want)
+	}
+}
+
 func TestCustom0134HistoryRepairRollsBackIncompleteSchema(t *testing.T) {
 	db := openMigratedDatabaseCopy(t, 189)
 	body, err := migrationsFS.ReadFile("migrations/0198_project_revision.sql")

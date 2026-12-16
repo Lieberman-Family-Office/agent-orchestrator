@@ -6,8 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +19,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
@@ -37,7 +36,7 @@ func (driver) Probe(ctx context.Context) (ports.ChatCapabilities, error) {
 		return nil, err
 	}
 	if runtime.GOOS == "windows" {
-		return nil, fmt.Errorf("%w: private native checkpoints unavailable", ports.ErrChatDriverUnavailable)
+		return nil, errors.Errorf("%w: private native checkpoints unavailable", ports.ErrChatDriverUnavailable)
 	}
 	return ports.ChatCapabilities{ports.ChatCapabilityStreaming: true, ports.ChatCapabilityApprovals: true, ports.ChatCapabilityInterrupt: true, ports.ChatCapabilityResume: true, ports.ChatCapabilityTools: true, ports.ChatCapabilitySteer: true}, nil
 }
@@ -49,7 +48,7 @@ func (driver) SupportsPermissionMode(mode ports.PermissionMode) bool {
 func sessionClient(env map[string]string) (MessagesClient, string, error) {
 	for _, name := range []string{"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"} {
 		if env[name] != "" {
-			return MessagesClient{}, "", fmt.Errorf("%w: unsupported native credential or provider selection", ports.ErrChatAuthRequired)
+			return MessagesClient{}, "", errors.Errorf("%w: unsupported native credential or provider selection", ports.ErrChatAuthRequired)
 		}
 	}
 	client := MessagesClient{}
@@ -62,12 +61,12 @@ func sessionClient(env map[string]string) (MessagesClient, string, error) {
 			return MessagesClient{}, "", err
 		}
 		if origin != cmp.Or(router, "http://127.0.0.1:20128") {
-			return MessagesClient{}, "", fmt.Errorf("%w: gateway origin does not match the router credential", ports.ErrChatAuthRequired)
+			return MessagesClient{}, "", errors.Errorf("%w: gateway origin does not match the router credential", ports.ErrChatAuthRequired)
 		}
 		key = env["NINEROUTER_API_KEY"]
 	}
 	if key == "" || strings.HasPrefix(key, "sk-ant-oat") || strings.IndexFunc(key, func(r rune) bool { return r > unicode.MaxASCII || unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
-		return MessagesClient{}, "", fmt.Errorf("%w: native API key required for the selected origin", ports.ErrChatAuthRequired)
+		return MessagesClient{}, "", errors.Errorf("%w: native API key required for the selected origin", ports.ErrChatAuthRequired)
 	}
 	return client, key, nil
 }
@@ -90,7 +89,7 @@ func (d driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.C
 	}
 	conv, err := d.open(ctx, ports.ChatStartConfig{SessionID: cfg.SessionID, ProviderScopeID: cfg.ProviderScopeID, DataDir: cfg.DataDir, Env: cfg.Env, PrepareEnv: cfg.PrepareEnv, Model: cfg.Model, Effort: cfg.Effort, Permissions: cfg.Permissions, ReadOnly: cfg.ReadOnly, SystemPrompt: cfg.SystemPrompt, MCPServers: cfg.MCPServers}, cfg.ProviderConversationID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ports.ErrChatResumeFailed, err)
+		return nil, errors.Errorf("%w: %w", ports.ErrChatResumeFailed, err)
 	}
 	return conv, nil
 }
@@ -132,7 +131,7 @@ func (d driver) open(ctx context.Context, cfg ports.ChatStartConfig, id string) 
 	}
 	model := cmp.Or(cfg.Model, cfg.Env["ANTHROPIC_MODEL"])
 	if model == "" {
-		return nil, fmt.Errorf("%w: explicit native model ID required", ports.ErrChatConfigOptionInvalid)
+		return nil, errors.Errorf("%w: explicit native model ID required", ports.ErrChatConfigOptionInvalid)
 	}
 	cmd, err := sessionWaitCommand(cfg)
 	if err != nil {
@@ -169,7 +168,7 @@ func (d driver) open(ctx context.Context, cfg ports.ChatStartConfig, id string) 
 		}
 	}
 	if err = client.RequireAsyncTools(ctx, key, model); err != nil {
-		return nil, fmt.Errorf("%w: %w", ports.ErrChatCapabilityUnavailable, err)
+		return nil, errors.Errorf("%w: %w", ports.ErrChatCapabilityUnavailable, err)
 	}
 	setup, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()

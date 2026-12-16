@@ -3,9 +3,10 @@ package anthropicnative
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io/fs"
 	"slices"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 )
 
 // Tool pairs a model-visible tool definition with its local implementation.
