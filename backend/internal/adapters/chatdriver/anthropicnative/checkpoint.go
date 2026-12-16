@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -15,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 )
 
 const checkpointDirectory = "anthropicnative-checkpoints"
@@ -40,7 +40,7 @@ type checkpoint struct {
 
 func checkpointRoot(dataDir, id, origin, model string, create bool) (*os.Root, error) {
 	if runtime.GOOS == "windows" {
-		return nil, fmt.Errorf("native checkpoint permissions: %w", errors.ErrUnsupported)
+		return nil, errors.Errorf("native checkpoint permissions: %w", errors.ErrUnsupported)
 	}
 	if !filepath.IsAbs(dataDir) || !checkpointID.MatchString(id) || !filepath.IsLocal(id) || strings.TrimSpace(origin) == "" || strings.TrimSpace(model) == "" {
 		return nil, errors.New("invalid native checkpoint location or binding")

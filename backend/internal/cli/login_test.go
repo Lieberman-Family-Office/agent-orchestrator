@@ -551,7 +551,7 @@ func remoteDaemon(t *testing.T, token string, calls *[]hostCall) *httptest.Serve
 			_, _ = io.WriteString(w, `{"projects":[{"id":"remote-demo","name":"Remote","sessionPrefix":"rd"}]}`)
 		case r.Method+" "+r.URL.Path == "POST /api/v1/sessions/rd-1/send":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{}`)
+			_, _ = io.WriteString(w, `{"ok":true,"sessionId":"rd-1","state":"accepted","message":""}`)
 		case r.Method+" "+r.URL.Path == "GET /api/v1/access/actions/chat.approval.resolve":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"action":{"id":"chat.approval.resolve","level":"operate","method":"POST","allowed":true,`+
@@ -810,9 +810,9 @@ func TestHostFlagSendNamesWhoSentIt(t *testing.T) {
 	f.signIn(t, accountHost{HostID: "h_b", Label: "box", URL: remote.URL, Token: "tok"}, accountHost{HostID: "h_vm", Label: "laptop"})
 	clearCallerEnv(t)
 	for _, tc := range []struct{ env, value, want string }{
-		{"AO_SESSION_ID", "agent-1", `{"userAuthored":true,"senderName":"agent-1 on laptop","message":"[via agent-1 on laptop] hi"}`},
-		{"CLAUDECODE", "1", `{"userAuthored":true,"senderName":"claude-code on laptop","message":"[via claude-code on laptop] hi"}`},
-		{"", "", `{"userAuthored":true,"senderName":"ao send on laptop","message":"[via ao send on laptop] hi"}`},
+		{"AO_SESSION_ID", "agent-1", `{"receiptOnly":true,"userAuthored":true,"senderName":"agent-1 on laptop","message":"[via agent-1 on laptop] hi"}`},
+		{"CLAUDECODE", "1", `{"receiptOnly":true,"userAuthored":true,"senderName":"claude-code on laptop","message":"[via claude-code on laptop] hi"}`},
+		{"", "", `{"receiptOnly":true,"userAuthored":true,"senderName":"ao send on laptop","message":"[via ao send on laptop] hi"}`},
 	} {
 		t.Setenv("AO_SESSION_ID", "")
 		t.Setenv("CLAUDECODE", "")

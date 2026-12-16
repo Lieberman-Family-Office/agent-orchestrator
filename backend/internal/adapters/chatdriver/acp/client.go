@@ -858,7 +858,7 @@ func (c *conversation) handleRawNotification(method string, params json.RawMessa
 		if c.spawnedSubagents != nil && bytes.Contains(params, []byte("subagent_")) && c.spawnedSubagentNotification(params) {
 			return true
 		}
-		if c.announcedSubagents == nil || !c.announcedSubagents.SessionUpdates || !(bytes.Contains(params, []byte(sessionSubagentUpdate)) || bytes.Contains(params, []byte(sessionMessage)) || bytes.Contains(params, []byte(`"`+sessionLinkContent+`"`))) {
+		if c.announcedSubagents == nil || !c.announcedSubagents.SessionUpdates || (!bytes.Contains(params, []byte(sessionSubagentUpdate)) && !bytes.Contains(params, []byte(sessionMessage)) && !bytes.Contains(params, []byte(`"`+sessionLinkContent+`"`))) {
 			return false
 		}
 	case claudeMCPServersMethod, openCodeChildUpdateMethod:

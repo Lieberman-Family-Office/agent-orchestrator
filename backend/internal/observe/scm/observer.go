@@ -1226,7 +1226,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			continue
 		}
 		if err := o.store.SetPREvidenceStale(ctx, s.known.URL, failed); err != nil {
-			return fmt.Errorf("persist PR refresh state: %w", err)
+			return errors.Errorf("persist PR refresh state: %w", err)
 		}
 	}
 	for key, ok := range prRefreshOK {

@@ -30,18 +30,18 @@ type prefixPair struct {
 
 func newPathMap(pairs map[string]string) (pathMap, error) {
 	var m pathMap
-	for old, new := range pairs {
+	for old, replacement := range pairs {
 		if !isAbsPath(old) || strings.Trim(windowsPath.ReplaceAllString(old, ""), `/\`) == "" {
 			return nil, errors.Errorf("nativetransfer: refusing to rewrite path prefix %q", old)
 		}
-		if old == new {
+		if old == replacement {
 			continue
 		}
-		m = append(m, prefixPair{old: old, new: new, oldJSON: jsonText(old)})
+		m = append(m, prefixPair{old: old, new: replacement, oldJSON: jsonText(old)})
 		// Tools on Windows also write paths with forward slashes.
 		if separator(old) == '\\' {
 			slashed := strings.ReplaceAll(old, `\`, "/")
-			m = append(m, prefixPair{old: slashed, new: strings.ReplaceAll(new, `\`, "/"), oldJSON: jsonText(slashed)})
+			m = append(m, prefixPair{old: slashed, new: strings.ReplaceAll(replacement, `\`, "/"), oldJSON: jsonText(slashed)})
 		}
 	}
 	// Longest first, so a prefix nested inside another is replaced by the more specific pair.

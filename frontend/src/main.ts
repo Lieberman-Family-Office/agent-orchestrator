@@ -3544,13 +3544,13 @@ async function confirmAgentQuit(): Promise<boolean> {
 	const runFile = runFilePath();
 	const locale = runFile ? (await readUiSettings(path.dirname(runFile))).locale : DEFAULT_UI_SETTINGS.locale;
 	const t = trayCatalogs[locale];
-	let detail = t["usage.unavailable"];
+	let detail = t["device.statusUnavailable"];
 	const port = daemonStatus.state === "ready" ? daemonStatus.port : undefined;
-	if (keepDaemonAlive(process.env)) detail = t["pr.fact.none"];
+	if (keepDaemonAlive(process.env)) detail = t["pr.review.none"];
 	else if (port && runFile) {
 		try {
 			const info = parseRunFile(await readFile(runFile, "utf8"));
-			if (info?.port === port && info.owner !== "app") detail = t["pr.fact.none"];
+			if (info?.port === port && info.owner !== "app") detail = t["pr.review.none"];
 			else if (info?.port === port && info.appRunId === appRunId) {
 				const res = await fetch(`http://127.0.0.1:${port}/api/v1/sessions`, { redirect: "error", signal: AbortSignal.timeout(3000) });
 				if (res.ok) detail = quitPreview(await res.json(), locale);

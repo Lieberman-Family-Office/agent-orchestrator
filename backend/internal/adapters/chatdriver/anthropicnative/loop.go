@@ -2,10 +2,11 @@ package anthropicnative
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 )
 
 // Result reports a tool call's status or final output to the model.

@@ -15,8 +15,8 @@ import type { AppSymbolProps } from "../AppSymbol.types";
 import { getConversationPage } from "../chat/api";
 import { ChatMarkdown } from "../chat/ChatMarkdown";
 import { ComposerAttachmentTray } from "../chat/ComposerAttachmentTray";
-import { ComposerGlass, composerGlassSupported } from "../chat/composer-glass";
-import { COMPOSER_DISC, COMPOSER_FIELD_HEIGHT, COMPOSER_FONT_SCALE_CAP, COMPOSER_LINE_HEIGHT, COMPOSER_RADIUS } from "../chat/composerStyles";
+import { ComposerGlass } from "../chat/composer-glass";
+import { COMPOSER_DISC, COMPOSER_FIELD_HEIGHT, COMPOSER_FONT_SCALE_CAP, COMPOSER_LINE_HEIGHT, COMPOSER_RADIUS, composerStyleRules } from "../chat/composerStyles";
 import { userFacingError } from "../connectionError";
 import { haptics } from "../haptics";
 import { hostedProjectKey, hostedSessionKey, sessionHostId, sessionMachineIdentity, type HostedProjectRow } from "../hostedRows";
@@ -701,7 +701,7 @@ const makeStyles = (t: Theme) =>
 		replyContent: { flexGrow: 1, paddingHorizontal: gutter, paddingBottom: space.md },
 		error: { ...type.footnote, color: t.red, marginHorizontal: gutter, marginBottom: space.sm },
 		// The chat composer's pill, opened: the field on top, its controls under it.
-		composer: { marginHorizontal: space.sm, padding: space.xs, borderRadius: COMPOSER_RADIUS, borderCurve: "continuous", backgroundColor: composerGlassSupported ? "transparent" : t.bgElevated },
+		composer: { marginHorizontal: space.sm, padding: space.xs, borderRadius: COMPOSER_RADIUS, borderCurve: "continuous", backgroundColor: composerStyleRules(t).composer.backgroundColor },
 		input: { fontFamily: "DMSans_400Regular", minHeight: COMPOSER_FIELD_HEIGHT, maxHeight: 132, color: t.textPrimary, fontSize: type.subheadline.fontSize, lineHeight: COMPOSER_LINE_HEIGHT, paddingTop: space.md, paddingBottom: space.xs, paddingHorizontal: space.md, textAlignVertical: "top" },
 		composerControls: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
 		roundTarget: { width: touchTarget, height: touchTarget, alignItems: "center", justifyContent: "center" },

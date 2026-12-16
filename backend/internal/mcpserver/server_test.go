@@ -308,7 +308,7 @@ func TestMCPToolFailuresAreToolResults(t *testing.T) {
 		want string
 	}{
 		{"daemon 4xx", mcpCall("html_render", map[string]any{"html": "<p>x</p>"}),
-			"invalid render: a title is required (RENDER_INVALID)"},
+			"invalid render: a title is required (RENDER_INVALID) [request q1]"},
 		{"missing image", mcpCall("html_render", map[string]any{"html": `<img src="` + gone + `">`, "title": "x"}),
 			"Cannot inline these local images: " + gone + ". Check their paths, permissions, and image formats."},
 		{"html over the cap", mcpCall("html_preview", map[string]any{"html": strings.Repeat("a", maxMCPHTMLChars+1)}),

@@ -146,7 +146,7 @@ func (s *Service) Steer(
 		return SteerResult{}, err
 	}
 	defer release()
-	_, heard := s.heardUser(ctx, record, msg)
+	heard := s.heardUser(ctx, record, msg)
 	result, err := controller.Steer(ctx, msg)
 	if err == nil {
 		heard(false)
@@ -224,7 +224,7 @@ func (s *Service) SteerOrSend(
 		if err != nil {
 			return SteerOrSendResult{}, err
 		}
-		_, heard = s.heardUser(ctx, record, msg)
+		heard = s.heardUser(ctx, record, msg)
 		if _, writerErr := s.checkOtherWriter(ctx, record); writerErr != nil {
 			conversation, err := s.store.ConversationForSession(ctx, id)
 			if err != nil {

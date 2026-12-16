@@ -62,7 +62,7 @@ test("renderer: finish skipped agent setup before explicitly sending a disposabl
 	} }));
 	await page.goto("/#/");
 	await page.getByRole("link", { name: "Finish agent setup" }).click();
-	await expect(page.getByRole("textbox", { name: "Search harnesses" })).toBeVisible();
+	await expect(page.getByRole("textbox", { name: "Search agents" })).toBeVisible();
 	// The disposable daemon fixture now reports a completed sign-in; no real account or login shell is used.
 	ready = true;
 	await page.keyboard.press("Escape");

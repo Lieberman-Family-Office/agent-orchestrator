@@ -187,11 +187,12 @@ func (s *Service) SetOrchestratorUserMessage(hear OrchestratorUserMessage) {
 }
 
 // heardUser runs the user-message hook for a message the user wrote to an orchestrator; accepted is a no-op otherwise.
-func (s *Service) heardUser(ctx context.Context, record domain.SessionRecord, msg ports.ChatUserMessage) (string, func(bool)) {
+func (s *Service) heardUser(ctx context.Context, record domain.SessionRecord, msg ports.ChatUserMessage) func(bool) {
 	if s.userMessage == nil || record.Kind != domain.KindOrchestrator || msg.Origin == domain.MessageOriginAutomation || msg.SenderSessionID != "" {
-		return "", func(bool) {}
+		return func(bool) {}
 	}
-	return s.userMessage(ctx, record)
+	_, accepted := s.userMessage(ctx, record)
+	return accepted
 }
 
 // SetReportCoordinator enables separate report delivery when the daemon opts in.
@@ -206,6 +207,7 @@ type BotHomeSync interface {
 	SyncBotHome(ctx context.Context, id domain.SessionID) error
 }
 
+// SetBotHomeSync installs the workspace refresh hook for bot messages.
 func (s *Service) SetBotHomeSync(hook BotHomeSync) { s.botHomeSync = hook }
 
 func (s *Service) needsBotHomeSync(record domain.SessionRecord, msg ports.ChatUserMessage) bool {
@@ -1841,7 +1843,7 @@ func (s *Service) Send(
 		}
 	}
 	// Keep the user's prompt verbatim. Reports and repo notes travel on a separate wake.
-	_, heard := s.heardUser(ctx, record, msg)
+	heard := s.heardUser(ctx, record, msg)
 	var turn domain.ConversationTurn
 	if record.ProvisionState.IsProvisioning() || record.HibernatedAt != nil || behindAccountMove {
 		// Keep messages on the durable queue until provisioning finishes so a

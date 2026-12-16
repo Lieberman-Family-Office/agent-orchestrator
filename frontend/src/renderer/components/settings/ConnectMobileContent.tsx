@@ -18,7 +18,7 @@ import { linkThisComputer } from "../../lib/link-this-computer";
 import { isDevelopmentBuild } from "../../lib/build-channel";
 import { captureRendererEvent } from "../../lib/telemetry";
 import { ANDROID_PLAY_STORE_URL, IOS_APP_STORE_URL } from "./ConnectMobileGetApp";
-import { type SetupMode } from "./ConnectMobileSetup";
+import { reasonMessage, type SetupMode } from "./ConnectMobileSetup";
 import { PAIRING_QR_VERSION, QrCanvas } from "./QrCanvas";
 import { PairingQr } from "./PairingQr";
 import { scramblePairingCodes } from "./qrScramble";
@@ -670,6 +670,9 @@ export function ConnectMobileContent({ active }: { active: boolean }) {
 	const localOnly = status ? localOnlyReason({ ...status, enabled }) : null;
 	const viaTailscale = status?.endpoints?.some((e) => e.kind === "tailscale") ?? false;
 	const secureBlocked = mode === "tailscale" && (status?.securePairing?.enabled ?? false) && !secureActive;
+	const securePairingReason = enabled && status?.securePairing?.enabled && !status.securePairing.active
+		? reasonMessage(status.securePairing.reason, t)
+		: undefined;
 
 	const busy =
 		enable.isPending ||
@@ -981,6 +984,12 @@ export function ConnectMobileContent({ active }: { active: boolean }) {
 					<p className="mt-5 flex items-start gap-1.5 text-control leading-5 text-warning">
 						<TriangleAlert className="mt-0.75 size-icon-sm shrink-0" aria-hidden="true" />
 						{mode === "tailscale" ? t("mobile.noTailscaleHost") : t("mobile.noPairingHost")}
+					</p>
+				)}
+
+				{securePairingReason && (
+					<p className="mt-4 text-xs leading-5 text-settings-muted" data-testid="secure-pairing-reason" role="status">
+						{securePairingReason}
 					</p>
 				)}
 

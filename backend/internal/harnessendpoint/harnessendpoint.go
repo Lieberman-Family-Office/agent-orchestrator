@@ -129,7 +129,7 @@ const MaxModels = 50
 var specs = map[string]Spec{
 	"anthropic-native": {
 		AgentID: "anthropic-native", BaseURLEnv: "NINEROUTER_BASE_URL", ModelEnv: "ANTHROPIC_MODEL",
-		KeyEnv: map[AuthStyle]string{AuthBearer: "NINEROUTER_API_KEY"}, DefaultAuthStyle: AuthBearer,
+		KeyEnv: map[AuthStyle]string{AuthBearer: "NINEROUTER_API_KEY"}, DefaultAuthStyle: AuthBearer, //nolint:gosec // G101: environment variable name, not a credential.
 	},
 	"claude-code": {
 		AgentID:    "claude-code",

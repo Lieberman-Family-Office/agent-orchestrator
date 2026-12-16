@@ -1267,7 +1267,7 @@ func (s *Store) HasConversationBranchTurns(ctx context.Context, conversationID, 
 		ConversationID: conversationID, BranchID: branchID,
 	})
 	if err != nil {
-		return false, fmt.Errorf("check conversation branch turns %s: %w", branchID, err)
+		return false, errors.Errorf("check conversation branch turns %s: %w", branchID, err)
 	}
 	return hasTurns, nil
 }
@@ -1538,7 +1538,7 @@ func (s *Store) appendUserMessage(
 		}
 		if generation == "" && msg.SpawnOpeningPrompt && reviewID == "" {
 			if err := q.RecordSessionOpeningTurn(ctx, gen.RecordSessionOpeningTurnParams{SessionID: session, TurnID: turnID}); err != nil {
-				return fmt.Errorf("record queued opening task: %w", err)
+				return errors.Errorf("record queued opening task: %w", err)
 			}
 		}
 		if retryOfTurnID != "" && !autoResume {
@@ -1842,7 +1842,7 @@ func (s *Store) RecordSnapshotCoverage(ctx context.Context, conversation string,
 	defer unlock()
 	n, err := q.RecordSnapshotCoverage(ctx, gen.RecordSnapshotCoverageParams{ConversationID: conversation, TurnIds: ids, SnapshotCoverage: state, SnapshotReason: reason})
 	if err != nil {
-		return fmt.Errorf("record snapshot coverage: %w", err)
+		return errors.Errorf("record snapshot coverage: %w", err)
 	}
 	if n != int64(len(ids)) {
 		return domain.ErrNoConversationTurn
@@ -3893,7 +3893,7 @@ func (s *Store) UpsertActivity(
 				return q.ReattachPersistentConversationQuestion(ctx, gen.ReattachPersistentConversationQuestionParams{ConversationID: conversationID, RequestID: activity.RequestID, UpdatedAt: now})
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("lookup input replay %s: %w", activity.RequestID, err)
+			return errors.Errorf("lookup input replay %s: %w", activity.RequestID, err)
 		}
 	}
 
@@ -5140,7 +5140,7 @@ func (s *Store) loadConversationSnapshotRange(
 	if beforeSequence == conv.LatestSequence+1 {
 		questions, err := s.qr.ListPersistentConversationQuestions(ctx, conversationID)
 		if err != nil {
-			return ConversationSnapshot{}, fmt.Errorf("read unanswered questions: %w", err)
+			return ConversationSnapshot{}, errors.Errorf("read unanswered questions: %w", err)
 		}
 		seen := make(map[string]bool, len(snapshot.Activities))
 		for _, a := range snapshot.Activities {

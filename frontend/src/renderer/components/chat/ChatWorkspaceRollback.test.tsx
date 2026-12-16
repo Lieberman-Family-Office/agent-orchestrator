@@ -135,7 +135,11 @@ describe("ChatWorkspace rollback", () => {
 		await userEvent.click(within(dialog).getByRole("button", { name: "Roll back" }));
 		expect(await screen.findByText(message)).toBeVisible();
 		expect(screen.queryByRole("dialog")).toBeNull();
-		for (const button of screen.getAllByRole("button", { name: "Roll back to here" })) expect(button).toBeDisabled();
+		for (const button of screen.getAllByRole("button", { name: "Roll back to here" })) {
+			expect(button).toHaveAttribute("aria-disabled", "true");
+			await userEvent.click(button);
+			expect(screen.queryByRole("dialog")).toBeNull();
+		}
 		expect(onPreviewRollback).toHaveBeenCalledTimes(1);
 		expect(onRollback).toHaveBeenCalledTimes(1);
 	});

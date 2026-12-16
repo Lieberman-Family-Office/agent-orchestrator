@@ -395,7 +395,7 @@ func applyTimestampUpdate(ctx context.Context, tx *sql.Conn, stmt *sql.Stmt, col
 				return 0, false, err
 			}
 			if revision == math.MaxInt64 || current != revision+1 {
-				return 0, false, fmt.Errorf("project timestamp repair revision: got %d, want one increment from %d", current, revision)
+				return 0, false, errors.Errorf("project timestamp repair revision: got %d, want one increment from %d", current, revision)
 			}
 			return 2, true, nil
 		}

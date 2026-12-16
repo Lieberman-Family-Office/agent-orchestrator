@@ -2917,11 +2917,11 @@ describe("CreateProjectFlow project import validation", () => {
 		await user.click(screen.getByRole("button", { name: "Cloud" }));
 
 		await user.click(await screen.findByRole("button", { name: "Reconnect GitHub" }));
-		await waitFor(() => expect(bridgeMocks.openExternal).toHaveBeenCalledWith("https://github.com/login/oauth/authorize?client_id=ao"));
 		await waitFor(
 			() => expect(cloudMocks.syncGitHubInstallation).toHaveBeenCalledWith("org-1", "inst-2", expect.anything()),
 			{ timeout: 12_000 },
 		);
+		expect(bridgeMocks.openExternal).toHaveBeenCalledExactlyOnceWith("https://github.com/login/oauth/authorize?client_id=ao");
 		expect(readsBeforeBrowser).toBe(2);
 		expect(cloudMocks.syncGitHubInstallation).not.toHaveBeenCalledWith("org-1", "inst-1", expect.anything());
 		expect(screen.queryByText("AO Cloud ran into a problem. Retry in a moment.")).not.toBeInTheDocument();

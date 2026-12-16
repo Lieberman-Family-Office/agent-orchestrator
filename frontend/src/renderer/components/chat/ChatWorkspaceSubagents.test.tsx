@@ -298,15 +298,17 @@ describe("ChatWorkspace subagents", () => {
 	it.each([[true, true], [true, false], [false, true], [false, false]])(
 		"preserves child-only continuation controls without empty groups (plan: %s, rollback: %s)", async (hasPlan, rollbackable) => {
 			const current = snapshot("completed");
+			const continuationId = `${turnId}-plan-${hasPlan}-rollback-${rollbackable}`;
 			current.items = [
-				text("prompt", 1, "user", "Audit the storefront with a subagent"),
-				launch("pages", 2, "Audit: info pages"),
+				inTurn(text("prompt", 1, "user", "Audit the storefront with a subagent"), continuationId),
+				inTurn(launch("pages", 2, "Audit: info pages"), continuationId),
 				inTurn(text("background", 3, "assistant", "Earlier background reply"), undefined),
-				child("p1", 4, "tool-pages", "cd /repo; cat src/app/faq/page.tsx"),
+				inTurn(child("p1", 4, "tool-pages", "cd /repo; cat src/app/faq/page.tsx"), continuationId),
 			];
 			current.latestSequence = 4;
 			current.turns = current.turns.map((turn) => ({
 				...turn,
+				id: continuationId,
 				...(hasPlan ? { plan: { steps: [{ text: "Audit the FAQ", status: "completed" as const }] } } : {}),
 				...(rollbackable ? { providerTurnId: "provider-turn-subagents" } : {}),
 			}));
@@ -327,7 +329,7 @@ describe("ChatWorkspace subagents", () => {
 				await userEvent.click(screen.getByRole("button", { name: "Roll back to here" }));
 				expect(onRollback).not.toHaveBeenCalled();
 				await userEvent.click(screen.getByRole("button", { name: "Roll back" }));
-				expect(onRollback).toHaveBeenCalledWith(turnId, undefined);
+				expect(onRollback).toHaveBeenCalledWith(continuationId, undefined);
 			}
 		},
 	);
