@@ -437,7 +437,9 @@ func (a *agent) run(ctx context.Context, turn Turn, sink *notifySink) error {
 	case <-time.After(outputGrace):
 		// Everything the provider wrote before exiting has been read by now; only a leftover process keeps the pipe open.
 		_ = stdout.Close()
-		_ = <-parsed // Closing the pipe above interrupts the parser.
+		if err := <-parsed; !errors.Is(err, os.ErrClosed) {
+			parseErr = err
+		}
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
