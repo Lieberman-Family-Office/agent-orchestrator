@@ -4155,10 +4155,15 @@ func (s *Store) ConversationInput(ctx context.Context, conversationID, requestID
 	if err != nil {
 		return domain.ConversationActivity{}, err
 	}
-	if row.Sequence <= floor {
+	activity := activityToDomain(row)
+	visible, err := s.conversationInputVisible(ctx, conv, floor, activity)
+	if err != nil {
+		return domain.ConversationActivity{}, err
+	}
+	if !visible {
 		return domain.ConversationActivity{}, ports.ErrChatRequestNotPending
 	}
-	return activityToDomain(row), nil
+	return activity, nil
 }
 
 // ClaimInputAnswer binds exact response bytes to the current controller before provider I/O.
@@ -5167,10 +5172,41 @@ func (s *Store) filterPriorOwnerInputs(ctx context.Context, conv gen.Conversatio
 	if err != nil {
 		return ConversationSnapshot{}, err
 	}
-	snapshot.Activities = slices.DeleteFunc(snapshot.Activities, func(a domain.ConversationActivity) bool {
-		return a.Sequence <= floor && pendingInput(a)
-	})
+	kept := snapshot.Activities[:0]
+	for _, a := range snapshot.Activities {
+		if pendingInput(a) {
+			visible, err := s.conversationInputVisible(ctx, conv, floor, a)
+			if err != nil {
+				return ConversationSnapshot{}, err
+			}
+			if !visible {
+				continue
+			}
+		}
+		kept = append(kept, a)
+	}
+	snapshot.Activities = kept
 	return snapshot, nil
+}
+
+// Before the reset marker exists, only a turn owned by the new session proves the question is current.
+const awaitingInputReset int64 = -1
+
+func (s *Store) conversationInputVisible(ctx context.Context, conv gen.Conversation, floor int64, a domain.ConversationActivity) (bool, error) {
+	if floor != awaitingInputReset {
+		return a.Sequence > floor, nil
+	}
+	if a.TurnID == "" || conv.CurrentSessionID == nil {
+		return false, nil
+	}
+	turn, err := s.qr.SelectConversationTurnByID(ctx, a.TurnID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return turn.ConversationID == conv.ID && turn.HandledBySessionID == *conv.CurrentSessionID, nil
 }
 
 func (s *Store) conversationInputFloor(ctx context.Context, conv gen.Conversation) (int64, error) {
@@ -5201,7 +5237,7 @@ func (s *Store) conversationInputFloor(ctx context.Context, conv gen.Conversatio
 		return 0, err
 	}
 	if active.SessionID.Valid && active.SessionID.String != string(*conv.CurrentSessionID) {
-		return conv.LatestSequence, nil
+		return awaitingInputReset, nil
 	}
 	return 0, nil
 }

@@ -2572,6 +2572,12 @@ func TestCleanupOwnedControllerWorkOnlySettlesReboundSessionWork(t *testing.T) {
 		t.Fatalf("ClaimChatControllerGeneration(new): %v", err)
 	}
 	seedWork(newSession, "new-generation", "new", histClock.Add(time.Minute))
+	if _, err := s.ConversationInput(ctx, conversation.ID, "old-input-request"); !errors.Is(err, ports.ErrChatRequestNotPending) {
+		t.Fatalf("prior owner input remained actionable: %v", err)
+	}
+	if input, err := s.ConversationInput(ctx, conversation.ID, "new-input-request"); err != nil || input.ID != "new-input" {
+		t.Fatalf("current owner input = %q, err = %v", input.ID, err)
+	}
 
 	owned, err := s.CleanupOwnedControllerWork(ctx, oldSession, conversation.ID,
 		"old-generation", histClock.Add(2*time.Minute))
