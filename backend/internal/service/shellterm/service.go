@@ -562,6 +562,7 @@ func (s *Service) OpenCommandTerminal(ctx context.Context, in OpenCommandTermina
 	return terminal, nil
 }
 
+// RunCueCommand opens a fresh shell and sends the command once the shell is ready.
 func (s *Service) RunCueCommand(ctx context.Context, in RunCueCommandInput) (ShellTerminal, error) {
 	if err := ctx.Err(); err != nil {
 		return ShellTerminal{}, err
