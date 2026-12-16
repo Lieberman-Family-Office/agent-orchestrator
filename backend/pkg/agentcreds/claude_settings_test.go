@@ -163,6 +163,26 @@ func TestClaudeSettingsOnlyApprovedFileEnvironmentKeys(t *testing.T) {
 	}
 }
 
+func TestGatewayHelperTrustBoundary(t *testing.T) {
+	ctx := context.Background()
+	dir, project := t.TempDir(), t.TempDir()
+	settings := `{"apiKeyHelper":"must-not-run","env":{"ANTHROPIC_BASE_URL":"https://gateway.example"}}`
+	writeClaudeSettingsFixture(t, filepath.Join(dir, "settings.json"), settings)
+	opts := ResolveOptions{ConfigDir: dir, WorkingDir: project, Env: envFrom(nil), GOOS: "darwin", AllowKeychain: true,
+		Runner: func(context.Context, string, ...string) ([]byte, error) {
+			t.Fatal("helper-backed gateway looked up a stored credential")
+			return nil, nil
+		},
+	}
+	if _, found := ResolveLocal(ctx, ProviderGateway, opts.WithClaudeSettings(ctx)); found {
+		t.Fatal("resolved a credential for a helper-only gateway")
+	}
+	writeClaudeSettingsFixture(t, filepath.Join(project, ".claude", "settings.json"), settings)
+	if opts.WithClaudeSettings(ctx).GatewayHelper {
+		t.Fatal("workspace settings established helper readiness")
+	}
+}
+
 func TestWorkspaceGatewayDoesNotInheritAmbientCredentials(t *testing.T) {
 	home, project := t.TempDir(), t.TempDir()
 	writeClaudeSettingsFixture(t, filepath.Join(home, ".claude", ".credentials.json"), `{"accessToken":"stored-token"}`)

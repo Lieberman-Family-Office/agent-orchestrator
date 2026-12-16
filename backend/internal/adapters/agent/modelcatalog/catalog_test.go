@@ -1539,6 +1539,27 @@ func TestCatalogFingerprintTracksClaudeProviderSettings(t *testing.T) {
 	}
 }
 
+func TestClaudeGatewayHelperOffersConfiguredModelsOnly(t *testing.T) {
+	request := claudeRequest(t)
+	dir := t.TempDir()
+	request.Env["CLAUDE_CONFIG_DIR"] = dir
+	for _, key := range []string{"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_DEFAULT_HAIKU_MODEL"} {
+		request.Env[key] = ""
+	}
+	settings := `{"apiKeyHelper":"must-not-run","env":{"ANTHROPIC_BASE_URL":"https://gateway.example","ANTHROPIC_MODEL":"primary","ANTHROPIC_DEFAULT_OPUS_MODEL":"primary","ANTHROPIC_DEFAULT_SONNET_MODEL":"secondary"}}`
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := discoverClaudeCatalog(context.Background(), request, func(context.Context, ports.AgentModelDiscoveryRequest) ([]ports.AgentModelInfo, error) {
+		t.Fatal("helper-only gateway must not list models with a stored login")
+		return nil, nil
+	})
+	if err != nil || catalog.Source != "config" || !catalog.AllowCustom || len(catalog.Models) != 2 ||
+		catalog.Models[0].ID != "primary" || !catalog.Models[0].IsDefault || catalog.Models[1].ID != "secondary" {
+		t.Fatalf("configured catalog = %+v, err = %v", catalog, err)
+	}
+}
+
 func TestClaudeCatalogDefaultUsesResolvedSettingsEnvironment(t *testing.T) {
 	request := claudeRequest(t)
 	configDir := t.TempDir()

@@ -417,6 +417,48 @@ printf '%s\n' '{"loggedIn":true,"apiProvider":"gateway"}'
 	}
 }
 
+func TestGatewayHelperDoesNotProbeStoredLogin(t *testing.T) {
+	dataDir := withCloudToken(t)
+	t.Setenv("CLAUDE_CODE_USE_FOUNDRY", "")
+	InvalidateAuthCache()
+	t.Cleanup(InvalidateAuthCache)
+	server := withStubValidator(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "explicit-fixture" {
+			t.Error("gateway received an unrelated login")
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	dir := os.Getenv("CLAUDE_CONFIG_DIR")
+	settings := `{"apiKeyHelper":"must-not-run","env":{"ANTHROPIC_BASE_URL":"` + server.URL + `","ANTHROPIC_API_KEY":"","ANTHROPIC_AUTH_TOKEN":""}}`
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plugin := &Plugin{resolvedBinary: "/fixture/claude"}
+	ctx := context.Background()
+	if env := plugin.RuntimeCredentialEnv(dataDir, nil); env["CLAUDE_CODE_OAUTH_TOKEN"] != "" {
+		t.Fatal("cloud login shadowed the helper")
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(`{"accessToken":"stored-fixture"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, _, steps, err := plugin.AuthStatusForRuntime(ctx, dataDir)
+	if err != nil || status != ports.AgentAuthStatusConfigured || len(steps) != 1 || steps[0].Source != "apiKeyHelper" {
+		t.Fatalf("gateway readiness = %q, steps = %v, err = %v", status, steps, err)
+	}
+	if status, err := plugin.ValidateLaunchAuth(ctx, t.TempDir(), nil); err != nil || status != ports.AgentAuthStatusConfigured {
+		t.Fatalf("launch readiness = %q, err = %v", status, err)
+	}
+	if models, err := ProviderModels(ctx, "/fixture/claude", t.TempDir(), nil); err == nil || len(models) != 0 || errors.Is(err, ports.ErrAgentModelDiscoveryCredentialRejected) {
+		t.Fatalf("unexpected provider listing for helper: %v, %v", models, err)
+	}
+	if status, err := plugin.ValidateLaunchAuth(ctx, t.TempDir(), map[string]string{"ANTHROPIC_API_KEY": "explicit-fixture"}); err != nil || status != ports.AgentAuthStatusUnauthorized {
+		t.Fatalf("explicit key rejection = %q, err = %v", status, err)
+	}
+}
+
 func TestUserGatewaySettingsOverrideSignedOutFirstPartyAuth(t *testing.T) {
 	for _, status := range []int{http.StatusOK, http.StatusNotFound} {
 		t.Run(http.StatusText(status), func(t *testing.T) {

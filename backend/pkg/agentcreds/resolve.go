@@ -57,6 +57,7 @@ type ResolveOptions struct {
 	// workspace from inheriting a subscription token from the user's keychain or
 	// credentials file. Explicit launch credentials remain eligible.
 	DisableStoredCredentials bool
+	GatewayHelper            bool
 }
 
 // WithClaudeSettings applies the shared settings resolver to the launch context.
@@ -74,7 +75,8 @@ func (o ResolveOptions) WithClaudeSettings(ctx context.Context) ResolveOptions {
 		merged[key] = value
 	}
 	o.CommandEnv = merged
-	if settings.WorkspaceProviderRouting {
+	o.GatewayHelper = settings.GatewayHelper
+	if settings.WorkspaceProviderRouting || o.GatewayHelper {
 		o.DisableStoredCredentials = true
 	}
 	o.Env = func(key string) string {
@@ -161,12 +163,7 @@ func ResolveLocal(ctx context.Context, provider Provider, opts ResolveOptions) (
 	}
 }
 
-// firstPartySources is the precedence ladder, highest first. apiKeyHelper is
-// deliberately absent: honoring it means executing a command named in a
-// settings file, which Claude Code itself gates behind workspace trust. AO
-// will not turn a credential check into a path for running arbitrary commands
-// out of a repository, so a helper-sourced credential resolves to nothing here
-// and the verdict stays Unknown.
+// Only Claude Code may execute apiKeyHelper; AO never resolves it to a credential.
 var firstPartySources = []struct {
 	env  string
 	kind Kind
