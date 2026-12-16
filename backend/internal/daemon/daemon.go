@@ -88,6 +88,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/cloudsuggest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/computeruse"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/connectors"
+	cuesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/cue"
 	devimportsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/devimport"
 	fsbrowsersvc "github.com/aoagents/agent-orchestrator/backend/internal/service/fsbrowser"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubpat"
@@ -1634,6 +1635,7 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
 		PaneTerminals:      shellTermSvc,
 		Bots:               botDeletes,
 		BotFolders:         botSvc,
+		Cues:               cuesvc.New(cuesvc.Deps{Store: store, Sessions: sessionSvc, Terminals: shellTermSvc}),
 		RepoSetup:          reposetup.New(reposetup.Deps{}),
 		Connectors:         connectorSvc,
 		AgentAuth:          agentAuthSvc,

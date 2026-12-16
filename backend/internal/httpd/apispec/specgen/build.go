@@ -807,6 +807,14 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ControllersShellTerminalEnvelope":                 "ShellTerminalEnvelope",
 	"ControllersOpenCodexAccountLoginTerminalResponse": "OpenCodexAccountLoginTerminalResponse",
 	"ControllersCodexAccountLoginTerminalResponse":     "CodexAccountLoginTerminalResponse",
+	"ControllersCueIDParam":                            "CueIDParam",
+	"ControllersCueProjectIDParam":                     "CueProjectIDParam",
+	"ControllersCueDefinitionRequest":                  "CueDefinitionRequest",
+	"ControllersCueResponse":                           "CueResponse",
+	"ControllersListCuesResponse":                      "ListCuesResponse",
+	"ControllersInvokeCueRequest":                      "InvokeCueRequest",
+	"ControllersInvokeCueResponse":                     "InvokeCueResponse",
+	"ControllersCueEnvelope":                           "CueEnvelope",
 	"ControllersAccessGrantResponse":                   "AccessGrantResponse",
 	"ControllersWhoamiResponse":                        "WhoamiResponse",
 	"ControllersAccessActionResponse":                  "AccessActionResponse",
@@ -1160,6 +1168,7 @@ func operations() []operation {
 	ops = append(ops, paneOperations()...)
 	ops = append(ops, cloudSuggestionOperations()...)
 	ops = append(ops, shellTerminalOperations()...)
+	ops = append(ops, cueOperations()...)
 	ops = append(ops, botOperations()...)
 	ops = append(ops, botFolderOperations()...)
 	ops = append(ops, repoSetupOperations()...)
@@ -3197,6 +3206,52 @@ func shellTerminalOperations() []operation {
 				{http.StatusInternalServerError, envelope.APIError{}},
 				{http.StatusNotImplemented, envelope.APIError{}},
 			},
+		},
+	}
+}
+
+func cueOperations() []operation {
+	responses := func(status int, body any, extra ...int) []respUnit {
+		out := make([]respUnit, 0, len(extra)+4)
+		out = append(out, respUnit{status, body}, respUnit{http.StatusBadRequest, envelope.APIError{}})
+		for _, code := range extra {
+			out = append(out, respUnit{code, envelope.APIError{}})
+		}
+		return append(out, respUnit{http.StatusInternalServerError, envelope.APIError{}}, respUnit{http.StatusNotImplemented, envelope.APIError{}})
+	}
+	project := []any{controllers.CueProjectIDParam{}}
+	one := []any{controllers.CueIDParam{}}
+	return []operation{
+		{
+			method: http.MethodGet, path: "/api/v1/projects/{projectId}/cues", id: "listProjectCues", tag: "cues",
+			summary: "List a project's cues in name order", pathParams: project,
+			resps: responses(http.StatusOK, controllers.ListCuesResponse{}),
+		},
+		{
+			method: http.MethodPost, path: "/api/v1/projects/{projectId}/cues", id: "createCue", tag: "cues",
+			summary: "Create a cue for a project", pathParams: project, reqBody: controllers.CueDefinitionRequest{},
+			resps: responses(http.StatusCreated, controllers.CueEnvelope{}, http.StatusRequestEntityTooLarge, http.StatusNotFound, http.StatusConflict),
+		},
+		{
+			method: http.MethodGet, path: "/api/v1/cues/{cueId}", id: "getCue", tag: "cues",
+			summary: "Get a cue", pathParams: one,
+			resps: responses(http.StatusOK, controllers.CueEnvelope{}, http.StatusNotFound),
+		},
+		{
+			method: http.MethodPatch, path: "/api/v1/cues/{cueId}", id: "updateCue", tag: "cues",
+			summary: "Replace a cue's definition", pathParams: one, reqBody: controllers.CueDefinitionRequest{},
+			resps: responses(http.StatusOK, controllers.CueEnvelope{}, http.StatusRequestEntityTooLarge, http.StatusNotFound, http.StatusConflict),
+		},
+		{
+			method: http.MethodDelete, path: "/api/v1/cues/{cueId}", id: "deleteCue", tag: "cues",
+			summary: "Delete a cue", pathParams: one,
+			resps: responses(http.StatusNoContent, nil, http.StatusNotFound),
+		},
+		{
+			method: http.MethodPost, path: "/api/v1/cues/{cueId}/invoke", id: "invokeCue", tag: "cues",
+			summary:    "Dispatch an agent cue to a session or send a command cue to a scoped shell terminal",
+			pathParams: one, reqBody: controllers.InvokeCueRequest{}, optionalReqBody: true,
+			resps: responses(http.StatusOK, controllers.InvokeCueResponse{}, http.StatusForbidden, http.StatusRequestEntityTooLarge, http.StatusNotFound, http.StatusConflict),
 		},
 	}
 }

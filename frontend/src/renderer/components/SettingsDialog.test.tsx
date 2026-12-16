@@ -6,6 +6,7 @@ import { useUiStore } from "../stores/ui-store";
 import { appShortcutBus } from "../test/app-shortcut-bus";
 import type { ProjectSettingsSaveState } from "./ProjectSettingsForm";
 import { SettingsDialog } from "./SettingsPageTestHarness";
+import { Button } from "./ui/button";
 import { globalSettingsItemsFor, teamsPageFor, type TeamsPage, visibleGlobalSettings } from "./settings/settingsCatalog";
 import { CloudCpError } from "../lib/cloud-cp";
 
@@ -94,6 +95,12 @@ vi.mock("../hooks/useWorkspaceQuery", () => ({
 		queryKey: ["workspaces"],
 		queryFn: () => Promise.resolve(localWorkspacesState.ids.map((id: string) => ({ id }))),
 	},
+}));
+
+vi.mock("./CuesDialog", () => ({
+	CuesSettings: ({ projectId, onBusyChange }: { projectId: string; onBusyChange?: (busy: boolean) => void }) => (
+		<div data-testid="project-cues-settings">{projectId}<Button onClick={() => onBusyChange?.(true)} type="button">Make cues busy</Button></div>
+	),
 }));
 
 // Project settings › Sharing shows the whole project's sharing panel on the
@@ -357,6 +364,33 @@ describe("SettingsDialog", () => {
 		expect(await screen.findByRole("alert")).toHaveTextContent("Display name must be 100 characters or fewer");
 	});
 
+	it("keeps cue management in project settings without the project save action", async () => {
+		localWorkspacesState.ids = ["proj-1"];
+		useUiStore.getState().openProjectSettings("proj-1");
+		renderSettingsDialog();
+
+		const cuesSection = await screen.findByRole("button", { name: "Cues" });
+		expect(cuesSection.querySelector(".icon-play")).not.toBeNull();
+		await userEvent.click(cuesSection);
+
+		expect(screen.getByTestId("project-cues-settings")).toHaveTextContent("proj-1");
+		expect(cuesSection).toHaveAttribute("data-active", "true");
+		expect(screen.queryByRole("button", { name: "Save changes" })).not.toBeInTheDocument();
+		await userEvent.click(screen.getByRole("button", { name: "Make cues busy" }));
+		expect(screen.getByRole("button", { name: "General" })).toBeDisabled();
+		fireEvent.keyDown(document, { key: "Escape" });
+		expect(useUiStore.getState().settingsModal).not.toBeNull();
+	});
+
+	it("opens project settings on the cues page when the caller asks for it", async () => {
+		localWorkspacesState.ids = ["proj-1"];
+		useUiStore.getState().openProjectSettings("proj-1", { section: "cues" });
+		renderSettingsDialog();
+
+		expect(await screen.findByTestId("project-cues-settings")).toHaveTextContent("proj-1");
+		expect(screen.getByRole("button", { name: "Cues" })).toHaveAttribute("data-active", "true");
+	});
+
 	it("loads a cloud project's settings from the control plane, not the local daemon", async () => {
 		cloudProjectsState.data = [{ id: "cloud-1", orgId: "org-1", displayName: "ao-landing" }];
 		useUiStore.getState().openProjectSettings("cloud-1");
@@ -366,6 +400,7 @@ describe("SettingsDialog", () => {
 		expect(await screen.findByTestId("cloud-project-settings")).toHaveTextContent("org-1");
 		expect(screen.getByRole("button", { name: "General" })).toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Agents" })).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Cues" })).not.toBeInTheDocument();
 		// Scripts and environment are project settings on Cloud projects too.
 		for (const section of ["Scripts", "Environment"]) {
 			expect(screen.getByRole("button", { name: section })).toBeInTheDocument();
@@ -463,6 +498,7 @@ describe("SettingsDialog", () => {
 		expect(screen.queryByRole("button", { name: "Instructions" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "Scripts" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: "Environment" })).not.toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Cues" })).not.toBeInTheDocument();
 		useUiStore.setState({ developerMode: false, projectInstructions: false });
 	});
 

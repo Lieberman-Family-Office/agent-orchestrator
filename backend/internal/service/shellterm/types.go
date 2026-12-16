@@ -108,3 +108,17 @@ type OpenCommandTerminalInput struct {
 	// harnesses whose input is harmless at any point after startup.
 	SendInitialInputOnReadyTimeout bool
 }
+
+type RunCueCommandInput struct {
+	ProjectID domain.ProjectID
+	SessionID domain.SessionID
+	Shell     string
+	Command   string
+}
+
+type CueCommandSessionTarget struct {
+	ProjectID     domain.ProjectID
+	WorkspacePath string
+	Activity      domain.ActivityState
+	IsTerminated  bool
+}

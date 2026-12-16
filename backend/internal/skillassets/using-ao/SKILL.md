@@ -22,6 +22,7 @@ trigger: "Using the `ao` CLI, setting up Orchestrator for a user, importing exis
 | `pr` (worker guide) | Open, continue, or review a PR/MR from a worker session: branch names, claiming, checkout, review-only rules | Before any PR/MR work in a worker | [commands/pr.md](commands/pr.md) |
 | `project` | Register, inspect, configure, or remove projects | Setting up or managing repos Orchestrator knows about | [commands/project.md](commands/project.md) |
 | `automation` | Manage durable recurring session automations | Creating, editing, disabling, deleting, and inspecting scheduled runs | [commands/automation.md](commands/automation.md) |
+| `cue` | List or create Cues in a local project only | Saving a reusable agent instruction or exact shell command at the user's request | `ao cue list --json` / `ao cue create --help` |
 | `connector` | Add an MCP server once for every agent session, sign in, test, import | The user asks to add, check or remove a connector, or a connector tool answers that it needs sign-in | [commands/connector.md](commands/connector.md) |
 | `whoami`, `actions`, `call` | Show who the daemon takes you to be and your grant, list the action catalog, and run one catalog action | Checking what you may do, or running an action that has no command of its own | [commands/access.md](commands/access.md) |
 | `token` | Make and revoke tokens that hold an agent outside the app to a grant | Only when the user asks for a token for another agent or bot | [commands/access.md](commands/access.md) |

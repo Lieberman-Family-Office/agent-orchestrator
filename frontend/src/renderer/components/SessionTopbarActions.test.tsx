@@ -266,7 +266,8 @@ beforeEach(() => {
 
 describe("optimistic orchestrator topbar", () => {
 	it("uses the actual orchestrator actions before a session exists", () => {
-		useWorkspaceQueryMock.mockReturnValue({ data: [], isError: false, isLoading: false, isSuccess: true });
+		paramsMock.projectId = "proj-1";
+		useWorkspaceQueryMock.mockReturnValue({ data: [{ id: "proj-1", kind: "single_repo", sessions: [] }], isError: false, isLoading: false, isSuccess: true });
 		render(
 			<QueryClientProvider client={new QueryClient()}>
 				<TooltipProvider><SessionTopbarActions startingOrchestrator /></TooltipProvider>
@@ -275,12 +276,11 @@ describe("optimistic orchestrator topbar", () => {
 		expect(screen.getByRole("button", { name: "New task" })).toBeDisabled();
 		expect(screen.getByRole("button", { name: "Board" })).toBeDisabled();
 		expect(screen.queryByRole("button", { name: "Notifications" })).not.toBeInTheDocument();
-		// Open-in-editor lives in session menus and Cues are removed.
 		expect(screen.queryByRole("button", { name: "Choose editor", hidden: true })).not.toBeInTheDocument();
-		expect(screen.queryByRole("button", { name: "Run a cue" })).not.toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "Run a cue" })).toBeDisabled();
 	});
 
-	it("reserves no editor slot on a remote host, where the session has none", () => {
+	it("reserves no editor or cue slot on a remote host, where the session has none", () => {
 		useWorkspaceQueryMock.mockReturnValue({ data: [], isError: false, isLoading: false, isSuccess: true });
 		render(
 			<QueryClientProvider client={new QueryClient()}>
@@ -288,10 +288,26 @@ describe("optimistic orchestrator topbar", () => {
 			</QueryClientProvider>,
 		);
 		expect(screen.queryByRole("button", { name: "Choose editor", hidden: true })).not.toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Run a cue" })).not.toBeInTheDocument();
 	});
 });
 
 describe("SessionTopbarActions embedded actions", () => {
+	it.each(["worker", "orchestrator"] as const)("offers cues in a local %s session", (kind) => {
+		renderTopbar(sessionWith({ kind }));
+		expect(screen.getByRole("button", { name: "Run a cue" })).toBeEnabled();
+	});
+
+	it.each(["exited", "blocked"] as const)("disables cues for %s workers", (state) => {
+		renderTopbar(sessionWith({ activity: { state, lastActivityAt: "2026-09-25T00:00:00Z" } }));
+		expect(screen.getByRole("button", { name: "Run a cue" })).toBeDisabled();
+	});
+
+	it.each([CLOUD_PROJECT_KIND, STANDALONE_PROJECT_KIND] as const)("hides cues in %s projects", (kind) => {
+		renderTopbarSessions([worker], worker.id, undefined, kind);
+		expect(screen.queryByRole("button", { name: "Run a cue" })).not.toBeInTheDocument();
+	});
+
 	// The branch belongs to detail surfaces, not the top bar: an orchestrator's
 	// actions stay intact (#3874, regressed by the badge #4252 added beside these actions).
 	it("keeps the worktree branch out of the orchestrator actions", () => {
@@ -306,6 +322,7 @@ describe("SessionTopbarActions embedded actions", () => {
 	// someone the project was shared with asked for leads the session actions.
 	it("tags a shared cloud session with its requester", () => {
 		const { container, unmount } = renderTopbar(sessionWith({ cloud: { orgId: "org", requestedBy: { userId: "u1", name: "Vaanya" } } }));
+		expect(screen.queryByRole("button", { name: "Run a cue" })).not.toBeInTheDocument();
 		const tag = container.querySelector("[data-session-owner-tag]");
 		expect(tag).not.toBeNull();
 		expect(screen.getByTestId("workspace-topbar-actions").firstElementChild).toBe(tag);
@@ -402,6 +419,7 @@ describe("SessionTopbarActions embedded actions", () => {
 	it("uses the same embedded actions for a remote session, routed to its host", async () => {
 		paramsMock.hostId = "box-a";
 		const view = renderTopbarSessions([{ ...worker, hostId: "box-a" }, { ...orchestrator, hostId: "box-a" }], worker.id);
+		expect(screen.queryByRole("button", { name: "Run a cue" })).not.toBeInTheDocument();
 		expect(screen.queryByRole("button", { name: /open in.*editor/i })).not.toBeInTheDocument();
 		await userEvent.click(screen.getByRole("button", { name: "Open orchestrator" }));
 		expect(navigateMock).toHaveBeenCalledWith({ to: "/host/$hostId/project/$projectId/session/$sessionId", params: { hostId: "box-a", projectId: "proj-1", sessionId: "orch-1" } });

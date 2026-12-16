@@ -134,6 +134,9 @@ var catalog = []Action{
 	onProject("project.repo.remove", LevelManage, http.MethodDelete, "/repos/{name}"),
 	onProject("project.remove", LevelManage, http.MethodDelete, ""),
 
+	{ID: "cue.list", Level: LevelRead, Method: http.MethodGet, Path: "/api/v1/projects/{projectId}/cues", Project: ProjectParam, Key: "projectId"},
+	{ID: "cue.create", Level: LevelManage, Method: http.MethodPost, Path: "/api/v1/projects/{projectId}/cues", Project: ProjectParam, Key: "projectId"},
+
 	everyProject("pr.merge", LevelOperate, http.MethodPost, "/api/v1/prs/{id}/merge"),
 	everyProject("pr.resolve-comments", LevelOperate, http.MethodPost, "/api/v1/prs/{id}/resolve-comments"),
 

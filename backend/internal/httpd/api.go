@@ -85,6 +85,7 @@ type APIDeps struct {
 	SessionImport  controllers.SessionImportService
 	Directories    controllers.DirectoryBrowserService
 	ShellTerminals controllers.ShellTerminalService
+	Cues           controllers.CueService
 	Bots           controllers.BotService
 	BotFolders     controllers.BotFolderService
 	RepoSetup      controllers.RepoSetupService
@@ -231,6 +232,7 @@ type API struct {
 	sessionMoves  *controllers.SessionMovesController
 	fs            *controllers.FSController
 	shellTerms    *controllers.ShellTerminalsController
+	cues          *controllers.CuesController
 	bots          *controllers.BotsController
 	botFolders    *controllers.BotFoldersController
 	repoSetup     *controllers.RepoSetupController
@@ -323,6 +325,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 		sessionMoves:  &controllers.SessionMovesController{Svc: deps.SessionMoves, HostID: deps.HostID},
 		fs:            &controllers.FSController{Svc: deps.Directories},
 		shellTerms:    &controllers.ShellTerminalsController{Svc: deps.ShellTerminals},
+		cues:          &controllers.CuesController{Svc: deps.Cues},
 		bots:          &controllers.BotsController{Svc: deps.Bots},
 		botFolders:    &controllers.BotFoldersController{Svc: deps.BotFolders},
 		repoSetup:     &controllers.RepoSetupController{Svc: deps.RepoSetup},
@@ -554,6 +557,7 @@ func (a *API) Register(root chi.Router) {
 			a.sessionMoves.Register(r)
 			a.fs.Register(r)
 			a.shellTerms.Register(r)
+			a.cues.Register(r)
 			a.bots.Register(r)
 			a.botFolders.Register(r)
 			a.repoSetup.Register(r)

@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestMigrateRemovesCueDescriptionsAndPreservesDefinitions(t *testing.T) {
+func TestMigrateRestoresEmptyCueTableAfterRemoval(t *testing.T) {
 	db := openMigratedDatabaseCopy(t, 173)
 	_, err := db.Exec(`
 INSERT INTO projects (id, path, repo_origin_url, display_name, registered_at, config, kind)
@@ -25,9 +25,17 @@ VALUES ('command', 'scratch', 'Check status', 'Old description', 'command', '  g
 			t.Fatal(err)
 		}
 	}
-	var tableCount int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cues'`).Scan(&tableCount); err != nil || tableCount != 0 {
-		t.Fatalf("cues table count=%d err=%v, want 0 after remove_cues migration", tableCount, err)
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM cues`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("restored cues count=%d err=%v, want empty table", count, err)
+	}
+	mustExec(t, db, `INSERT INTO cues (id, project_id, name, type, prompt, created_at, updated_at)
+VALUES ('saved', 'scratch', 'Review', 'agent', 'Review changes', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`)
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM cues WHERE id = 'saved' AND prompt = 'Review changes'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("saved cue after reopen: count=%d err=%v", count, err)
 	}
 }
 
@@ -106,8 +114,8 @@ func assertPreviewCueMigration(t *testing.T, db *sql.DB) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cues'`).Scan(&cuesTable); err != nil {
 		t.Fatalf("check cues table: %v", err)
 	}
-	if cuesTable != 0 {
-		t.Fatalf("cues table count = %d, want 0 after remove_cues migration", cuesTable)
+	if cuesTable != 1 {
+		t.Fatalf("cues table count = %d, want 1 after restore_local_cues migration", cuesTable)
 	}
 	var reviewerColumn int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('review') WHERE name = 'interface_mode'`).Scan(&reviewerColumn); err != nil {

@@ -98,6 +98,7 @@ var lanControlBlockedPrefixes = []string{
 	"/api/v1/dev",
 	"/api/v1/browser",
 	"/api/v1/desktop",
+	"/api/v1/cues",
 	"/api/v1/side-chats/launch",
 	"/api/v1/system/install",
 	"/api/v1/computer-use",
@@ -145,6 +146,11 @@ func isLANControlBlockedPath(path string) bool {
 	}
 	if strings.HasPrefix(path, "/api/v1/projects/") && strings.HasSuffix(trimmedPath, "/move") {
 		return true
+	}
+	if projectPath, ok := strings.CutPrefix(trimmedPath, "/api/v1/projects/"); ok {
+		if _, resource, _ := strings.Cut(projectPath, "/"); resource == "cues" {
+			return true
+		}
 	}
 	for _, prefix := range lanControlBlockedPrefixes {
 		trimmed := prefix

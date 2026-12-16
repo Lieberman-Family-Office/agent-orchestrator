@@ -1,7 +1,7 @@
 import { useTelemetrySurface } from "../lib/ui-usage-telemetry";
 import { settingsSurface, type UiSurface } from "../lib/ui-surfaces";
 import type { AppIcon } from "./icons";
-import { Bot, Box, FolderGit2, KeyRound, Loader2, MonitorCog, ScrollText, Share2, TriangleAlert, Wrench } from "@/components/app-icons";
+import { Bot, Box, FolderGit2, KeyRound, Loader2, MonitorCog, Play, ScrollText, Share2, TriangleAlert, Wrench } from "@/components/app-icons";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { aoBridge } from "../lib/bridge";
@@ -22,6 +22,8 @@ import { GlobalSettingsForm } from "./GlobalSettingsForm";
 import { ProjectSettingsForm, type ProjectSettingsSaveState, type ProjectSettingsSection as ProjectFormSection } from "./ProjectSettingsForm";
 import { CloudProjectScriptsSettings, ProjectScriptsSettings } from "./ProjectScriptsSettings";
 import { ProjectInstructionsSettings } from "./ProjectInstructionsSettings";
+import { CuesSettings } from "./CuesDialog";
+import { STANDALONE_WORKSPACE_ID } from "../types/workspace";
 import { CloudProjectInstructionsSettings, CloudProjectRepositoriesSettings } from "./CloudProjectLayoutSettings";
 import { CloudProjectSharingSettings } from "./CloudProjectSharingSettings";
 import { cloudProjectSettingsQueryKey } from "./CloudProjectSettingsForm";
@@ -139,6 +141,7 @@ function useSettingsLayer(settingsModal: SettingsModal | null, defaultHarnessVie
 		enabled: localProjectScope,
 		select: (workspaces) => workspaces.some((workspace) => workspace.id === projectId),
 	}).data === true;
+	const supportsLocalCues = localProjectScope && knownLocal && !cloudProject && projectId !== STANDALONE_WORKSPACE_ID;
 	const cloudProjectsPending = localProjectScope && !knownLocal && cloudProjects.isLoading;
 	const cloudLookupFailed = localProjectScope && !cloudProject && !knownLocal && cloudProjects.isError;
 
@@ -172,6 +175,7 @@ function useSettingsLayer(settingsModal: SettingsModal | null, defaultHarnessVie
 	const projectHistory = useSectionHistory<ProjectSettingsSection>("general");
 	const [pendingProjectSection, setPendingProjectSection] = useState<{ navigate: () => void } | null>(null);
 	const [projectSaveState, setProjectSaveState] = useState<ProjectSettingsSaveState>(initialProjectSaveState);
+	const [cueBusy, setCueBusy] = useState(false);
 	const keepDirtyInstructions = !remoteHostId && projectHistory.current === "instructions" &&
 		(projectSaveState.dirty === true || projectSaveState.requestPending === true || projectSaveState.phase === "saving");
 	const canShowInstructions = isCloudProjectSettings || (!remoteHostId && localProjectInstructions) || keepDirtyInstructions;
@@ -202,6 +206,7 @@ function useSettingsLayer(settingsModal: SettingsModal | null, defaultHarnessVie
 	}
 	if (!remoteHostId) projectSections.push({ id: "scripts", label: t("settings.project.scripts"), icon: Wrench });
 	if (!remoteHostId) projectSections.push({ id: "environment", label: t("settings.project.environment"), icon: KeyRound });
+	if (supportsLocalCues) projectSections.push({ id: "cues", label: t("cues.title"), icon: Play });
 	// Sharing the whole project, as a session's Share does: only the project's
 	// own organization shares it, and only once WorkOS enables sharing for it.
 	const canShareProject = isCloudProjectSettings && cloudOrgId === offering.org?.id && offering.features?.includes(SHARE_FEATURE) === true;
@@ -227,7 +232,7 @@ function useSettingsLayer(settingsModal: SettingsModal | null, defaultHarnessVie
 		: globalSettingsItem(activeSection, { cloudEnabled, developerMode, diagnostics, customCoder, byoCompute, selfServeBilling, signedOut, teams, notifications, apiKeys }).label(t);
 
 	const closeSettingsDialog = () => {
-		if (!settingsModal) return;
+		if (!settingsModal || cueBusy) return;
 		if (isProjectSettings) {
 			if (closeWhenSavedRef.current) return;
 			if (projectSaveState.requestPending) {
@@ -285,6 +290,7 @@ function useSettingsLayer(settingsModal: SettingsModal | null, defaultHarnessVie
 			projectHistory.reset(settingsModal.section ?? "general");
 			setPendingProjectSection(null);
 			setProjectSaveState(initialProjectSaveState());
+			setCueBusy(false);
 		}
 	}, [settingsModal, projectHistory.reset]);
 
@@ -357,9 +363,9 @@ function useSettingsLayer(settingsModal: SettingsModal | null, defaultHarnessVie
 		setFocusRequest(hit.focus ? { section: hit.section, label: hit.focus } : null);
 	};
 	const navItems: SettingsNavEntry[] = isProjectSettings
-		? projectSections.map(({ id, label, icon }) => ({ id, label, icon, active: activeProjectSection === id, onSelect: () => selectProjectSection(id) }))
+		? projectSections.map(({ id, label, icon }) => ({ id, label, icon, active: activeProjectSection === id, disabled: cueBusy, onSelect: () => selectProjectSection(id) }))
 		: globalSections.map(({ id, label, icon }) => ({ id, label: label(t), icon, active: activeSection === id, onSelect: () => selectGlobalSection(id) }));
-	const navigationBlocked = isProjectSettings && (projectSaveState.requestPending === true || (projectSaveState.phase === "pending" && !projectSaveState.unsaveable) || projectSaveState.phase === "saving");
+	const navigationBlocked = isProjectSettings && (cueBusy || projectSaveState.requestPending === true || (projectSaveState.phase === "pending" && !projectSaveState.unsaveable) || projectSaveState.phase === "saving");
 	const history = isProjectSettings ? projectHistory : globalHistory;
 	const navigation: SwipeNavigationActions = {
 		canGoBack: !navigationBlocked,
@@ -376,7 +382,7 @@ function useSettingsLayer(settingsModal: SettingsModal | null, defaultHarnessVie
 			else if (!isProjectSettings) { globalHistory.forward(); setFocusAgentId(undefined); }
 		},
 	};
-	const showSaveStatus = isProjectSettings && activeProjectSection !== "sharing" && activeProjectSection !== "sandbox" &&
+	const showSaveStatus = isProjectSettings && activeProjectSection !== "cues" && activeProjectSection !== "sharing" && activeProjectSection !== "sandbox" &&
 		(projectSaveState.phase === "failed" ||
 			(projectSaveState.phase === "pending" && !projectSaveState.unsaveable) ||
 			projectSaveState.phase === "saving" ||
@@ -397,6 +403,7 @@ function useSettingsLayer(settingsModal: SettingsModal | null, defaultHarnessVie
 		focusRequest,
 		showSaveStatus,
 		projectSaveState,
+		cueBusy,
 		activeProjectSection,
 		remoteHostId,
 		close: closeSettingsDialog,
@@ -425,6 +432,9 @@ function useSettingsLayer(settingsModal: SettingsModal | null, defaultHarnessVie
 				return isCloudProjectSettings && cloudOrgId !== undefined
 					? <CloudProjectInstructionsSettings projectId={displaySettings.projectId} cloudOrgId={cloudOrgId} onSaveState={setProjectSaveState} />
 					: <ProjectInstructionsSettings projectId={displaySettings.projectId} onSaveState={setProjectSaveState} />;
+			}
+			if (supportsLocalCues && activeProjectSection === "cues") {
+				return <CuesSettings projectId={projectId} onBusyChange={setCueBusy} />;
 			}
 			if (displaySettings?.scope === "project" && !remoteHostId && activeProjectSection === "scripts") {
 				return isCloudProjectSettings && cloudOrgId !== undefined
@@ -821,7 +831,7 @@ function ProjectSettingsModal({ layer, covered }: { layer: SettingsLayerState; c
 						<DialogHeader className={cn(settingsDialogHeaderClass, "flex h-auto shrink-0 flex-row items-center justify-between border-b-0 py-3 pl-(--size-modal-padding) pr-3")}>
 							<DialogTitle className="settings-dialog-title">{layer.title}{layer.remoteHostId && <span className="ml-2 text-xs font-normal text-muted-foreground">· {labelForHost(layer.remoteHostId) ?? layer.remoteHostId}</span>}</DialogTitle>
 							<DialogDescription className="sr-only">{layer.asOrchestrator ? t("settings.orchestrator.dialogDescription") : t("settings.project.dialogDescription")}</DialogDescription>
-							<CloseButton aria-label={t("settings.close")} onClick={layer.close} />
+							<CloseButton aria-label={t("settings.close")} disabled={layer.cueBusy} onClick={layer.close} />
 						</DialogHeader>
 						<div aria-busy={!layer.isBodyReady} className={cn(settingsDialogBodyClass, "settings-dialog-body flex-1 px-(--size-modal-padding) pt-0")}>
 							<div className="flex min-h-0 flex-1 flex-col" ref={(node) => { if (node && bodyHost.parentElement !== node) node.appendChild(bodyHost); }} />

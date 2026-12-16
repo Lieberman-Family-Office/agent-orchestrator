@@ -10,6 +10,7 @@ for (const mode of ["light", "dark"]) {
 			Object.defineProperty(navigator, "userAgentData", { get: () => ({ platform: "macOS" }), configurable: true });
 			localStorage.setItem("ao.theme", theme);
 		}, mode);
+		await page.route("**/api/v1/projects/ao-demo/cues", (route) => route.fulfill({ json: { cues: [] } }));
 		await page.goto("/#/projects/ao-demo/sessions/demo-working");
 		await expect(page.locator(".workspace-topbar-actions").first()).toBeVisible({ timeout: 20_000 });
 		await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, mode);
@@ -29,7 +30,11 @@ for (const mode of ["light", "dark"]) {
 		}
 		await expect(button).not.toHaveCSS("transition-property", /gap/);
 		await expect(button).not.toHaveCSS("transition-property", /padding-inline/);
-		await expect(actions.getByRole("button", { name: "Run a cue", exact: true })).toHaveCount(0);
+		const run = actions.getByRole("button", { name: "Run a cue", exact: true });
+		await run.hover();
+		await expect(page.getByRole("menuitem", { name: "New cue" })).toBeVisible();
+		await page.keyboard.press("Escape");
+		await expect(page.getByRole("menu")).not.toBeVisible();
 		await button.hover();
 		const expectedHover = await button.evaluate((element) => {
 			const reference = document.createElement("span");
