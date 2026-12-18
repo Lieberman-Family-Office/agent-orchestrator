@@ -189,6 +189,7 @@ type Store interface {
 	ReleaseInputAnswer(ctx context.Context, conversationID string, session domain.SessionID, reviewID, generation, branchID, activityID, answerJSON string, now time.Time) (bool, error)
 	DismissDetachedQuestion(ctx context.Context, conversationID string, session domain.SessionID, reviewID, generation, branchID string, activity domain.ConversationActivity, now time.Time) (bool, error)
 	DetachQuestion(ctx context.Context, conversationID, requestID string, now time.Time) (bool, error)
+	RecordSessionEngaged(ctx context.Context, id domain.SessionID, at time.Time) error
 	HasPendingConversationInteractions(ctx context.Context, conversationID string) (bool, error)
 	FailPendingApprovals(ctx context.Context, conversationID string, now time.Time) error
 	FailPendingInputs(ctx context.Context, conversationID string, now time.Time) error
@@ -294,10 +295,8 @@ type Controller struct {
 	forkCancel context.CancelFunc
 	forkDone   chan struct{}
 	interrupts int
-	// configMu serializes live provider setting changes. Each response replaces
-	// the complete option catalog and updates durable next-turn settings, so
-	// concurrent writes could otherwise persist an older catalog last.
-	configMu sync.Mutex
+	// Each settings write replaces the full catalog and the settings for the next turn.
+	settingsGate controllerGate
 	// interruptSendMu joins duplicate cancellation attempts without blocking provider projection.
 	interruptSendMu sync.Mutex
 	inputMu         sync.Mutex
@@ -507,6 +506,7 @@ func newController(
 	reader SnapshotReader,
 ) *Controller {
 	c := &Controller{
+		settingsGate:           make(controllerGate, 1),
 		sessionID:              sessionID,
 		reviewID:               reviewOwnerID(owner),
 		conversation:           conversation,
