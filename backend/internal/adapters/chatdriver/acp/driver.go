@@ -65,6 +65,7 @@ type LaunchConfig struct {
 	ProviderScopeID string
 	// PromptSuggestions: see ports.ChatStartConfig.PromptSuggestions.
 	PromptSuggestions bool
+	RequireHistory    bool
 	// ProviderConversationID carries the stored native conversation on resume so
 	// a binding can migrate provider-side history into a fresh process home.
 	// Empty on first start.
@@ -834,6 +835,7 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
 		ProviderConversationID: cfg.ProviderConversationID,
 		SkillSessionID:         ports.SkillsOf(cfg.SessionID, cfg.SkillSessionID),
 		PromptSuggestions:      cfg.PromptSuggestions,
+		RequireHistory:         cfg.RequireHistory,
 	}
 	if err := d.checkReadOnly(launchCfg); err != nil {
 		return nil, errors.Errorf("%w: %w", ports.ErrChatResumeFailed, err)
@@ -1286,6 +1288,9 @@ func (d *Driver) initialize(
 	}
 	if d.cfg.AnnouncedSubagents != nil && d.cfg.AnnouncedSubagents.SessionUpdates {
 		conv.legacyWire.advertiseClientCapability(sessionSubagentCapabilityID, map[string]any{})
+	}
+	if d.cfg.Harness == domain.HarnessClaudeCode {
+		conv.legacyWire.advertiseClientCapability("session", map[string]any{"compaction": map[string]any{}})
 	}
 	init, err := conv.conn.Initialize(initCtx, acpsdk.InitializeRequest{
 		Meta: map[string]any{

@@ -101,6 +101,7 @@ const RESUME_ON_PICKED_AGENT_PROMPT = "The previous agent hit its usage limit be
 export const SessionChatSurface = memo(function SessionChatSurface({
 	sideChatContainer,
 	onSideChatsChange,
+	connectorsContainer,
 	subagentContainer,
 	onRevealSubagents,
 	session,
@@ -183,6 +184,7 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 	hideComposer?: boolean;
 	/** The switch to the terminal view, for states without the tab strip and its menu, and its error. */
 	interfaceSwitch?: { control: ReactNode; errorNotice?: ReactNode };
+	connectorsContainer?: HTMLDivElement | null;
 	sideChatContainer?: HTMLDivElement | null;
 	/** Whether this session has any side chat, and whether one is being created, once its list has loaded. */
 	onSideChatsChange?: (state: SideChatsState) => void;
@@ -486,9 +488,10 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 	const ownSignIn = snapshot ? can(snapshot, "mcp_sign_in") : false;
 	const ownToggle = snapshot ? can(snapshot, "mcp_toggle") : false;
 	const connectorsOn = useUiStore((state) => state.developerMode);
+	const connectorsBlocked = Boolean(controllerTransitioning && !accountMoveQueues);
 	const connectorsMenu = useMemo(
-		() => connectorsOn ? <ChatConnectorsMenu sessionId={session.id} hostId={hostId} agentName={connectorAgent} servers={connectorServers} ownSignIn={ownSignIn} ownToggle={ownToggle} onSignedIn={offerConnectorRestart} /> : undefined,
-		[connectorAgent, connectorServers, connectorsOn, hostId, offerConnectorRestart, ownSignIn, ownToggle, session.id],
+		() => connectorsOn ? (fullscreenSurface: HTMLElement | null) => <ChatConnectorsMenu fullscreenSurface={fullscreenSurface} blocked={connectorsBlocked} quickDetailsContainer={fullscreenSurface ? null : connectorsContainer} sessionId={session.id} hostId={hostId} agentName={connectorAgent} servers={connectorServers} ownSignIn={ownSignIn} ownToggle={ownToggle} onSignedIn={offerConnectorRestart} /> : undefined,
+		[connectorAgent, connectorServers, connectorsBlocked, connectorsContainer, connectorsOn, hostId, offerConnectorRestart, ownSignIn, ownToggle, session.id],
 	);
 	const connectorDock = <ConnectorProposalDock sessionId={session.id} hostId={hostId} asked={connectorAsk.asked} waiting={connectorAsk.waiting} restart={connectorRestart} />;
 	// A failed turn (a usage limit, an outage) holds the queue: messages wait with nothing running.
@@ -1009,12 +1012,12 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 		);
 	}
 
-	const sendToSide: NonNullable<ChatWorkspaceProps["onInterruptSend"]> = async (text, attachments, clientMessageId, excerpts, fileReferences) => {
+	const sendToSide: NonNullable<ChatWorkspaceProps["onSend"]> = async (text, attachments, clientMessageId, excerpts, fileReferences, _displayText, _mentions, resetContext) => {
 		// Resolve AO-owned commands before choosing main-turn delivery mode.
 		if (startupHold && sideEnabled && /^\/btw(?:\s+|$)/i.test(text)) {
 			throw new AoError("CHAT_SIDE_NOT_READY", "Side chats aren't ready yet. Try /btw again in a moment.");
 		}
-		const btw = sideCreationEnabled ? /^\/btw(?:\s+|$)/i.exec(text) : null;
+		const btw = !resetContext && sideCreationEnabled ? /^\/btw(?:\s+|$)/i.exec(text) : null;
 		if (!btw) return;
 		if (fileReferences?.length) {
 			throw Object.assign(new Error("File annotations cannot be sent to side chats yet. Send in the main chat or remove the file annotations."), { code: "CHAT_FILE_REFERENCES_SIDE_UNSUPPORTED" });
@@ -1119,13 +1122,15 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 				} : undefined}
 				excerptsEnabled
 				fileReferencesEnabled={Boolean(renderSnapshot.supportsFileReferences)}
-				onSend={async (text, attachments, clientMessageId, excerpts, fileReferences) => {
-					const side = await sendToSide(text, attachments, clientMessageId, excerpts, fileReferences);
+				freshSessionEnabled
+				onSend={async (text, attachments, clientMessageId, excerpts, fileReferences, displayText, mentions, resetContext) => {
+					const side = await sendToSide(text, attachments, clientMessageId, excerpts, fileReferences, displayText, mentions, resetContext);
 					if (side === SENT_OUTSIDE_TRANSCRIPT) return side;
 					const viaClaude = (displayedSwitch?.harness ?? currentHarness) === "claude-code";
 					const message = {
 						text: viaClaude && (displayedSwitch ? displayedSwitch.ultracode : ultracode.on) ? withUltracode(text) : text,
 						attachments,
+						...(resetContext ? { resetContext: true } : {}),
 						clientMessageId,
 						fileReferences,
 						excerpts: excerpts?.map((excerpt) => ({

@@ -4550,6 +4550,7 @@ type CompactConversationResponse struct {
 
 // ConversationTurnResponse is one request and the work that followed it.
 type ConversationTurnResponse struct {
+	ResetContext bool `json:"resetContext,omitempty"`
 	// SwitchTo names the agent this queued turn is waiting for.
 	SwitchTo         string `json:"switchTo,omitempty"`
 	SnapshotCoverage string `json:"snapshotCoverage,omitempty" enum:"captured,unavailable,not_applicable,unknown"`
@@ -4853,7 +4854,7 @@ type ConversationSnapshotResponse struct {
 // ConversationBranchMaterializationResponse describes the fidelity of the
 // active branch's provider context without exposing provider-owned identifiers.
 type ConversationBranchMaterializationResponse struct {
-	Strategy        string `json:"strategy" enum:"native,approximate_context"`
+	Strategy        string `json:"strategy" enum:"native,approximate_context,context_reset"`
 	ReplayTruncated bool   `json:"replayTruncated"`
 }
 

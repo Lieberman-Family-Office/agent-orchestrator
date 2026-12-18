@@ -7216,7 +7216,7 @@ func TestACPFinishedCompactionSettlesWhenTheAgentWritesOn(t *testing.T) {
 			_ = agent.conn.SessionUpdate(ctx, acpsdk.SessionNotification{SessionId: session, Update: acpsdk.SessionUpdate{
 				SessionInfoUpdate: &acpsdk.SessionSessionInfoUpdate{
 					SessionUpdate: "session_info_update",
-					Meta:          map[string]any{"ao/compaction": map[string]any{"status": value}},
+					Meta:          map[string]any{"ao/compaction": map[string]any{"status": value, "trigger": "idle"}},
 				},
 			}})
 		}
@@ -7253,6 +7253,9 @@ func TestACPFinishedCompactionSettlesWhenTheAgentWritesOn(t *testing.T) {
 	}
 	if strings.Contains(string(result.last.Detail), "tokensReclaimed") || strings.Contains(string(result.last.Detail), "tokensAfter") {
 		t.Fatalf("detail = %s, want no figure the agent never reported", result.last.Detail)
+	}
+	if !strings.Contains(string(result.last.Detail), `"idle":true`) {
+		t.Fatalf("detail = %s, want the idle mark the agent reported", result.last.Detail)
 	}
 }
 
@@ -7756,28 +7759,6 @@ func TestACPProviderCompactionRunsThenSettlesOneRow(t *testing.T) {
 				t.Fatalf("detail = %+v, want 180000 -> 24000 of 200000", detail)
 			}
 		})
-	}
-}
-
-func TestACPDriverClientCapabilitiesOmitsPrematureSessionCompaction(t *testing.T) {
-	agent := &fakeAgent{}
-	driver := New(Config{
-		Harness:      domain.HarnessClaudeCode,
-		Capabilities: ports.ChatCapabilities{ports.ChatCapabilityStreaming: true},
-		Probe:        func(context.Context) error { return nil },
-		Launch:       func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	driver.useTestProcess(fakeSpawn(agent))
-
-	opened, err := driver.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: t.TempDir()})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer opened.Close()
-
-	meta := agent.initParams.ClientCapabilities.Meta
-	if meta != nil && meta["session"] != nil {
-		t.Fatalf("ClientCapabilities.Meta should not advertise session.compaction before structured notifications are handled: %#v", meta["session"])
 	}
 }
 
