@@ -1,6 +1,5 @@
 import { AoError } from "../../../../packages/shared/telemetry/ao-error";
 import { apiErrorException } from "../lib/api-error-exception";
-import { AoError } from "../../../../packages/shared/telemetry/ao-error";
 import type { ChatFileReference } from "../../shared/chat-file-reference";
 /**
  * Live conversation data for a Chat session.
