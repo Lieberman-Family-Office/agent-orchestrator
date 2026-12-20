@@ -3078,6 +3078,21 @@ func TestManager_SetConfigRefusesAWriteFromAnOlderRead(t *testing.T) {
 	}
 	_, err = m.SetConfig(ctx, "scratch", project.SetConfigInput{Config: domain.ProjectConfig{AgentRules: "stale"}, BaseRevision: read.Project.ConfigRevision})
 	wantCode(t, err, "PROJECT_CONFIG_CHANGED")
+
+	current, err := m.Get(ctx, "scratch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	racing := project.NewWithDeps(project.Deps{Store: snapshotProjectStore{Store: store, afterRead: func(row domain.ProjectRecord) {
+		if row.Revision != current.Project.Revision {
+			return
+		}
+		if _, ok, err := store.UpdateProjectConfig(ctx, row.ID, row.Revision, domain.ProjectConfig{AgentRules: "concurrent"}); err != nil || !ok {
+			t.Fatalf("concurrent edit: updated=%v err=%v", ok, err)
+		}
+	}}})
+	_, err = racing.SetConfig(ctx, "scratch", project.SetConfigInput{Config: domain.ProjectConfig{AgentRules: "stale"}, BaseRevision: current.Project.ConfigRevision})
+	wantCode(t, err, "PROJECT_CONFIG_CHANGED")
 }
 
 func TestManager_SetConfigRefusesARoutineIDAnotherProjectUses(t *testing.T) {

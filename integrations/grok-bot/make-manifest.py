@@ -1,20 +1,54 @@
 #!/usr/bin/env python3
-"""Write manifest.json for the AO Grok Bot skills: version plus sha256 per skill.
+"""Publish the Grok Bot skills: copy skills/ to published/ and write manifest.json.
 
-Run after any skill change: python3 make-manifest.py <version>   (for example 2026.10.27.1)
+Merging the result to main updates every installed bot.
+usage: python3 make-manifest.py <version>   (for example 2026.12.18.1)
 """
-import hashlib, json, os, sys
 
-here = os.path.dirname(os.path.abspath(__file__))
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
 if len(sys.argv) != 2:
     sys.exit("usage: make-manifest.py <version>")
+here = Path(__file__).resolve().parent
+with open(here / "manifest.json") as previous:
+    old = json.load(previous)
+known = {s["id"]: s.get("known", []) for s in old["skills"]}
 skills = []
-for sid in sorted(os.listdir(os.path.join(here, "skills"))):
-    path = f"skills/{sid}/SKILL.md"
-    with open(os.path.join(here, path), "rb") as skill_file:
+for sid in sorted(os.listdir(here / "skills")):
+    with open(here / "skills" / sid / "SKILL.md", "rb") as skill_file:
         data = skill_file.read()
-    skills.append({"id": sid, "path": path, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-with open(os.path.join(here, "manifest.json"), "w") as manifest_file:
-    json.dump({"name": "ao-grok-bot", "version": sys.argv[1], "skills": skills},
-              manifest_file, indent=1)
-print(f"manifest.json: {sys.argv[1]}, {len(skills)} skills")
+    if not re.match(
+        rf"---\nname: {re.escape(sid)}\ndescription: >-\n(  .*\n)+---\n", data.decode()
+    ):
+        sys.exit(f"{sid}: installed bots can't read this frontmatter")
+    mark = hashlib.sha256(b" ".join(data.split())).hexdigest()
+    skills.append(
+        {
+            "id": sid,
+            "path": f"published/{sid}/SKILL.md",
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "known": [k for k in known.get(sid, []) if k != mark] + [mark],
+        }
+    )
+retired = sorted((set(known) | set(old.get("retired", []))) - {s["id"] for s in skills})
+shutil.rmtree(here / "published", ignore_errors=True)
+shutil.copytree(here / "skills", here / "published")
+with open(here / "manifest.json", "w") as manifest_file:
+    json.dump(
+        {
+            "name": "ao-grok-bot",
+            "version": sys.argv[1],
+            "skills": skills,
+            "retired": retired,
+        },
+        manifest_file,
+        indent=1,
+    )
+print(f"manifest.json: {sys.argv[1]}, {len(skills)} skills, retired: {retired}")

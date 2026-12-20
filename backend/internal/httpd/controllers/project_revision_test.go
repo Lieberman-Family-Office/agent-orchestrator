@@ -29,6 +29,8 @@ func TestProjectsAPI_ConfigRevision(t *testing.T) {
 		return *response.Project.Revision
 	}
 	initial := readRevision(body)
+	body, status, _ = doRequest(t, srv, "PUT", "/api/v1/projects/revision/config", fmt.Sprintf(`{"config":{},"expectedRevision":%d,"baseRevision":"stale"}`, initial))
+	assertErrorCode(t, body, status, http.StatusConflict, "PROJECT_CONFIG_CHANGED")
 	body, status, _ = doRequest(t, srv, "GET", "/api/v1/projects/revision", "")
 	if status != http.StatusOK || readRevision(body) != initial {
 		t.Fatalf("GET: status=%d body=%s", status, body)

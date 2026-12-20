@@ -187,7 +187,7 @@ function ProjectCuesSettings({ projectId, onBusyChange, createOnly = false, onCr
 		if (!cuesQuery.isFetchedAfterMount || cuesQuery.isFetching) {
 			// Hold the list's footprint while loading so nothing flashes before the real rows.
 			return (
-				<div className="project-settings-form" aria-busy="true" aria-label={t("cues.loading")}>
+				<div aria-busy="true" aria-label={t("cues.loading")}>
 					<section><div className="settings-grouped-rows flex w-full flex-col"><div className="settings-row-bar" /></div></section>
 				</div>
 			);
@@ -209,7 +209,7 @@ function ProjectCuesSettings({ projectId, onBusyChange, createOnly = false, onCr
 		const cues = cuesQuery.data ?? [];
 		if (cues.length === 0) {
 			return (
-				<div className="project-settings-form">
+				<div>
 					<section>
 						<div className="settings-grouped-rows flex w-full flex-col">
 							<div className="settings-row-bar">
@@ -225,7 +225,7 @@ function ProjectCuesSettings({ projectId, onBusyChange, createOnly = false, onCr
 			);
 		}
 		return (
-			<div className="project-settings-form">
+			<div>
 				<section>
 					<div className="settings-grouped-rows flex w-full flex-col">
 						{cues.map((cue) => {

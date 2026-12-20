@@ -272,13 +272,14 @@ func (c *ProjectsController) setConfig(w http.ResponseWriter, r *http.Request) {
 	// service/API type. Strict decoding still checks nested config fields.
 	var body struct {
 		Config           domain.ProjectConfig `json:"config"`
+		BaseRevision     string               `json:"baseRevision"`
 		ExpectedRevision json.RawMessage      `json:"expectedRevision"`
 	}
 	if err := decodeJSONStrict(r, &body); err != nil {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
 		return
 	}
-	in := projectsvc.SetConfigInput{Config: body.Config}
+	in := projectsvc.SetConfigInput{Config: body.Config, BaseRevision: body.BaseRevision}
 	if body.ExpectedRevision != nil {
 		if err := json.Unmarshal(body.ExpectedRevision, &in.ExpectedRevision); err != nil || in.ExpectedRevision == nil || *in.ExpectedRevision < 0 {
 			envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)

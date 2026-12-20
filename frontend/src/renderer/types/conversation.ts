@@ -81,7 +81,7 @@ export type DeliveryState = "queued" | "held" | "sending" | "accepted" | "uncert
  */
 export type ChatSteerOutcome =
 	| { status: "accepted" }
-	| { status: "not-accepted"; reason: string };
+	| { status: "not-accepted"; reason: string; /** The daemon's refusal code, when it gave one. */ code?: string };
 
 /** Durable inline-edit acceptance; uncertainty remains a rejected promise. */
 export type ChatEditOutcome = ChatSteerOutcome;
@@ -608,7 +608,7 @@ export interface MediaRef {
 	bytes: number;
 	/** Daemon-relative route, `/api/v1/sessions/{id}/media/{mediaId}`. */
 	path: string;
-	/** A photo's size in pixels, when the daemon could read it; holds its box while it loads. */
+	/** A photo's or video's size in pixels, when the daemon could read it; holds its box while it loads. */
 	width?: number;
 	height?: number;
 }
@@ -1101,6 +1101,8 @@ export interface McpServer {
 	error?: string;
 	/** Its classification of the failure, which is actionable in a way a message is not. */
 	failureReason?: string;
+	/** A remote server's scheme and host, when the provider reports it. */
+	origin?: string;
 }
 
 export interface ConversationSnapshot {

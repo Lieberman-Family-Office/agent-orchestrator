@@ -15,7 +15,14 @@ class ManifestTests(unittest.TestCase):
         script = Path(__file__).with_name("make-manifest.py")
         for failure in (None, "read", "write"):
             with self.subTest(failure=failure):
-                skill_file = io.BytesIO(b"skill content")
+                data = (
+                    b"---\nname: example\ndescription: >-\n"
+                    b"  Example skill.\n---\nskill content"
+                )
+                previous = io.StringIO(
+                    '{"skills":[{"id":"example","known":["prior"]},{"id":"old"}]}'
+                )
+                skill_file = io.BytesIO(data)
                 manifest_file = io.StringIO()
                 written = []
                 real_dump = json.dump
@@ -29,7 +36,12 @@ class ManifestTests(unittest.TestCase):
                 with (
                     patch("sys.argv", [str(script), "test-version"]),
                     patch("os.listdir", return_value=["example"]),
-                    patch("builtins.open", side_effect=[skill_file, manifest_file]),
+                    patch(
+                        "builtins.open",
+                        side_effect=[previous, skill_file, manifest_file],
+                    ),
+                    patch("shutil.rmtree"),
+                    patch("shutil.copytree"),
                     patch("json.dump", side_effect=dump),
                     patch.object(skill_file, "read", side_effect=OSError("read failed"))
                     if failure == "read"
@@ -41,6 +53,7 @@ class ManifestTests(unittest.TestCase):
                             runpy.run_path(str(script), run_name="__main__")
                     else:
                         runpy.run_path(str(script), run_name="__main__")
+                self.assertTrue(previous.closed)
                 self.assertTrue(skill_file.closed)
                 if failure != "read":
                     self.assertTrue(manifest_file.closed)
@@ -54,13 +67,18 @@ class ManifestTests(unittest.TestCase):
                                 "skills": [
                                     {
                                         "id": "example",
-                                        "path": "skills/example/SKILL.md",
-                                        "bytes": 13,
-                                        "sha256": hashlib.sha256(
-                                            b"skill content"
-                                        ).hexdigest(),
+                                        "path": "published/example/SKILL.md",
+                                        "bytes": len(data),
+                                        "sha256": hashlib.sha256(data).hexdigest(),
+                                        "known": [
+                                            "prior",
+                                            hashlib.sha256(
+                                                b" ".join(data.split())
+                                            ).hexdigest(),
+                                        ],
                                     }
                                 ],
+                                "retired": ["old"],
                             }
                         ],
                     )

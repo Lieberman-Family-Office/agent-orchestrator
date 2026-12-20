@@ -79,8 +79,20 @@ test("automation visibility is reversible and persistent without suppressing war
 		page.goto(`/#/projects/${projectId}/sessions/${sessions[0]}`),
 	]);
 	const toggle = page.getByRole("button", { name: "Hide automation messages" });
+	const automation = page.getByRole("button", { name: /^Automation update/ });
+	const steers = page.getByRole("button", { name: /^Steered by / });
+	async function expandDetails() {
+		const collapsed = page.getByRole("button", { name: /^(Automation update|System prompt|Steered by )/, expanded: false });
+		await collapsed.evaluateAll((buttons) => {
+			for (const button of buttons) (button as HTMLButtonElement).click();
+		});
+		await expect(collapsed).toHaveCount(0);
+	}
 	await expect(toggle).toHaveAttribute("aria-pressed", "false");
 	await expect(toggle.locator("svg")).toHaveClass(/(?:^|\s)icon-eye(?:\s|$)/);
+	await expect(automation).toHaveCount(15);
+	await expect(steers).toHaveCount(2);
+	await expandDetails();
 	await expect(page.getByText("Routine automation report 0", { exact: true })).toBeVisible();
 	await expect(page.getByText("Queued automation report", { exact: true })).toBeVisible();
 	const beforeToggleWrites = writes.length;
@@ -98,7 +110,9 @@ test("automation visibility is reversible and persistent without suppressing war
 	await page.keyboard.press("Space");
 	await expect(toggle).toHaveAttribute("aria-pressed", "true");
 	await expect(toggle.locator("svg")).toHaveClass(/(?:^|\s)icon-eye-off(?:\s|$)/);
-	await expect(page.getByText("14 automation messages hidden", { exact: true })).toBeVisible();
+	await expect(page.getByRole("tabpanel", { name: "Chat conversation" }).getByText("14 automation messages hidden", { exact: true })).toBeVisible();
+	await expect(automation).toHaveCount(2);
+	await expect(steers).toHaveCount(1);
 	await expect(page.getByText(/^Routine automation report /)).toHaveCount(0);
 	await expect(page.getByText("Queued automation report", { exact: true })).toHaveCount(0);
 	await expect(page.getByText("Routine worker steer", { exact: true })).toHaveCount(0);
@@ -118,9 +132,11 @@ test("automation visibility is reversible and persistent without suppressing war
 		page.goto(`/#/projects/${projectId}/sessions/${sessions[1]}`),
 	]);
 	await expect(toggle).toHaveAttribute("aria-pressed", "true");
-	await expect(page.getByText("14 automation messages hidden", { exact: true })).toBeVisible();
+	await expect(page.getByRole("tabpanel", { name: "Chat conversation" }).getByText("14 automation messages hidden", { exact: true })).toBeVisible();
 	await Promise.all([waitForConversation(sessions[1]), page.reload()]);
 	await expect(toggle).toHaveAttribute("aria-pressed", "true");
+	await expect(automation).toHaveCount(2);
+	await expect(steers).toHaveCount(1);
 	await expect(page.getByText(/^Routine automation report /)).toHaveCount(0);
 	const show = page.getByRole("button", { name: "Show", exact: true });
 	await show.focus();
@@ -135,13 +151,16 @@ test("automation visibility is reversible and persistent without suppressing war
 	expect(showFocus.style).toBe("solid");
 	expect(showFocus.color).not.toBe("rgba(0, 0, 0, 0)");
 	await page.keyboard.press("Enter");
+	await expect(page.getByRole("log", { name: "Conversation" })).toBeFocused();
+	await expect(automation).toHaveCount(15);
+	await expect(steers).toHaveCount(2);
+	await expandDetails();
 	await expect(page.getByText("Routine automation report 0", { exact: true })).toBeVisible();
 	await expect(page.getByText(/^Routine automation report /)).toHaveCount(12);
 	await expect(toggle).toHaveAttribute("aria-pressed", "false");
 	await expect(toggle.locator("svg")).toHaveClass(/(?:^|\s)icon-eye(?:\s|$)/);
 	await expect(page.getByText("Queued automation report", { exact: true })).toBeVisible();
 	await expect(page.getByText("Routine worker steer", { exact: true })).toBeVisible();
-	await expect(page.getByRole("log", { name: "Conversation" })).toBeFocused();
 	expect(await page.evaluate(() => localStorage.getItem("ao.chat.hideAutomationMessages"))).toBe("false");
 	showApprovals = false;
 	await Promise.all([waitForConversation(sessions[1]), page.reload()]);

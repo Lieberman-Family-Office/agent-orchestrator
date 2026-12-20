@@ -108,6 +108,7 @@ type Service struct {
 	dataDir        string
 	projectFiles   FilesWriter
 	supportsChat   func(domain.AgentHarness) bool
+	mode           func(context.Context) (domain.OrchestratorMode, error)
 	// addMu serialises the whole body of Add. Workspace registration performs
 	// filesystem mutations (git init, .gitignore writes, commits) that are not
 	// covered by the store's own writeMu, so path/id conflict checks plus the
@@ -154,6 +155,8 @@ type Deps struct {
 	// whose orchestrator agent has none is not shown as an Orchestrator V2
 	// orchestrator. Left nil, every agent counts as supported.
 	SupportsChat func(domain.AgentHarness) bool
+	// OrchestratorMode is the V1/V2 setting; left nil, it is V1.
+	OrchestratorMode func(context.Context) (domain.OrchestratorMode, error)
 }
 
 // New returns a project service backed by the given durable store.
@@ -180,6 +183,7 @@ func NewWithDeps(d Deps) *Service {
 		dataDir:        d.DataDir,
 		supportsChat:   d.SupportsChat,
 		projectFiles:   d.ProjectFiles,
+		mode:           d.OrchestratorMode,
 	}
 	if s.clock == nil {
 		s.clock = time.Now
@@ -976,6 +980,9 @@ func (m *Service) UpdateSettings(ctx context.Context, id domain.ProjectID, in Up
 	if err := m.routineIDsFree(ctx, string(id), in.Config.Routines); err != nil {
 		return Project{}, err
 	}
+	if err := m.refuseAgentAccessChange(ctx, string(id), in.Config); err != nil {
+		return Project{}, err
+	}
 	row, updated, err := m.store.UpdateProjectSettings(ctx, string(id), inDisplayName, in.Config)
 	if err != nil {
 		return Project{}, configWriteError(err, "PROJECT_SETTINGS_UPDATE_FAILED", "Failed to update project settings")
@@ -1026,11 +1033,20 @@ func (m *Service) SetConfig(ctx context.Context, id domain.ProjectID, in SetConf
 	if err := m.routineIDsFree(ctx, row.ID, in.Config.Routines); err != nil {
 		return Project{}, err
 	}
+	if err := m.refuseAgentAccessChange(ctx, row.ID, in.Config); err != nil {
+		return Project{}, err
+	}
 	row, updated, err := m.store.UpdateProjectConfig(ctx, row.ID, row.Revision, in.Config)
 	if err != nil {
 		return Project{}, configWriteError(err, "PROJECT_CONFIG_UPDATE_FAILED", "Failed to update project config")
 	}
 	if !updated {
+		if in.BaseRevision != "" && in.ExpectedRevision == nil {
+			current, found, err := m.store.GetProject(ctx, string(id))
+			if err == nil && found && current.ArchivedAt.IsZero() && current.ConfigRevision != in.BaseRevision {
+				return Project{}, apierr.Conflict("PROJECT_CONFIG_CHANGED", "The config changed since it was read; read it again and retry", nil)
+			}
+		}
 		return Project{}, apierr.Conflict("PROJECT_REVISION_CONFLICT", "Project changed; reload before updating config", nil)
 	}
 	m.refreshProjectFiles(ctx, row)
