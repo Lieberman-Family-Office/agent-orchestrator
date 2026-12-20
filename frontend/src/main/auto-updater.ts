@@ -3418,7 +3418,7 @@ export async function quitAndInstallUpdate(confirmedVersion?: string): Promise<U
         // Signal the next boot that it is a post-update relaunch so the startup loader
         // shows "Updating / Restarting" copy. Kept inside manual-install so no
         // channel write or check can interleave before quitAndInstall below.
-        if (escalationStateDir && stagedVersion) {
+        if (escalationStateDir) {
           await Promise.race([
             markUpdateRelaunch({ stateDir: escalationStateDir, version: stagedVersion }).catch((err) => {
               console.warn("failed to write post-update relaunch marker:", err);

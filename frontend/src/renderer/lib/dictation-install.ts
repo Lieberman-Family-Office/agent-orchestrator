@@ -66,12 +66,12 @@ function setInstall(next: Install) {
 
 let pollFailures = 0;
 
-function stopTracking(failure: string) {
+function stopTracking() {
 	pollFailures = 0;
 	setInstall(idle);
 	for (const waiter of [...waiters]) {
 		waiters.delete(waiter);
-		waiter.reject(new AoError("DICTATION_STATUS_LOAD_FAILED", failure || waiter.loadFailed));
+		waiter.reject(new AoError("DICTATION_STATUS_LOAD_FAILED", waiter.loadFailed));
 	}
 	cancelling = false;
 }
@@ -82,7 +82,7 @@ function schedule() {
 		timer = undefined;
 		const onFailure = () => {
 			pollFailures += 1;
-			if (pollFailures >= 3) stopTracking("");
+			if (pollFailures >= 3) stopTracking();
 			else schedule();
 		};
 		void apiClient.GET("/api/v1/dictation").then(
