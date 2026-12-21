@@ -503,6 +503,66 @@ func TestBulkListReusesTrackedFilesButGetReadsDisk(t *testing.T) {
 	}
 }
 
+func TestInventoryInvalidationIsSessionScoped(t *testing.T) {
+	h := newHarness(t)
+	h.sess.OutputType = domain.SessionOutputArtifact
+	for i := range minInventoryFiles {
+		h.write(fmt.Sprintf("nested/%03d.md", i), "v1")
+	}
+	h.tick()
+	revision := h.cap.ArtifactRevision()
+	rows, err := h.store.ListSessionArtifacts(h.ctx, h.sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.cap.InvalidateArtifacts("other")
+	if _, err := h.cap.TrackAtRevision(h.ctx, h.sess, rows, revision); err != nil {
+		t.Fatal(err)
+	}
+	if h.cap.RecentArtifacts(h.sess) == nil {
+		t.Error("a write to another session prevented publication")
+	}
+	h.cap.InvalidateArtifacts(h.sess.ID)
+	// A detail scan publishes the newer inventory without creating .versions
+	// (which would independently invalidate the root directory timestamp).
+	if _, err := h.cap.Track(h.ctx, h.sess, rows); err != nil {
+		t.Fatal(err)
+	}
+	if h.cap.RecentArtifacts(h.sess) == nil {
+		t.Fatal("fresh detail scan did not publish")
+	}
+	if _, err := h.cap.TrackAtRevision(h.ctx, h.sess, rows, revision); err != nil {
+		t.Fatal(err)
+	}
+	if h.cap.RecentArtifacts(h.sess) == nil {
+		t.Error("a stale scan evicted a newer inventory")
+	}
+}
+
+func TestBulkListRepairsOutputAfterNestedFilesDisappear(t *testing.T) {
+	h := newHarness(t)
+	for i := range minInventoryFiles {
+		h.write(fmt.Sprintf("nested/%03d.md", i), "v1")
+	}
+	if _, err := h.store.UpdateSessionArtifactOutput(h.ctx, h.sess.ID, h.dir, domain.SessionOutputArtifact); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	for i := range minInventoryFiles {
+		if err := os.Remove(filepath.Join(h.dir, "nested", fmt.Sprintf("%03d.md", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := sessionsvc.NewWithDeps(sessionsvc.Deps{Store: h.store, DataDir: h.cap.dataDir, ArtifactTracker: h.cap})
+	list, err := svc.List(h.ctx, sessionsvc.ListFilter{})
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list: %v, sessions: %d", err, len(list))
+	}
+	if list[0].OutputType.HasArtifact() || len(list[0].ArtifactFiles) != 0 {
+		t.Fatalf("empty nested directory still reports %d artifacts", len(list[0].ArtifactFiles))
+	}
+}
+
 func TestTrackFromBatchedSessionRowsKeepsDestinationHistory(t *testing.T) {
 	h := newHarness(t)
 	h.write("report.html", "original")

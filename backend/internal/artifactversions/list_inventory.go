@@ -3,6 +3,7 @@ package artifactversions
 import (
 	"cmp"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -31,6 +32,10 @@ type listInventory struct {
 	entries  map[domain.SessionID]fileInventory
 	files    int
 	revision uint64
+	// Each scan takes one revision before its batched row read. Only a newer
+	// invalidation of this session (or a reset of the bounded log) fences it.
+	invalidated map[domain.SessionID]uint64
+	floor       uint64
 }
 
 // ArtifactRevision fences scans against writes that race the artifact row read.
@@ -46,6 +51,13 @@ func (c *Capturer) InvalidateArtifacts(id domain.SessionID) {
 	inv.mu.Lock()
 	defer inv.mu.Unlock()
 	inv.revision++
+	// Forget old session IDs without letting an outstanding scan publish
+	// across a forgotten invalidation. Existing inventories remain usable.
+	if inv.invalidated == nil || len(inv.invalidated) >= 4096 {
+		inv.floor = inv.revision - 1
+		inv.invalidated = make(map[domain.SessionID]uint64)
+	}
+	inv.invalidated[id] = inv.revision
 	inv.remove(id)
 }
 
@@ -72,6 +84,19 @@ func (c *Capturer) RecentArtifacts(sess domain.SessionRecord) []domain.SessionAr
 	if err != nil || !os.SameFile(entry.root, root) || !entry.root.ModTime().Equal(root.ModTime()) {
 		return nil
 	}
+	// A nested deletion need not touch the root. Verify one listed file so
+	// a cache hit cannot keep an empty tree classified as artifact output.
+	// Other nested edits rely on watcher invalidation, polling and expiry.
+	dir, err := os.OpenRoot(entry.dir)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = dir.Close() }()
+	first := entry.files[0]
+	info, err := dir.Lstat(filepath.FromSlash(first.Path))
+	if err != nil || !info.Mode().IsRegular() || info.Size() != first.Size || !info.ModTime().Equal(first.UpdatedAt) {
+		return nil
+	}
 	return cloneFiles(entry.files)
 }
 
@@ -88,8 +113,11 @@ func (c *Capturer) remember(sess domain.SessionRecord, entry fileInventory, revi
 	inv := &c.inventory
 	inv.mu.Lock()
 	defer inv.mu.Unlock()
+	if revision < inv.floor || revision < inv.invalidated[sess.ID] {
+		return
+	}
 	inv.remove(sess.ID)
-	if revision != inv.revision || sess.IsTerminated || entry.root == nil || !entry.root.IsDir() ||
+	if sess.IsTerminated || entry.root == nil || !entry.root.IsDir() ||
 		len(entry.files) < minInventoryFiles || len(entry.files) > maxInventoryFiles {
 		return
 	}

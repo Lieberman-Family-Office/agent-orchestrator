@@ -254,6 +254,8 @@ func (c *SessionsController) deleteArtifactFile(w http.ResponseWriter, r *http.R
 		envelope.WriteError(w, r, errors.Errorf("delete artifact file: %w", err))
 		return
 	}
+	// The file is gone even if deleting its versions or registration fails.
+	c.Svc.InvalidateArtifacts(sess.ID)
 	if kept {
 		c.forgetKeptArtifact(w, r, sess, clean)
 		return
