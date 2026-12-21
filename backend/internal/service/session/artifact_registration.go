@@ -65,6 +65,7 @@ func (s *Service) RegisterArtifacts(ctx context.Context, id domain.SessionID, wo
 		s.emitArtifactRegisterFailed(source, domain.ArtifactRegisterSessionNotFound)
 		return ArtifactRegistration{}, apierr.NotFound("SESSION_NOT_FOUND", "Unknown session")
 	}
+	s.InvalidateArtifacts(id)
 	files, err := sessionartifacts.ListRegistered(ctx, dir, registered)
 	// Sent before a failed listing returns: the registration itself went through.
 	if knownOK {
@@ -192,6 +193,7 @@ func (s *Service) emitArtifactRegisterFailed(source, reason string) {
 
 // UnregisterArtifact forgets one registered path, after the user deleted it.
 func (s *Service) UnregisterArtifact(ctx context.Context, id domain.SessionID, path string) error {
+	defer s.InvalidateArtifacts(id)
 	return s.store.RemoveSessionArtifact(ctx, id, path)
 }
 

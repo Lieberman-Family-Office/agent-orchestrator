@@ -52,6 +52,7 @@ type fakeSessionService struct {
 	artifactsRegistered   []string
 	artifactsWorkingDir   string
 	artifactsUnregistered []string
+	onInvalidateArtifacts func(domain.SessionID)
 	registerArtifactsErr  error
 	deleted               []domain.SessionID
 	deleteCleanup         []bool
@@ -1061,6 +1062,11 @@ func TestSessionsAPI_ListWorkspaceTree(t *testing.T) {
 }
 
 func (f *fakeSessionService) InvalidateWorkspaceCache(_ domain.SessionID) {}
+func (f *fakeSessionService) InvalidateArtifacts(id domain.SessionID) {
+	if f.onInvalidateArtifacts != nil {
+		f.onInvalidateArtifacts(id)
+	}
+}
 
 func TestInterruptedResumeNeverFallsBackToSingleSession(t *testing.T) {
 	srv := newSessionTestServer(t, newFakeSessionService())

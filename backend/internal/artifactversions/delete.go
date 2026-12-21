@@ -35,6 +35,7 @@ const trashDir = "artifacts-trash"
 func (c *Capturer) DeleteSession(ctx context.Context, id domain.SessionID) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.InvalidateArtifacts(id)
 	// Every blob goes with the session's files.
 	c.trackMu.Lock()
 	delete(c.freed, id)

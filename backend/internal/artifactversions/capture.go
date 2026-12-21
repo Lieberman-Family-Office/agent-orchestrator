@@ -86,7 +86,8 @@ type Capturer struct {
 	// trackMu serializes Track, and a version's append with it, so a rename
 	// moves every version recorded at the old path. It is separate from mu, so
 	// a read waits for a version row, never for a file being copied.
-	trackMu sync.Mutex
+	trackMu   sync.Mutex
+	inventory listInventory
 	// freed holds, per session, the blobs of versions Track deleted. A blob is
 	// removed only under mu, which a capture holds from committing a blob to
 	// recording its version, so a capture of the same content never loses its
@@ -122,11 +123,12 @@ func (c *Capturer) CaptureSession(ctx context.Context, sess domain.SessionRecord
 	dir := cmp.Or(sess.Metadata.ArtifactDir, sessionartifacts.Dir(c.dataDir, sess.ID))
 	// Track first, so a renamed file's history is at its new path before its
 	// content is compared with its latest version.
+	revision := c.ArtifactRevision()
 	rows, err := c.store.ListSessionArtifacts(ctx, sess.ID)
 	if err != nil {
 		return err
 	}
-	files, err := c.track(ctx, sess, rows)
+	files, err := c.track(ctx, sess, rows, revision)
 	if err != nil {
 		c.logger.Debug("artifact versions: track failed", "session", sess.ID, "err", err)
 		if files, err = sessionartifacts.List(ctx, dir); err != nil {
@@ -208,7 +210,13 @@ func (c *Capturer) CaptureSession(ctx context.Context, sess domain.SessionRecord
 // first time gets a row. Changes that race another writer are left for the
 // next call, and the files are listed from rows as they were.
 func (c *Capturer) Track(ctx context.Context, sess domain.SessionRecord, rows []domain.SessionArtifactRecord) ([]domain.SessionArtifactFile, error) {
-	files, err := c.track(ctx, sess, rows)
+	return c.TrackAtRevision(ctx, sess, rows, c.ArtifactRevision())
+}
+
+// TrackAtRevision tracks files but only publishes a list snapshot if no
+// invalidation raced the caller's row read.
+func (c *Capturer) TrackAtRevision(ctx context.Context, sess domain.SessionRecord, rows []domain.SessionArtifactRecord, revision uint64) ([]domain.SessionArtifactFile, error) {
+	files, err := c.track(ctx, sess, rows, revision)
 	// A read does not wait for a capture: what it freed is removed now if no
 	// capture is running, else by the session's next capture.
 	if c.mu.TryLock() {
@@ -243,17 +251,21 @@ func (c *Capturer) removeFreed(ctx context.Context, sess domain.SessionRecord) {
 	}
 }
 
-func (c *Capturer) track(ctx context.Context, sess domain.SessionRecord, rows []domain.SessionArtifactRecord) ([]domain.SessionArtifactFile, error) {
+func (c *Capturer) track(ctx context.Context, sess domain.SessionRecord, rows []domain.SessionArtifactRecord, revision uint64) ([]domain.SessionArtifactFile, error) {
 	c.trackMu.Lock()
 	defer c.trackMu.Unlock()
 	dir := cmp.Or(sess.Metadata.ArtifactDir, sessionartifacts.Dir(c.dataDir, sess.ID))
+	entry := fileInventory{dir: dir, created: sess.CreatedAt, scanned: c.now()}
+	entry.root, _ = os.Lstat(dir)
+	defer func() { c.remember(sess, entry, revision) }()
 	observation, err := sessionartifacts.Observe(ctx, dir, sessionartifacts.RegisteredPaths(rows))
 	if err != nil {
 		return nil, err
 	}
 	changes := observation.Changes(rows, c.now().UTC(), uuid.NewString)
 	if changes.Empty() {
-		return observation.Apply(rows), nil
+		entry.files = observation.Apply(rows)
+		return entry.files, nil
 	}
 	freed, err := c.store.ApplySessionArtifactChanges(ctx, sess.ID, changes)
 	if err != nil {
@@ -262,13 +274,15 @@ func (c *Capturer) track(ctx context.Context, sess domain.SessionRecord, rows []
 		}
 		return observation.Apply(rows), err
 	}
-	if updated, err := c.store.ListSessionArtifacts(ctx, sess.ID); err == nil {
-		rows = updated
-	}
 	if len(freed) > 0 {
 		c.freed[sess.ID] = append(c.freed[sess.ID], freed...)
 	}
-	return observation.Apply(rows), nil
+	updated, err := c.store.ListSessionArtifacts(ctx, sess.ID)
+	if err != nil {
+		return observation.Apply(rows), nil //nolint:nilerr // preserve the best-effort read, but never cache stale identities
+	}
+	entry.files = observation.Apply(updated)
+	return entry.files, nil
 }
 
 // capture snapshots one file and returns the sha256 of the content it read. It

@@ -442,6 +442,127 @@ func TestTrackLeavesBlobCleanupToTheCaptureLock(t *testing.T) {
 	}
 }
 
+type countingArtifactStore struct {
+	*sqlite.Store
+	reads int
+}
+
+func (s *countingArtifactStore) ListSessionArtifactsForSessions(ctx context.Context, ids []domain.SessionID) (map[domain.SessionID][]domain.SessionArtifactRecord, error) {
+	s.reads += len(ids)
+	return s.Store.ListSessionArtifactsForSessions(ctx, ids)
+}
+
+func TestBulkListReusesTrackedFilesButGetReadsDisk(t *testing.T) {
+	h := newHarness(t)
+	for i := range 256 {
+		h.write(fmt.Sprintf("out/%03d.md", i), "v1")
+	}
+	if _, err := h.store.UpdateSessionArtifactOutput(h.ctx, h.sess.ID, h.dir, domain.SessionOutputArtifact); err != nil {
+		t.Fatal(err)
+	}
+	store := &countingArtifactStore{Store: h.store}
+	svc := sessionsvc.NewWithDeps(sessionsvc.Deps{Store: store, DataDir: h.cap.dataDir, ArtifactTracker: h.cap})
+	list := func() []domain.SessionArtifactFile {
+		t.Helper()
+		page, err := svc.ListPage(h.ctx, sessionsvc.ListFilter{})
+		if err != nil || len(page.Sessions) != 1 || page.Sessions[0].OutputType != domain.SessionOutputArtifact {
+			t.Fatalf("list: %v, sessions: %d", err, len(page.Sessions))
+		}
+		return page.Sessions[0].ArtifactFiles
+	}
+	h.tick()
+	first := list()
+	if len(first) != 256 || first[0].ID == "" {
+		t.Fatalf("expected 256 tracked files, got %d", len(first))
+	}
+	first[0].ShareURL = "https://example.test/link"
+	if next := list(); next[0].ShareURL != "" || next[0].ID != first[0].ID || store.reads != 0 {
+		t.Fatalf("expected isolated lists from the capture, got %+v, artifact reads: %d", next[0], store.reads)
+	}
+	if _, err := svc.RegisterArtifacts(h.ctx, h.sess.ID, "", []string{"out/000.md"}); err != nil {
+		t.Fatal(err)
+	}
+	if !list()[0].Registered {
+		t.Fatal("list missed a new registration")
+	}
+	h.write("out/000.md", "edited")
+	if err := os.Remove(filepath.Join(h.dir, "out", "001.md")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.Get(h.ctx, h.sess.ID)
+	if err != nil || len(got.ArtifactFiles) != 255 || got.ArtifactFiles[0].Size != 6 {
+		t.Fatalf("detail did not read the edited and deleted files: %v", err)
+	}
+	if next := list(); len(next) != 255 || next[0].Size != 6 || !next[0].Registered {
+		t.Fatal("list did not pick up the detail scan")
+	}
+	h.write("out/new.md", "new")
+	h.cap.now = func() time.Time { return time.Now().Add(time.Minute) }
+	if len(list()) != 256 {
+		t.Fatal("list did not refresh an unwatched nested change after expiry")
+	}
+}
+
+func TestInventoryInvalidationIsSessionScoped(t *testing.T) {
+	h := newHarness(t)
+	h.sess.OutputType = domain.SessionOutputArtifact
+	for i := range minInventoryFiles {
+		h.write(fmt.Sprintf("nested/%03d.md", i), "v1")
+	}
+	h.tick()
+	revision := h.cap.ArtifactRevision()
+	rows, err := h.store.ListSessionArtifacts(h.ctx, h.sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.cap.InvalidateArtifacts("other")
+	if _, err := h.cap.TrackAtRevision(h.ctx, h.sess, rows, revision); err != nil {
+		t.Fatal(err)
+	}
+	if h.cap.RecentArtifacts(h.sess) == nil {
+		t.Error("a write to another session prevented publication")
+	}
+	h.cap.InvalidateArtifacts(h.sess.ID)
+	// A detail scan publishes the newer inventory without creating .versions
+	// (which would independently invalidate the root directory timestamp).
+	if _, err := h.cap.Track(h.ctx, h.sess, rows); err != nil {
+		t.Fatal(err)
+	}
+	if h.cap.RecentArtifacts(h.sess) == nil {
+		t.Fatal("fresh detail scan did not publish")
+	}
+	if _, err := h.cap.TrackAtRevision(h.ctx, h.sess, rows, revision); err != nil {
+		t.Fatal(err)
+	}
+	if h.cap.RecentArtifacts(h.sess) == nil {
+		t.Error("a stale scan evicted a newer inventory")
+	}
+}
+
+func TestBulkListRepairsOutputAfterNestedFilesDisappear(t *testing.T) {
+	h := newHarness(t)
+	for i := range minInventoryFiles {
+		h.write(fmt.Sprintf("nested/%03d.md", i), "v1")
+	}
+	if _, err := h.store.UpdateSessionArtifactOutput(h.ctx, h.sess.ID, h.dir, domain.SessionOutputArtifact); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	for i := range minInventoryFiles {
+		if err := os.Remove(filepath.Join(h.dir, "nested", fmt.Sprintf("%03d.md", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := sessionsvc.NewWithDeps(sessionsvc.Deps{Store: h.store, DataDir: h.cap.dataDir, ArtifactTracker: h.cap})
+	list, err := svc.List(h.ctx, sessionsvc.ListFilter{})
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list: %v, sessions: %d", err, len(list))
+	}
+	if list[0].OutputType.HasArtifact() || len(list[0].ArtifactFiles) != 0 {
+		t.Fatalf("empty nested directory still reports %d artifacts", len(list[0].ArtifactFiles))
+	}
+}
+
 func TestTrackFromBatchedSessionRowsKeepsDestinationHistory(t *testing.T) {
 	h := newHarness(t)
 	h.write("report.html", "original")

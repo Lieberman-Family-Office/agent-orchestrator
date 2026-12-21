@@ -338,6 +338,7 @@ func (c *SessionsController) restoreArtifactContent(ctx context.Context, sess do
 // context that outlives the request. A failure only delays the version: the
 // observer records the content as an agent version on a later tick.
 func (c *SessionsController) recordArtifactSave(ctx context.Context, sess domain.SessionRecord, relPath string, restoredFrom int64) {
+	c.Svc.InvalidateArtifacts(sess.ID)
 	if c.ArtifactVersions == nil {
 		return
 	}

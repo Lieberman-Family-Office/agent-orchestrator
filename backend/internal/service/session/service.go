@@ -1603,14 +1603,66 @@ type artifactDeleter interface {
 // records what changed: a renamed file keeps its row. The production
 // implementation is *artifactversions.Capturer.
 type artifactTracker interface {
-	Track(ctx context.Context, sess domain.SessionRecord, rows []domain.SessionArtifactRecord) ([]domain.SessionArtifactFile, error)
+	TrackAtRevision(ctx context.Context, sess domain.SessionRecord, rows []domain.SessionArtifactRecord, revision uint64) ([]domain.SessionArtifactFile, error)
+	RecentArtifacts(sess domain.SessionRecord) []domain.SessionArtifactFile
+	ArtifactRevision() uint64
+	InvalidateArtifacts(id domain.SessionID)
 }
 
-// listArtifacts lists rec's artifact files, with each one's identity when a
-// tracker is wired.
-func (s *Service) listArtifacts(ctx context.Context, rec domain.SessionRecord, rows []domain.SessionArtifactRecord) ([]domain.SessionArtifactFile, error) {
+// InvalidateArtifacts drops the board's inventory before a client rereads it.
+func (s *Service) InvalidateArtifacts(id domain.SessionID) {
 	if s.artifactTracker != nil {
-		return s.artifactTracker.Track(ctx, rec, rows)
+		s.artifactTracker.InvalidateArtifacts(id)
+	}
+}
+
+type artifactFacts struct {
+	rows     []domain.SessionArtifactRecord
+	files    []domain.SessionArtifactFile
+	revision uint64
+}
+
+// Only bulk reads may reuse a scan. Keep a single batched query for misses.
+func (s *Service) listArtifactFacts(ctx context.Context, records []domain.SessionRecord) (map[domain.SessionID]artifactFacts, error) {
+	out := make(map[domain.SessionID]artifactFacts, len(records))
+	var missing []domain.SessionID
+	for _, rec := range records {
+		if s.artifactTracker != nil {
+			if files := s.artifactTracker.RecentArtifacts(rec); files != nil {
+				out[rec.ID] = artifactFacts{files: files}
+				continue
+			}
+		}
+		missing = append(missing, rec.ID)
+	}
+	if len(missing) == 0 {
+		return out, nil
+	}
+	revision := s.artifactRevision()
+	rows, err := s.store.ListSessionArtifactsForSessions(ctx, missing)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range missing {
+		out[id] = artifactFacts{rows: rows[id], revision: revision}
+	}
+	return out, nil
+}
+
+func (s *Service) artifactRevision() uint64 {
+	if s.artifactTracker != nil {
+		return s.artifactTracker.ArtifactRevision()
+	}
+	return 0
+}
+
+func (s *Service) listArtifacts(ctx context.Context, rec domain.SessionRecord, facts artifactFacts) ([]domain.SessionArtifactFile, error) {
+	if facts.files != nil {
+		return facts.files, nil
+	}
+	rows := facts.rows
+	if s.artifactTracker != nil {
+		return s.artifactTracker.TrackAtRevision(ctx, rec, rows, facts.revision)
 	}
 	observation, err := sessionartifacts.Observe(ctx, rec.Metadata.ArtifactDir, sessionartifacts.RegisteredPaths(rows))
 	if err != nil {
@@ -2139,7 +2191,7 @@ func (s *Service) sessionsFromRecords(ctx context.Context, filtered []domain.Ses
 	if err != nil {
 		return nil, errors.Errorf("list interrupted sessions: %w", err)
 	}
-	artifactsBySession, err := s.store.ListSessionArtifactsForSessions(ctx, ids)
+	artifactsBySession, err := s.listArtifactFacts(ctx, filtered)
 	if err != nil {
 		return nil, errors.Errorf("list session artifacts: %w", err)
 	}
@@ -2277,7 +2329,7 @@ func (s *Service) Get(ctx context.Context, id domain.SessionID) (domain.Session,
 	return sess, nil
 }
 
-func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, artifactRows []domain.SessionArtifactRecord, cleanup domain.SessionCleanupRecord) (domain.Session, error) { //nolint:unparam // Every read-model caller propagates this error.
+func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, artifactRows artifactFacts, cleanup domain.SessionCleanupRecord) (domain.Session, error) { //nolint:unparam // Every read-model caller propagates this error.
 	// A row created before artifact_dir existed carries it as '' (the
 	// migration's default) even though session_manager always prompts the
 	// agent to write into the deterministic dataDir/artifacts/<id> path.
@@ -2768,11 +2820,12 @@ func (s *Service) toSession(ctx context.Context, rec domain.SessionRecord) (doma
 	if err != nil {
 		return domain.Session{}, errors.Errorf("interrupted turn %s: %w", rec.ID, err)
 	}
+	revision := s.artifactRevision()
 	artifacts, err := s.store.ListSessionArtifactsForSessions(ctx, []domain.SessionID{rec.ID})
 	if err != nil {
 		return domain.Session{}, errors.Errorf("list session artifacts %s: %w", rec.ID, err)
 	}
-	sess, err := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], artifacts[rec.ID], cleanup)
+	sess, err := s.toSessionWithFacts(ctx, rec, prs, runs, interrupted[rec.ID], artifactFacts{rows: artifacts[rec.ID], revision: revision}, cleanup)
 	if err != nil {
 		return domain.Session{}, err
 	}

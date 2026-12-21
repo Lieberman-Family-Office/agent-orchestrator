@@ -510,6 +510,40 @@ func TestDeleteArtifactFileDeletesItsVersions(t *testing.T) {
 	}
 }
 
+type failingVersionCleanup struct{ *fakeArtifactVersions }
+
+func (f failingVersionCleanup) DeleteVersions(context.Context, domain.SessionRecord, string) error {
+	return errors.New("version cleanup failed")
+}
+
+func TestDeleteInvalidatesArtifactsBeforeVersionCleanupFails(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "plan.md"), []byte("draft"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc := newFakeSessionService()
+	s := svc.sessions["ao-1"]
+	s.Metadata.ArtifactDir = dir
+	s.ArtifactFiles = []domain.SessionArtifactFile{{Path: "plan.md"}}
+	svc.sessions[s.ID] = s
+	invalidated := make(chan domain.SessionID, 1)
+	svc.onInvalidateArtifacts = func(id domain.SessionID) { invalidated <- id }
+	deps := httpd.APIDeps{Sessions: svc, ArtifactVersions: failingVersionCleanup{&fakeArtifactVersions{}}}
+	srv := httptest.NewServer(httpd.NewRouterWithControl(config.Config{}, slog.Default(), nil, deps, httpd.ControlDeps{}))
+	defer srv.Close()
+	if status := deleteArtifactFile(t, srv, "plan.md"); status != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", status)
+	}
+	select {
+	case id := <-invalidated:
+		if id != s.ID {
+			t.Fatalf("invalidated %s, want %s", id, s.ID)
+		}
+	default:
+		t.Fatal("deleted file stayed cached after version cleanup failed")
+	}
+}
+
 func TestDeleteArtifactFileRefusesAnythingButAListedRegularFile(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "outside.md")
 	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
