@@ -469,7 +469,8 @@ const REMOTE_OLDER_PAGE_SIZE = 100;
 const OUTPUT_LIMIT = 512;
 export const remoteConversationRefreshErrorKey = (sessionId: string, hostId: string) => ["remote-conversation-refresh-error", hostId, sessionId] as const;
 const MAX_FULL_CONVERSATIONS = 2;
-const MAX_CACHED_CONVERSATIONS = 5;
+const MAX_CACHED_LOCAL_CONVERSATIONS = 25;
+const MAX_CACHED_REMOTE_CONVERSATIONS = 5;
 const CONVERSATION_GC_TIME_MS = 10 * 60_000;
 interface ConversationLruEntry {
 	queryKey: readonly unknown[];
@@ -504,11 +505,11 @@ function touchConversationLru(queryClient: QueryClient, sessionId: string, hostI
 	lru.set(uiKey, { queryKey, sessionId, hostId });
 	if (lru.size <= MAX_FULL_CONVERSATIONS) return;
 	const entries = Array.from(lru.entries());
-	const total = entries.length;
-	for (let i = 0; i < total; i++) {
+	let localRank = 0;
+	for (let i = entries.length - 1; i >= 0; i--) {
 		const [entryUiKey, entry] = entries[i]!;
-		if (entryUiKey === uiKey) continue;
-		const rankFromNewest = total - i;
+		const rankFromNewest = entries.length - i;
+		if (!entry.hostId) localRank++;
 		if (rankFromNewest <= MAX_FULL_CONVERSATIONS) continue;
 		const query = queryClient.getQueryCache().find({ queryKey: entry.queryKey, exact: true });
 		if (!query) {
@@ -519,7 +520,7 @@ function touchConversationLru(queryClient: QueryClient, sessionId: string, hostI
 		if (!entry.hostId && localConversationRefreshes.get(queryClient)?.has(entry.sessionId)) continue;
 		const data = query.state.data as InfiniteData<ConversationSnapshot> | undefined;
 		if (hasActiveTurnOrDispatch(queryClient, entryUiKey, data)) continue;
-		if (rankFromNewest > MAX_CACHED_CONVERSATIONS) {
+		if (entry.hostId ? rankFromNewest > MAX_CACHED_REMOTE_CONVERSATIONS : localRank > MAX_CACHED_LOCAL_CONVERSATIONS) {
 			queryClient.removeQueries({ queryKey: entry.queryKey, exact: true });
 			lru.delete(entryUiKey);
 		} else if (data && data.pages.length > 1) {

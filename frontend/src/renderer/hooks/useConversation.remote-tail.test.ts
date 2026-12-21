@@ -7,7 +7,7 @@ import type { ConversationItem, ConversationSnapshot, ConversationTurn } from ".
 const { getMock, postMock, baseUrlMock } = vi.hoisted(() => ({ getMock: vi.fn(), postMock: vi.fn(), baseUrlMock: vi.fn() }));
 vi.mock("../lib/host-clients", () => ({ baseUrlForHost: baseUrlMock, clientForSessionHost: () => ({ GET: getMock, POST: postMock }) }));
 
-import { conversationQueryKey, forgetRemoteConversationRereads, mergeRemoteConversationTail, refreshRemoteConversation, remoteConversationFloor, useConversationCommands } from "./useConversation";
+import { conversationQueryKey, conversationQueryOptions, forgetRemoteConversationRereads, mergeRemoteConversationTail, refreshRemoteConversation, remoteConversationFloor, useConversation, useConversationCommands } from "./useConversation";
 
 const turn = (id: string, state: ConversationTurn["state"], extra: Partial<ConversationTurn> = {}): ConversationTurn =>
 	({ id, state, requestedAt: `2026-11-03T00:00:0${id.slice(-1)}Z`, ...extra });
@@ -109,6 +109,38 @@ const wire = (snapshot: Partial<Record<string, unknown>>) => ({
 });
 const wireTurn = (id: string, state: string) => ({ id, state, requestedAt: `2026-11-03T00:00:0${id.slice(-1)}Z` });
 const wireMessage = (id: string, turnId: string, sequence: number, text = id) => ({ kind: "message", id, turnId, sequence, revision: 1, role: "user", origin: "human", text, createdAt: "" });
+
+it("reopens 25 idle local chats without loading and keeps the remote cache limited to five", async () => {
+	const client = new QueryClient();
+	const cached = (id: string, hostId?: string) => client.getQueryData<InfiniteData<ConversationSnapshot>>(conversationQueryKey(id, hostId));
+	getMock.mockImplementation((_path, { params }) => Promise.resolve(wire({
+		sessionId: params.path.sessionId, controller: "ready", oldestSequence: params.query.beforeSequence ? 1 : 6,
+		hasMoreBefore: !params.query.beforeSequence,
+	})));
+	for (let i = 1; i <= 25; i++) {
+		await client.fetchInfiniteQuery({ ...conversationQueryOptions(`s${i}`), pages: 2 });
+		if (i === 2) await client.invalidateQueries({ queryKey: conversationQueryKey("s2") });
+	}
+	expect(client.getQueryState(conversationQueryKey("s2"))?.isInvalidated).toBe(true);
+	expect(cached("s24")?.pages).toHaveLength(2);
+	expect(cached("s23")?.pages).toHaveLength(1);
+	for (let i = 1; i <= 6; i++) await client.fetchInfiniteQuery(conversationQueryOptions(`s${i}`, "box"));
+	expect(cached("s1", "box")).toBeUndefined();
+	expect(cached("s2", "box")).toBeDefined();
+
+	getMock.mockClear();
+	const revisit = renderHook(() => useConversation("s1"), {
+		wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+	});
+	expect(revisit.result.current.isLoading).toBe(false);
+	expect(revisit.result.current.snapshot).toMatchObject({ sessionId: "s1", oldestSequence: 6 });
+	expect(getMock).not.toHaveBeenCalled();
+	revisit.unmount();
+	await client.fetchInfiniteQuery(conversationQueryOptions("s26"));
+	expect(cached("s2")).toBeUndefined();
+	expect(cached("s3")).toBeDefined();
+	client.clear();
+});
 
 describe("refreshRemoteConversation", () => {
 	let client: QueryClient;
