@@ -92,9 +92,7 @@ type Store interface {
 	ListSessionSearchTargets(ctx context.Context) ([]domain.SessionSearchTarget, error)
 	ListSessionSearchConversations(ctx context.Context) ([]domain.SessionSearchConversation, error)
 	SessionSearchConversationStamps(ctx context.Context) (map[string]domain.SessionSearchConversationStamp, error)
-	SessionSearchVisibleMessages(ctx context.Context, conversationID string) ([]domain.SessionSearchMessage, error)
-	SessionSearchActivities(ctx context.Context, conversationID string) ([]domain.SessionSearchActivity, error)
-	SessionSearchTouchedPaths(ctx context.Context, conversationID string) ([]string, error)
+	SessionSearchTimeline(ctx context.Context, conversationID string) ([]domain.SessionSearchMessage, []domain.SessionSearchActivity, []string, error)
 	ResetSessionSearchIndex(ctx context.Context) error
 }
 
@@ -663,17 +661,9 @@ func (s *Service) indexChatWithStamp(ctx context.Context, conversation domain.Se
 		previous.Stamp == stampFingerprint(*stamp) {
 		return 0, nil
 	}
-	messages, err := s.store.SessionSearchVisibleMessages(ctx, conversation.ID)
+	messages, activities, paths, err := s.store.SessionSearchTimeline(ctx, conversation.ID)
 	if err != nil {
-		return 0, errors.Errorf("read conversation messages: %w", err)
-	}
-	activities, err := s.store.SessionSearchActivities(ctx, conversation.ID)
-	if err != nil {
-		return 0, errors.Errorf("read conversation activities: %w", err)
-	}
-	paths, err := s.store.SessionSearchTouchedPaths(ctx, conversation.ID)
-	if err != nil {
-		return 0, errors.Errorf("read conversation paths: %w", err)
+		return 0, errors.Errorf("read conversation timeline: %w", err)
 	}
 	fingerprint := chatFingerprint(conversation, messages, activities, paths)
 	if hadPrevious && previous.State == domain.SessionSearchSourceActive && previous.Fingerprint == fingerprint {

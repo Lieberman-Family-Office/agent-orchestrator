@@ -1259,6 +1259,22 @@ WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     FROM active_path AS path
     JOIN conversation_branches AS branch ON branch.id = path.branch_id
     WHERE branch.parent_branch_id IS NOT NULL
+), page_turns(id) AS (
+    SELECT active.id FROM conversation_turns AS active INDEXED BY idx_conversation_turns_active_state
+    WHERE active.conversation_id = sqlc.arg(conversation_id)
+      AND active.state IN ('queued', 'running')
+    UNION
+    SELECT turn_id FROM conversation_messages
+    WHERE conversation_messages.conversation_id = sqlc.arg(conversation_id)
+      AND turn_id IS NOT NULL
+      AND conversation_messages.sequence >= sqlc.arg(oldest_sequence)
+      AND conversation_messages.sequence < sqlc.arg(before_sequence)
+    UNION
+    SELECT turn_id FROM conversation_activities
+    WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
+      AND turn_id IS NOT NULL
+      AND conversation_activities.sequence >= sqlc.arg(oldest_sequence)
+      AND conversation_activities.sequence < sqlc.arg(before_sequence)
 )
 -- Resolve these facts only for returned turns, but across the whole
 -- conversation: the prompt can be off-page and the retry on another branch.
@@ -1280,7 +1296,8 @@ SELECT sqlc.embed(conversation_turns),
              AND event.conversation_id = conversation_turns.conversation_id
              AND event.role = 'user' AND event.origin = 'automation'
        ) AS has_event_prompt
-FROM conversation_turns
+FROM page_turns
+CROSS JOIN conversation_turns ON conversation_turns.id = page_turns.id
 JOIN active_path AS path ON path.branch_id = conversation_turns.branch_id
 WHERE conversation_turns.conversation_id = sqlc.arg(conversation_id)
   AND conversation_turns.promoted_to_turn_id IS NULL
@@ -1295,22 +1312,6 @@ WHERE conversation_turns.conversation_id = sqlc.arg(conversation_id)
         AND lineage_activity.conversation_id = conversation_turns.conversation_id
         AND lineage_activity.sequence <= path.max_sequence
   ))
-  AND (
-    conversation_turns.state IN ('queued', 'running')
-    OR conversation_turns.id IN (
-      SELECT turn_id FROM conversation_messages
-      WHERE conversation_messages.conversation_id = sqlc.arg(conversation_id)
-        AND turn_id IS NOT NULL
-        AND conversation_messages.sequence >= sqlc.arg(oldest_sequence)
-        AND conversation_messages.sequence < sqlc.arg(before_sequence)
-      UNION
-      SELECT turn_id FROM conversation_activities
-      WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
-        AND turn_id IS NOT NULL
-        AND conversation_activities.sequence >= sqlc.arg(oldest_sequence)
-        AND conversation_activities.sequence < sqlc.arg(before_sequence)
-    )
-  )
 ORDER BY conversation_turns.requested_at, conversation_turns.rowid;
 
 -- Everything from the named turn to the end of the conversation, which is the range
@@ -2007,15 +2008,16 @@ WHERE conversation_messages.conversation_id = sqlc.arg(conversation_id)
   AND conversation_messages.sequence > sqlc.arg(after_sequence)
   AND conversation_messages.sequence < sqlc.arg(before_sequence)
   AND (path.max_sequence IS NULL OR conversation_messages.sequence <= path.max_sequence)
-  AND (conversation_messages.turn_id IS NULL OR conversation_messages.turn_id NOT IN (
-      SELECT discarded.id FROM conversation_turns AS discarded
-      WHERE discarded.conversation_id = sqlc.arg(conversation_id)
+  AND NOT EXISTS (
+      SELECT 1 FROM conversation_turns AS discarded
+      WHERE discarded.id = conversation_messages.turn_id
+        AND discarded.conversation_id = sqlc.arg(conversation_id)
         AND (
           discarded.rolled_back_at IS NOT NULL
           OR (discarded.promoted_to_turn_id IS NOT NULL AND discarded.batched_input = 0)
           OR discarded.state = 'cancelled'
         )
-  ))
+  )
 ORDER BY conversation_messages.sequence DESC
 LIMIT sqlc.arg(page_limit)
 ), page_budget(id, sequence, total_bytes, row_position) AS (
@@ -2224,7 +2226,7 @@ WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     FROM active_path path JOIN conversation_branches branch ON branch.id = path.branch_id
     WHERE branch.parent_branch_id IS NOT NULL
 )
-SELECT a.* FROM conversation_activities a
+SELECT a.* FROM conversation_activities a INDEXED BY idx_conversation_activities_pending
 JOIN active_path path ON path.branch_id = a.branch_id
 LEFT JOIN conversation_turns t ON t.id = a.turn_id
 WHERE a.conversation_id = sqlc.arg(conversation_id)
@@ -2521,13 +2523,11 @@ WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
   AND conversation_activities.sequence < sqlc.arg(before_sequence)
   AND (path.max_sequence IS NULL OR conversation_activities.sequence <= path.max_sequence)
   -- An AO action outlives its turn: rolling back does not undo a spawn or a kill.
-  AND (conversation_activities.turn_id IS NULL OR conversation_activities.kind = 'ao_action' OR conversation_activities.turn_id NOT IN (
-      SELECT discarded.id FROM conversation_turns AS discarded
-      WHERE discarded.conversation_id = sqlc.arg(conversation_id)
-        AND (
-          discarded.rolled_back_at IS NOT NULL
-          OR discarded.state = 'cancelled'
-        )
+  AND (conversation_activities.kind = 'ao_action' OR NOT EXISTS (
+      SELECT 1 FROM conversation_turns AS discarded
+      WHERE discarded.id = conversation_activities.turn_id
+        AND discarded.conversation_id = sqlc.arg(conversation_id)
+        AND (discarded.rolled_back_at IS NOT NULL OR discarded.state = 'cancelled')
   ))
 ORDER BY conversation_activities.sequence DESC
 LIMIT sqlc.arg(page_limit)
@@ -2956,7 +2956,7 @@ WHERE conversation_id = sqlc.arg(conversation_id)
 -- human message. Bounded by the page rather than by the whole history.
 -- name: ListConversationBatchedTurnsInRange :many
 SELECT member.id, member.promoted_to_turn_id, member.batch_delivery_kind, member.batch_delivery_steer_id
-FROM conversation_turns AS member
+FROM conversation_turns AS member INDEXED BY idx_conversation_turns_batch_delivery
 WHERE member.conversation_id = sqlc.arg(conversation_id)
   AND member.batched_input = 1
   AND member.batch_delivery_kind != ''
