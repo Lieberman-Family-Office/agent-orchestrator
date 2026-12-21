@@ -1226,6 +1226,7 @@ ORDER BY c.created_at, c.id`)
 	return conversations, nil
 }
 
+// SessionSearchTimeline reads visible messages and activities once and derives the touched paths from them.
 func (s *Store) SessionSearchTimeline(ctx context.Context, conversationID string) ([]domain.SessionSearchMessage, []domain.SessionSearchActivity, []string, error) {
 	messages, err := s.ConversationMessages(ctx, conversationID)
 	if err != nil {
