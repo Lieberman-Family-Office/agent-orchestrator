@@ -1517,6 +1517,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	if switchKeepsQueue {
 		controller.pendingResume, _ = ctx.Value(resumeSwitchKey{}).(*switchResume)
 	}
+	controller.gatewayWindow = resolveClaudeGatewayWindow(ctx, cfg)
 	controller.turnsDispatched = s.turnsDispatched
 	controller.telemetry = &s.telemetry
 	controller.onUsageLimitResetMissing = s.backfillUsageLimitReset
@@ -2860,6 +2861,9 @@ func (s *Service) Snapshot(ctx context.Context, id domain.SessionID) (Snapshot, 
 		// Fast and plan mode live with the controller, not in the stored row.
 		live := controller.Settings()
 		rows.Conversation.Settings.FastMode, rows.Conversation.Settings.PlanMode = live.FastMode, live.PlanMode
+		controller.gatewayWindow.apply(&rows.Conversation)
+	} else {
+		s.applyStoredClaudeWindow(ctx, record, &rows.Conversation)
 	}
 	rows.Conversation.MCPServers = s.fillMCPServerOrigins(ctx, id, record.Harness, record.Metadata.WorkspacePath, record.Metadata.WorkspaceRepoPath, rows.Conversation.MCPServers)
 
@@ -2982,6 +2986,9 @@ func (s *Service) SnapshotPage(ctx context.Context, id domain.SessionID, beforeS
 		// Fast and plan mode live with the controller, not in the stored row.
 		live := controller.Settings()
 		rows.Conversation.Settings.FastMode, rows.Conversation.Settings.PlanMode = live.FastMode, live.PlanMode
+		controller.gatewayWindow.apply(&rows.Conversation)
+	} else {
+		s.applyStoredClaudeWindow(ctx, record, &rows.Conversation)
 	}
 	rows.Conversation.MCPServers = s.fillMCPServerOrigins(ctx, id, record.Harness, record.Metadata.WorkspacePath, record.Metadata.WorkspaceRepoPath, rows.Conversation.MCPServers)
 	return Snapshot{
