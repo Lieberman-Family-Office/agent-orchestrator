@@ -247,6 +247,74 @@ func TestReplayActivitiesKeepLineageAndSeekCandidateIdentities(t *testing.T) {
 	}
 }
 
+func TestPersistentConversationQuestionsSeekPendingInputsOnActivePath(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s := sqlitetest.MustOpenAt(t, dir)
+	id, _ := seedForkedConversation(t, s)
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dir, "ao.db")))
+	mustNoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
+	_, err = raw.Exec(`UPDATE conversation_activities
+		SET kind = 'user_input', status = 'pending', detail_json = '{"persistentQuestion":true}'
+		WHERE id IN ('activity-r00', 'activity-r24', 'activity-c00', 'activity-c24', 'activity-n00')`)
+	mustNoError(t, err)
+	probe := &lineageProbe{db: raw}
+	for _, stage := range []string{"no statistics", "after ANALYZE"} {
+		if stage == "after ANALYZE" {
+			_, err = raw.Exec("ANALYZE")
+			mustNoError(t, err)
+		}
+		questions, err := gen.New(probe).ListPersistentConversationQuestions(ctx, id)
+		mustNoError(t, err)
+		var got []string
+		for _, question := range questions {
+			got = append(got, question.ID)
+		}
+		if !slices.Equal(got, []string{"activity-r00", "activity-c00", "activity-n00"}) {
+			t.Errorf("%s: visible questions = %v", stage, got)
+		}
+		if plan := probe.plan(t); !strings.Contains(plan, "(conversation_id=? AND kind=? AND status=?)") {
+			t.Errorf("%s: persistent questions did not seek pending inputs:\n%s", stage, plan)
+		}
+	}
+}
+
+func TestConversationPageSeeksTurnsByPageOrActiveState(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s := sqlitetest.MustOpenAt(t, dir)
+	id, _ := seedForkedConversation(t, s)
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dir, "ao.db"))+"?mode=ro")
+	mustNoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
+	probe := &lineageProbe{db: raw}
+	q := gen.New(probe)
+	check := func(alias, seek string) {
+		t.Helper()
+		plan := probe.plan(t)
+		for _, line := range strings.Split(plan, "\n") {
+			if strings.HasPrefix(line, "SEARCH "+alias+" ") && strings.Contains(line, seek) {
+				return
+			}
+		}
+		t.Errorf("expected %s lookup by %s:\n%s", alias, seek, plan)
+	}
+	_, err = q.SelectConversationMessagesPage(ctx, gen.SelectConversationMessagesPageParams{ConversationID: id, BeforeSequence: 111, PageLimit: 5, PageBytes: 4096})
+	mustNoError(t, err)
+	check("discarded", "(id=?)")
+	_, err = q.SelectConversationActivitiesPage(ctx, gen.SelectConversationActivitiesPageParams{ConversationID: id, BeforeSequence: 111, PageLimit: 5, PageBytes: 4096})
+	mustNoError(t, err)
+	check("discarded", "(id=?)")
+	_, err = q.SelectConversationTurnsPage(ctx, gen.SelectConversationTurnsPageParams{ConversationID: id, OldestSequence: 101, BeforeSequence: 111})
+	mustNoError(t, err)
+	check("conversation_turns", "(id=?)")
+	check("active", "(state=? AND conversation_id=?)")
+	_, err = q.ListConversationBatchedTurnsInRange(ctx, gen.ListConversationBatchedTurnsInRangeParams{ConversationID: id, FromSequence: 101, BeforeSequence: 111})
+	mustNoError(t, err)
+	check("member", "(promoted_to_turn_id=?)")
+}
+
 func TestLineageTurnQueriesAreBoundByConversation(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

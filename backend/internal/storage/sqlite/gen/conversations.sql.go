@@ -1974,7 +1974,7 @@ func (q *Queries) ListConversationBatchedTurns(ctx context.Context, conversation
 
 const listConversationBatchedTurnsInRange = `-- name: ListConversationBatchedTurnsInRange :many
 SELECT member.id, member.promoted_to_turn_id, member.batch_delivery_kind, member.batch_delivery_steer_id
-FROM conversation_turns AS member
+FROM conversation_turns AS member INDEXED BY idx_conversation_turns_batch_delivery
 WHERE member.conversation_id = ?1
   AND member.batched_input = 1
   AND member.batch_delivery_kind != ''
@@ -2294,7 +2294,7 @@ WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     FROM active_path path JOIN conversation_branches branch ON branch.id = path.branch_id
     WHERE branch.parent_branch_id IS NOT NULL
 )
-SELECT a.id, a.conversation_id, a.turn_id, a.sequence, a.revision, a.kind, a.status, a.summary, a.detail_json, a.request_id, a.provider_item_id, a.created_at, a.updated_at, a.command_output, a.command_output_truncated, a.streamed_text, a.streamed_text_truncated, a.branch_id FROM conversation_activities a
+SELECT a.id, a.conversation_id, a.turn_id, a.sequence, a.revision, a.kind, a.status, a.summary, a.detail_json, a.request_id, a.provider_item_id, a.created_at, a.updated_at, a.command_output, a.command_output_truncated, a.streamed_text, a.streamed_text_truncated, a.branch_id FROM conversation_activities a INDEXED BY idx_conversation_activities_pending
 JOIN active_path path ON path.branch_id = a.branch_id
 LEFT JOIN conversation_turns t ON t.id = a.turn_id
 WHERE a.conversation_id = ?1
@@ -3639,13 +3639,11 @@ WHERE conversation_activities.conversation_id = ?2
   AND conversation_activities.sequence < ?4
   AND (path.max_sequence IS NULL OR conversation_activities.sequence <= path.max_sequence)
   -- An AO action outlives its turn: rolling back does not undo a spawn or a kill.
-  AND (conversation_activities.turn_id IS NULL OR conversation_activities.kind = 'ao_action' OR conversation_activities.turn_id NOT IN (
-      SELECT discarded.id FROM conversation_turns AS discarded
-      WHERE discarded.conversation_id = ?2
-        AND (
-          discarded.rolled_back_at IS NOT NULL
-          OR discarded.state = 'cancelled'
-        )
+  AND (conversation_activities.kind = 'ao_action' OR NOT EXISTS (
+      SELECT 1 FROM conversation_turns AS discarded
+      WHERE discarded.id = conversation_activities.turn_id
+        AND discarded.conversation_id = ?2
+        AND (discarded.rolled_back_at IS NOT NULL OR discarded.state = 'cancelled')
   ))
 ORDER BY conversation_activities.sequence DESC
 LIMIT ?5
@@ -4695,15 +4693,16 @@ WHERE conversation_messages.conversation_id = ?2
   AND conversation_messages.sequence > ?3
   AND conversation_messages.sequence < ?4
   AND (path.max_sequence IS NULL OR conversation_messages.sequence <= path.max_sequence)
-  AND (conversation_messages.turn_id IS NULL OR conversation_messages.turn_id NOT IN (
-      SELECT discarded.id FROM conversation_turns AS discarded
-      WHERE discarded.conversation_id = ?2
+  AND NOT EXISTS (
+      SELECT 1 FROM conversation_turns AS discarded
+      WHERE discarded.id = conversation_messages.turn_id
+        AND discarded.conversation_id = ?2
         AND (
           discarded.rolled_back_at IS NOT NULL
           OR (discarded.promoted_to_turn_id IS NOT NULL AND discarded.batched_input = 0)
           OR discarded.state = 'cancelled'
         )
-  ))
+  )
 ORDER BY conversation_messages.sequence DESC
 LIMIT ?5
 ), page_budget(id, sequence, total_bytes, row_position) AS (
@@ -5486,6 +5485,22 @@ WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     FROM active_path AS path
     JOIN conversation_branches AS branch ON branch.id = path.branch_id
     WHERE branch.parent_branch_id IS NOT NULL
+), page_turns(id) AS (
+    SELECT active.id FROM conversation_turns AS active INDEXED BY idx_conversation_turns_active_state
+    WHERE active.conversation_id = ?1
+      AND active.state IN ('queued', 'running')
+    UNION
+    SELECT turn_id FROM conversation_messages
+    WHERE conversation_messages.conversation_id = ?1
+      AND turn_id IS NOT NULL
+      AND conversation_messages.sequence >= ?2
+      AND conversation_messages.sequence < ?3
+    UNION
+    SELECT turn_id FROM conversation_activities
+    WHERE conversation_activities.conversation_id = ?1
+      AND turn_id IS NOT NULL
+      AND conversation_activities.sequence >= ?2
+      AND conversation_activities.sequence < ?3
 )
 SELECT conversation_turns.id, conversation_turns.conversation_id, conversation_turns.handled_by_session_id, conversation_turns.provider_turn_id, conversation_turns.controller_generation, conversation_turns.state, conversation_turns.error_message, conversation_turns.requested_at, conversation_turns.started_at, conversation_turns.completed_at, conversation_turns.diff_json, conversation_turns.rolled_back_at, conversation_turns.plan_json, conversation_turns.branch_id, conversation_turns.promotion_started_at, conversation_turns.promoted_to_turn_id, conversation_turns.retry_of_turn_id, conversation_turns.handled_by_review_id, conversation_turns.interrupt_target_provider_turn_id, conversation_turns.interrupt_delivered, conversation_turns.usage_limit_resets_at, conversation_turns.usage_limit_auto_resume, conversation_turns.usage_limit_resume_error, conversation_turns.batched_input, conversation_turns.provider_input_text, conversation_turns.failure_code, conversation_turns.batch_delivery_kind, conversation_turns.batch_delivery_steer_id, conversation_turns.artifacts_json, conversation_turns.snapshot_coverage, conversation_turns.snapshot_reason, conversation_turns.released_after_sequence, conversation_turns.released_rank, conversation_turns.provider_switch_json,
        EXISTS (
@@ -5505,7 +5520,8 @@ SELECT conversation_turns.id, conversation_turns.conversation_id, conversation_t
              AND event.conversation_id = conversation_turns.conversation_id
              AND event.role = 'user' AND event.origin = 'automation'
        ) AS has_event_prompt
-FROM conversation_turns
+FROM page_turns
+CROSS JOIN conversation_turns ON conversation_turns.id = page_turns.id
 JOIN active_path AS path ON path.branch_id = conversation_turns.branch_id
 WHERE conversation_turns.conversation_id = ?1
   AND conversation_turns.promoted_to_turn_id IS NULL
@@ -5520,22 +5536,6 @@ WHERE conversation_turns.conversation_id = ?1
         AND lineage_activity.conversation_id = conversation_turns.conversation_id
         AND lineage_activity.sequence <= path.max_sequence
   ))
-  AND (
-    conversation_turns.state IN ('queued', 'running')
-    OR conversation_turns.id IN (
-      SELECT turn_id FROM conversation_messages
-      WHERE conversation_messages.conversation_id = ?1
-        AND turn_id IS NOT NULL
-        AND conversation_messages.sequence >= ?2
-        AND conversation_messages.sequence < ?3
-      UNION
-      SELECT turn_id FROM conversation_activities
-      WHERE conversation_activities.conversation_id = ?1
-        AND turn_id IS NOT NULL
-        AND conversation_activities.sequence >= ?2
-        AND conversation_activities.sequence < ?3
-    )
-  )
 ORDER BY conversation_turns.requested_at, conversation_turns.rowid
 `
 
