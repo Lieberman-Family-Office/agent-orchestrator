@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -8404,6 +8406,106 @@ func testStartSettlesWorkLeftByAKilledController(t *testing.T, queuedOnly bool) 
 	}
 	if got := snapshot.Activities[0].Status; got == domain.ActivityStatusPending {
 		t.Error("approval left pending by a dead controller; the user can never answer it")
+	}
+}
+
+func TestClaudeGatewayContextWindowInSnapshots(t *testing.T) {
+	const routed = "cc/claude-opus-5-5(high)"
+	for _, tc := range []struct {
+		name, model, compact, disabled string
+		want                           int64
+	}{
+		{"default profile", "", "", "", 1_000_000},
+		{"orchestrator", "default", "", "", 1_000_000},
+		{"opus alias", "opus", "", "", 1_000_000},
+		{"extended alias", "opus[1m]", "", "", 1_000_000},
+		{"explicit route", routed, "1m", "", 1_000_000},
+		{"different model", "sonnet", "", "", 200_000},
+		{"explicit smaller window", "opus", "200k", "", 200_000},
+		{"disabled", "opus", "", "1", 200_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := t.TempDir()
+			settings := `{"model":"cc/claude-opus-5-5(high)","env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"cc/claude-opus-5-5(high)","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"1000000"}}`
+			if err := os.WriteFile(filepath.Join(profile, "settings.json"), []byte(settings), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			h := newHarnessInWorkspace(t, nil, func(st *sqlite.Store) chatsvc.Store { return st }, domain.HarnessClaudeCode, t.TempDir(), func(cfg *chatsvc.StartConfig) {
+				cfg.Model, cfg.AutoCompactWindow = tc.model, tc.compact
+				cfg.Env = map[string]string{
+					"CLAUDE_CONFIG_DIR": profile, "ANTHROPIC_MODEL": "", "ANTHROPIC_BASE_URL": "http://127.0.0.1:20128",
+					"CLAUDE_CODE_USE_BEDROCK": "0", "CLAUDE_CODE_USE_VERTEX": "0", "CLAUDE_CODE_USE_FOUNDRY": "0",
+					"CLAUDE_CODE_DISABLE_1M_CONTEXT": tc.disabled,
+				}
+			})
+			ctx := context.Background()
+			if err := h.st.RecordUsage(ctx, h.ctrl.ConversationID(), domain.ConversationUsage{ContextUsed: 809_322, ContextWindow: 200_000}); err != nil {
+				t.Fatal(err)
+			}
+			page, err := h.svc.SnapshotPage(ctx, testSession, 0, 0, 10)
+			if err != nil || page.Usage == nil || page.Usage.ContextWindow != tc.want || page.Usage.ContextUsed != 809_322 {
+				t.Errorf("existing usage = %+v, want window %d, err=%v", page.Usage, tc.want, err)
+			}
+			h.conv.emit(ports.ChatEvent{Kind: ports.ChatEventUsage, Usage: &ports.ChatUsage{ContextKnown: true, ContextUsed: 90_000, ContextWindow: 200_000}})
+			h.awaitSnapshot(t, func(s store.ConversationSnapshot) bool {
+				return s.Conversation.Usage != nil && s.Conversation.Usage.ContextUsed == 90_000
+			})
+			full, err := h.svc.Snapshot(ctx, testSession)
+			if err != nil || full.Usage == nil || full.Usage.ContextWindow != tc.want || full.Usage.ContextUsed != 90_000 {
+				t.Errorf("fresh usage = %+v, want window %d, err=%v", full.Usage, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestClaudeGatewayProfileSurvivesStopAndRespectsReroutes(t *testing.T) {
+	ctx := context.Background()
+	profile := t.TempDir()
+	settings := `{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example","ANTHROPIC_DEFAULT_OPUS_MODEL":"cc/claude-opus-5-5(high)","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"1m"}}`
+	if err := os.WriteFile(filepath.Join(profile, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"CLAUDE_CONFIG_DIR": profile, "CLAUDE_CODE_USE_BEDROCK": "0", "CLAUDE_CODE_USE_VERTEX": "0", "CLAUDE_CODE_USE_FOUNDRY": "0", "CLAUDE_CODE_DISABLE_1M_CONTEXT": "0"}
+	h := newHarnessInWorkspace(t, nil, func(st *sqlite.Store) chatsvc.Store { return st }, domain.HarnessClaudeCode, t.TempDir(), func(cfg *chatsvc.StartConfig) {
+		cfg.Env, cfg.Model = env, "opus"
+	})
+	project, ok, err := h.st.GetProject(ctx, string(testProject))
+	if err != nil || !ok {
+		t.Fatalf("read project: found=%v err=%v", ok, err)
+	}
+	project.Config.Env = env
+	if err := h.st.UpsertProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	id := h.ctrl.ConversationID()
+	if err := h.st.RecordUsage(ctx, id, domain.ConversationUsage{ContextUsed: 345_678, ContextWindow: 200_000}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int64) {
+		t.Helper()
+		page, err := h.svc.SnapshotPage(ctx, testSession, 0, 0, 10)
+		if err != nil || page.Usage == nil || page.Usage.ContextWindow != want {
+			t.Errorf("usage=%+v want window %d err=%v", page.Usage, want, err)
+		}
+	}
+	check(1_000_000)
+	for _, from := range []string{"opus", "sonnet"} {
+		if err := h.st.RecordModelReroute(ctx, id, domain.ConversationModelReroute{FromModel: from, ToModel: "claude-haiku-4-5", At: h.now()}); err != nil {
+			t.Fatal(err)
+		}
+		if from == "opus" {
+			check(200_000)
+		} else {
+			check(1_000_000)
+		}
+	}
+	if err := h.svc.Stop(ctx, testSession); err != nil {
+		t.Fatal(err)
+	}
+	check(1_000_000)
+	stored, err := h.st.ConversationForSession(ctx, testSession)
+	if err != nil || stored.Usage == nil || stored.Usage.ContextWindow != 200_000 {
+		t.Fatalf("provider usage changed: %+v err=%v", stored.Usage, err)
 	}
 }
 

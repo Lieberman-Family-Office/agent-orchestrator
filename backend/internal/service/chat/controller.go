@@ -407,7 +407,8 @@ type Controller struct {
 	// cumulative accounting across separate events. Writing either half as a full
 	// replacement erases the other half and turns a percentage meter into a bare
 	// token count.
-	usage domain.ConversationUsage
+	usage         domain.ConversationUsage
+	gatewayWindow claudeGatewayWindow
 	// turnlessPlanItemID keys the plan row of the agent's current run of work
 	// outside any turn; see planItemID. Cleared when an event names a turn.
 	turnlessPlanItemID string
