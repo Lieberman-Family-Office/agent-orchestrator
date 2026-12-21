@@ -1061,6 +1061,7 @@ func TestSessionsAPI_ListWorkspaceTree(t *testing.T) {
 }
 
 func (f *fakeSessionService) InvalidateWorkspaceCache(_ domain.SessionID) {}
+func (f *fakeSessionService) InvalidateArtifacts(_ domain.SessionID)      {}
 
 func TestInterruptedResumeNeverFallsBackToSingleSession(t *testing.T) {
 	srv := newSessionTestServer(t, newFakeSessionService())

@@ -442,6 +442,67 @@ func TestTrackLeavesBlobCleanupToTheCaptureLock(t *testing.T) {
 	}
 }
 
+type countingArtifactStore struct {
+	*sqlite.Store
+	reads int
+}
+
+func (s *countingArtifactStore) ListSessionArtifactsForSessions(ctx context.Context, ids []domain.SessionID) (map[domain.SessionID][]domain.SessionArtifactRecord, error) {
+	s.reads += len(ids)
+	return s.Store.ListSessionArtifactsForSessions(ctx, ids)
+}
+
+func TestBulkListReusesTrackedFilesButGetReadsDisk(t *testing.T) {
+	h := newHarness(t)
+	for i := range 256 {
+		h.write(fmt.Sprintf("out/%03d.md", i), "v1")
+	}
+	if _, err := h.store.UpdateSessionArtifactOutput(h.ctx, h.sess.ID, h.dir, domain.SessionOutputArtifact); err != nil {
+		t.Fatal(err)
+	}
+	store := &countingArtifactStore{Store: h.store}
+	svc := sessionsvc.NewWithDeps(sessionsvc.Deps{Store: store, DataDir: h.cap.dataDir, ArtifactTracker: h.cap})
+	list := func() []domain.SessionArtifactFile {
+		t.Helper()
+		page, err := svc.ListPage(h.ctx, sessionsvc.ListFilter{})
+		if err != nil || len(page.Sessions) != 1 || page.Sessions[0].OutputType != domain.SessionOutputArtifact {
+			t.Fatalf("list: %v, sessions: %d", err, len(page.Sessions))
+		}
+		return page.Sessions[0].ArtifactFiles
+	}
+	h.tick()
+	first := list()
+	if len(first) != 256 || first[0].ID == "" {
+		t.Fatalf("expected 256 tracked files, got %d", len(first))
+	}
+	first[0].ShareURL = "https://example.test/link"
+	if next := list(); next[0].ShareURL != "" || next[0].ID != first[0].ID || store.reads != 0 {
+		t.Fatalf("expected isolated lists from the capture, got %+v, artifact reads: %d", next[0], store.reads)
+	}
+	if _, err := svc.RegisterArtifacts(h.ctx, h.sess.ID, "", []string{"out/000.md"}); err != nil {
+		t.Fatal(err)
+	}
+	if !list()[0].Registered {
+		t.Fatal("list missed a new registration")
+	}
+	h.write("out/000.md", "edited")
+	if err := os.Remove(filepath.Join(h.dir, "out", "001.md")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.Get(h.ctx, h.sess.ID)
+	if err != nil || len(got.ArtifactFiles) != 255 || got.ArtifactFiles[0].Size != 6 {
+		t.Fatalf("detail did not read the edited and deleted files: %v", err)
+	}
+	if next := list(); len(next) != 255 || next[0].Size != 6 || !next[0].Registered {
+		t.Fatal("list did not pick up the detail scan")
+	}
+	h.write("out/new.md", "new")
+	h.cap.now = func() time.Time { return time.Now().Add(time.Minute) }
+	if len(list()) != 256 {
+		t.Fatal("list did not refresh an unwatched nested change after expiry")
+	}
+}
+
 func TestTrackFromBatchedSessionRowsKeepsDestinationHistory(t *testing.T) {
 	h := newHarness(t)
 	h.write("report.html", "original")

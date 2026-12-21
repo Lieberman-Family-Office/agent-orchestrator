@@ -195,6 +195,7 @@ func (c *SessionsController) streamArtifactChanges(w http.ResponseWriter, r *htt
 	w.WriteHeader(http.StatusOK)
 	// The watch cannot report a write made before it existed, so a client
 	// rereads once on ready.
+	c.Svc.InvalidateArtifacts(sess.ID)
 	if _, err := fmt.Fprint(w, "event: ready\ndata: {}\n\n"); err != nil {
 		return
 	}
@@ -210,6 +211,7 @@ func (c *SessionsController) streamArtifactChanges(w http.ResponseWriter, r *htt
 			if !ok {
 				return
 			}
+			c.Svc.InvalidateArtifacts(sess.ID)
 			if _, err := fmt.Fprint(w, "event: artifacts_changed\ndata: {}\n\n"); err != nil {
 				return
 			}
