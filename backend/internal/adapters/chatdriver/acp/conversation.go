@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	eventBuffer = 4096
+	eventBuffer = 512
 	// approvalWait bounds an unanswered permission request. Questions have no
 	// such bound (see requestInput).
 	approvalWait = 30 * time.Minute
@@ -85,6 +85,7 @@ type parkedInput struct {
 	result        chan ports.ChatInputResponse
 	ready         chan struct{}
 	turnID        string
+	localOnly     bool
 }
 
 type toolState struct {
@@ -180,6 +181,8 @@ type conversation struct {
 	sessionID          string
 	reportedSessionID  string
 	reportedServers    map[string]ports.ChatMCPServer
+	// askedServerOrigins stops askServerOrigins repeating a call that worked.
+	askedServerOrigins bool
 	capabilities       ports.ChatCapabilities
 	prepared           *preparedTurn
 	activeTurn         string
@@ -243,9 +246,16 @@ type conversation struct {
 	// unofferedModel is the optional model the session was opened on but the
 	// agent does not offer, so applyTurnSettings left the agent's own model in
 	// place. It is the session's model, not a switch, on later sends.
-	unofferedModel    string
-	permissionMode    ports.PermissionMode
-	permissionFor     PermissionPolicy
+	unofferedModel  string
+	appliedMode     string
+	permissionMode  ports.PermissionMode
+	autoModeRefusal string
+	permissionFor   PermissionPolicy
+	// noFileEdits refuses every edit-kind tool call outside writableDir, whatever
+	// the permission mode: an Orchestrator V2 orchestrator writes only its
+	// artifacts.
+	noFileEdits       bool
+	writableDir       string
 	initialPermission ports.PermissionMode
 	validateSettings  TurnSettingsValidator
 	extensionFor      ClientExtensionHandler
@@ -345,6 +355,7 @@ type conversation struct {
 	mcpSignIn                    func(context.Context, *acpsdk.ClientSideConnection, acpsdk.SessionId, string) (string, error)
 	mcpToggle                    func(context.Context, *acpsdk.ClientSideConnection, acpsdk.SessionId, string, bool) error
 	historyNotice                func(string) bool
+	agentNotice                  func(string, map[string]any) bool
 	hideCommand                  func(acpsdk.AvailableCommand) bool
 	nativeTasksUnsupported       atomic.Bool
 	backgroundWatching           atomic.Bool
@@ -361,7 +372,12 @@ type conversation struct {
 	// plansSpanTurns: see Config.PlansSpanTurns.
 	plansSpanTurns bool
 	// toolsOutliveTurn: see Config.ToolsOutliveTurn.
-	toolsOutliveTurn bool
+	toolsOutliveTurn        bool
+	pendingQuestionFallback bool
+	pendingQuestionDelay    time.Duration
+	pendingQuestion         *pendingQuestionState
+	questionContinuation    *questionContinuation
+	elicitationActive       bool
 	// cycle is work the agent is running on its own between AO's turns; see
 	// providerCycle. providerReportsState records that the agent reports its
 	// own running and idle states, so its idle, not quiet, ends a cycle.
@@ -613,6 +629,7 @@ func (c *conversation) start(
 	c.permissionFor = permissionFor
 	c.initialPermission = ports.NormalizePermissionMode(initialPermission)
 	c.permissionMode = c.initialPermission
+	c.appliedMode = ""
 	c.validateSettings = validateSettings
 	c.legacyModel = models != nil
 	c.modelConfigOption = slices.ContainsFunc(configOptions, func(option acpsdk.SessionConfigOption) bool {
@@ -979,6 +996,11 @@ func (c *conversation) markRestored(id, value string) {
 		return
 	}
 	c.applyAcceptedConfigOption(id, ports.ChatConfigOptionValue{Select: value})
+	if id == "mode" {
+		c.mu.Lock()
+		c.appliedMode = value
+		c.mu.Unlock()
+	}
 	c.mu.Lock()
 	if c.restoredFrom == nil {
 		c.restoredFrom = make(map[string]string)
@@ -996,6 +1018,11 @@ func (c *conversation) revertRestored(id string) {
 	c.mu.Unlock()
 	if ok {
 		c.applyAcceptedConfigOption(id, ports.ChatConfigOptionValue{Select: previous})
+		if id == "mode" {
+			c.mu.Lock()
+			c.appliedMode = previous
+			c.mu.Unlock()
+		}
 	}
 }
 
@@ -1081,6 +1108,7 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
 	if !legacyModel {
 		options = c.expandModelVariant(options)
 	}
+	modelChanged := false
 	applyOption := func(option SessionOption) error {
 		if option.ID == "" || option.Value == "" {
 			return nil
@@ -1114,6 +1142,7 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
 			return err
 		}
 		if option.ID == "model" {
+			modelChanged = true
 			c.mu.Lock()
 			c.unofferedModel = ""
 			c.mu.Unlock()
@@ -1131,6 +1160,7 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
 		}
 	}
 	effectiveApproval := settings.Approval
+	refusal := ""
 	if modeFor != nil {
 		if mode := modeFor(settings.Approval); mode != "" {
 			// Some ACP agents rebuild their permission modes after a model switch.
@@ -1145,13 +1175,38 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
 					}
 				}
 			}
-			if _, err := c.conn.SetSessionMode(ctx, acpsdk.SetSessionModeRequest{
-				SessionId: acpsdk.SessionId(sessionID), ModeId: acpsdk.SessionModeId(mode),
-			}); err != nil {
-				if isACPMethodNotFound(err) {
-					return errors.Errorf("%w: session/set_mode %q", ErrACPSetterUnsupported, mode)
+			c.mu.Lock()
+			appliedMode := c.appliedMode
+			prevRefusal := c.autoModeRefusal
+			c.mu.Unlock()
+			currentMode := c.configOptionCurrent("mode")
+			if catalogStale || modelChanged || prevRefusal != "" || appliedMode != mode || (currentMode != "" && currentMode != mode) {
+				setMode := func(mode string) error {
+					_, err := c.conn.SetSessionMode(ctx, acpsdk.SetSessionModeRequest{
+						SessionId: acpsdk.SessionId(sessionID), ModeId: acpsdk.SessionModeId(mode),
+					})
+					return err
 				}
-				return errors.Errorf("set ACP session mode %q: %w", mode, err)
+				err := setMode(mode)
+				// Claude lists Auto even when its settings turn it off, and refuses it only here.
+				if refusal = autoModeRefusal(err); refusal != "" {
+					mode = "default"
+					effectiveApproval = ports.PermissionModeDefault
+					err = setMode(mode)
+				}
+				if err != nil {
+					c.mu.Lock()
+					c.appliedMode = ""
+					c.mu.Unlock()
+					if isACPMethodNotFound(err) {
+						return errors.Errorf("%w: session/set_mode %q", ErrACPSetterUnsupported, mode)
+					}
+					return errors.Errorf("set ACP session mode %q: %w", mode, err)
+				}
+				c.mu.Lock()
+				c.appliedMode = mode
+				c.mu.Unlock()
+				c.applyAcceptedConfigOption("mode", ports.ChatConfigOptionValue{Select: mode})
 			}
 		}
 	}
@@ -1165,6 +1220,7 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
 	c.mu.Lock()
 	if settings.Approval != "" {
 		c.permissionMode = ports.NormalizePermissionMode(effectiveApproval)
+		c.autoModeRefusal = refusal
 	}
 	if reapply {
 		c.reapplySettings = false
@@ -1371,6 +1427,7 @@ func (c *conversation) finishPrompt(
 		c.mu.Unlock()
 		return
 	}
+	staleQuestion := c.cancelPendingQuestionLocked()
 	c.settlingTurn = turnID
 	interrupt := c.interrupt
 	isCompaction := c.compactingTurnID != "" && c.compactingTurnID == turnID
@@ -1383,6 +1440,7 @@ func (c *conversation) finishPrompt(
 		turnModel = c.turnModel
 	}
 	c.mu.Unlock()
+	stopPendingQuestion(staleQuestion)
 	interruptRequested := interrupt != nil && interrupt.turnID == turnID
 	// The children's last steps and reports belong to this turn: file them
 	// before it settles.
@@ -1628,6 +1686,7 @@ func (c *conversation) Compact(ctx context.Context) (ports.ChatCompactionResult,
 	c.turnModel = c.configOptionCurrentLocked("model")
 	c.compactingTurnID = id
 	c.compactionBefore = before
+	c.appliedMode = ""
 	c.compactionSummary = ""
 	c.compactionFailure = ""
 	c.compactionSkipped = false
@@ -2183,7 +2242,9 @@ func (c *conversation) Interrupt(ctx context.Context, providerTurnID string) err
 	}
 	attempt := &interruptAttempt{turnID: active, done: make(chan struct{})}
 	c.interrupt = attempt
+	staleQuestion := c.cancelPendingQuestionLocked()
 	c.mu.Unlock()
+	stopPendingQuestion(staleQuestion)
 
 	err := c.conn.Cancel(ctx, acpsdk.CancelNotification{SessionId: acpsdk.SessionId(sessionID)})
 	c.mu.Lock()
@@ -2404,7 +2465,9 @@ func (c *conversation) closeProvider(terminate, closeSession bool) error {
 		c.detaching = persistent && !terminate
 		cancel := c.turnCancel
 		sessionID := c.sessionID
+		staleQuestion := c.cancelPendingQuestionLocked()
 		c.mu.Unlock()
+		stopPendingQuestion(staleQuestion)
 		if persistent && !terminate {
 			_ = c.legacyWire.reader.Close()
 			closeErr = c.proc.stop()

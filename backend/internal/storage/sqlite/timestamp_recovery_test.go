@@ -274,11 +274,13 @@ func TestOpenMessageAfterLegacyWriterReentry(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			// A legacy writer can add these rows after startup has completed.
-			s, err := Open(dir)
+			repaired := make(chan struct{})
+			s, err := openWithTimestampOptions(dir, timestampOpenOptions{fenceBudget: timestampFenceTimeout, repairDone: repaired})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer s.Close()
+			<-repaired
 			db := openMigratedTestDBIn(t, dir)
 			const good = "2026-10-21 16:15:40.123456789 +0000 UTC"
 			updated := legacy
