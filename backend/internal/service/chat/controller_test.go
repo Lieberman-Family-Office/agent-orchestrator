@@ -8419,14 +8419,18 @@ func TestClaudeGatewayContextWindowInSnapshots(t *testing.T) {
 		{"orchestrator", "default", "", "", 1_000_000},
 		{"opus alias", "opus", "", "", 1_000_000},
 		{"extended alias", "opus[1m]", "", "", 1_000_000},
-		{"explicit route", routed, "1m", "", 1_000_000},
+		{"explicit 5.5 route", routed, "1m", "", 1_000_000},
+		{"explicit 5.6 route", "cc/claude-opus-5-6(xhigh)", "1m", "", 1_000_000},
+		{"bare 5.6 route", "cc/claude-opus-5-6", "", "", 1_000_000},
+		{"unknown version", "cc/claude-opus-5-60(high)", "", "", 200_000},
+		{"unknown effort", "cc/claude-opus-5-6(other)", "", "", 200_000},
 		{"different model", "sonnet", "", "", 200_000},
 		{"explicit smaller window", "opus", "200k", "", 200_000},
 		{"disabled", "opus", "", "1", 200_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			profile := t.TempDir()
-			settings := `{"model":"cc/claude-opus-5-5(high)","env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"cc/claude-opus-5-5(high)","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"1000000"}}`
+			settings := `{"model":"cc/claude-opus-5-6(xhigh)","env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"cc/claude-opus-5-6(xhigh)","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"1000000"}}`
 			if err := os.WriteFile(filepath.Join(profile, "settings.json"), []byte(settings), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -8489,6 +8493,12 @@ func TestClaudeGatewayProfileSurvivesStopAndRespectsReroutes(t *testing.T) {
 		}
 	}
 	check(1_000_000)
+	for _, to := range []string{"claude-opus-5-5", "claude-opus-5-6", "cc/claude-opus-5-6(xhigh)"} {
+		if err := h.st.RecordModelReroute(ctx, id, domain.ConversationModelReroute{FromModel: "opus", ToModel: to, At: h.now()}); err != nil {
+			t.Fatal(err)
+		}
+		check(1_000_000)
+	}
 	for _, from := range []string{"opus", "sonnet"} {
 		if err := h.st.RecordModelReroute(ctx, id, domain.ConversationModelReroute{FromModel: from, ToModel: "claude-haiku-4-5", At: h.now()}); err != nil {
 			t.Fatal(err)

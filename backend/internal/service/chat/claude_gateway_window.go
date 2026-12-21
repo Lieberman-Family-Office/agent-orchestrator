@@ -9,7 +9,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
 )
 
-var routedOpus55 = regexp.MustCompile(`^cc/claude-opus-5-5(\((low|medium|high|xhigh|max)\))?$`)
+var routedMillionTokenOpus = regexp.MustCompile(`^cc/claude-opus-5-[56](\((low|medium|high|xhigh|max)\))?$`)
 
 type claudeGatewayWindow struct {
 	enabled, defaultOpus, opusAlias bool
@@ -34,10 +34,10 @@ func resolveClaudeGatewayWindow(ctx context.Context, cfg StartConfig) claudeGate
 	default:
 		return claudeGatewayWindow{}
 	}
-	opus := routedOpus55.MatchString(settings.Env["ANTHROPIC_DEFAULT_OPUS_MODEL"])
+	opus := routedMillionTokenOpus.MatchString(settings.Env["ANTHROPIC_DEFAULT_OPUS_MODEL"])
 	return claudeGatewayWindow{
 		enabled:     true,
-		defaultOpus: routedOpus55.MatchString(settings.Model) || (isOpusAlias(settings.Model) && opus),
+		defaultOpus: routedMillionTokenOpus.MatchString(settings.Model) || (isOpusAlias(settings.Model) && opus),
 		opusAlias:   opus,
 	}
 }
@@ -65,7 +65,7 @@ func (w claudeGatewayWindow) matches(model string) bool {
 	case isOpusAlias(model):
 		return w.opusAlias
 	default:
-		return routedOpus55.MatchString(model)
+		return routedMillionTokenOpus.MatchString(model)
 	}
 }
 
@@ -81,7 +81,7 @@ func (w claudeGatewayWindow) apply(record *domain.ConversationRecord) {
 		return
 	}
 	if r := record.ModelReroute; r != nil && (r.FromModel == "" || model == "" || r.FromModel == model) {
-		if r.ToModel != "claude-opus-5-5" && !routedOpus55.MatchString(r.ToModel) {
+		if r.ToModel != "claude-opus-5-5" && r.ToModel != "claude-opus-5-6" && !routedMillionTokenOpus.MatchString(r.ToModel) {
 			return
 		}
 	}
