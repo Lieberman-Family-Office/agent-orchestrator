@@ -1,5 +1,5 @@
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { DashboardSession } from "./api";
 import { createContext, createElement, useContext, useImperativeHandle, Fragment } from "react";
 
@@ -128,6 +128,12 @@ const session: DashboardSession = {
 	lastActivityAt: "2026-10-08T00:00:00Z",
 };
 
+// The board redraws its rows when the minute changes, so a test of what stays put holds the clock still.
+function holdClock() {
+	const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+	onTestFinished(() => { clock.mockRestore(); });
+}
+
 describe("WorkerListRow", () => {
 	// FlatList's default window (21 viewports) kept ~200 rows mounted, so opening
 	// a long Archive built them all at once and stalled the board.
@@ -179,6 +185,7 @@ describe("WorkerListRow", () => {
 		act(() => renderer.unmount());
 	});
 	it("keeps the board data and bound worker actions stable across notification publications", () => {
+		holdClock();
 		const sessions = Array.from({ length: 120 }, (_, index) => ({ ...session, id: String(index) }));
 		const board = <WorkerBoardList sessions={sessions} contentBottomInset={0} refreshing={false} onRefresh={vi.fn()} />;
 		let renderer!: ReactTestRenderer;
@@ -288,6 +295,7 @@ describe("switching the board's filter", () => {
 		.filter((row: { kind: string }) => row.kind === "session").map((row: { session: DashboardSession }) => row.session.id);
 
 	it("keeps the rows both boards share instead of building them again", () => {
+		holdClock();
 		let renderer!: ReactTestRenderer;
 		act(() => { renderer = create(render([a, b], "all|all")); });
 		counters.renders = 0;
