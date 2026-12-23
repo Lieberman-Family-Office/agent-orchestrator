@@ -67,7 +67,7 @@ test("renderer: finish skipped agent setup before explicitly sending a disposabl
 	ready = true;
 	await page.keyboard.press("Escape");
 	await page.reload();
-	await expect(page.getByRole("button", { name: "Open a local folder" })).toBeVisible();
+	await expect(page.getByRole("combobox", { name: "Message the agent" })).toBeVisible();
 	await expect.poll(() => page.evaluate(() => localStorage.getItem("ao.firstRun.agentSetupSkipped"))).toBeNull();
 	expect(sends).toBe(0);
 	await page.goto(`/#/new?project=${projectId}`);

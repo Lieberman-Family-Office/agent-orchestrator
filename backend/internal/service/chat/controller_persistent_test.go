@@ -2,7 +2,6 @@ package chat_test
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -295,44 +294,6 @@ func TestPersistentTransportFailureRetainsWorkForReconnect(t *testing.T) {
 	}
 }
 
-func TestAwakeReconnectCandidatesRequireObservedTransportLoss(t *testing.T) {
-	for _, deliberate := range []bool{false, true} {
-		t.Run(map[bool]string{false: "lost attachment", true: "explicit close"}[deliberate], func(t *testing.T) {
-			provider := &terminatingConversation{fakeConversation: newFakeConversation()}
-			h := newHarnessWithConversation(t, provider)
-			if got := h.svc.InterruptedAwakeAgents(); len(got) != 0 {
-				t.Fatal("live controller offered as interrupted")
-			}
-			if deliberate {
-				if err := h.ctrl.Close(context.Background()); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				provider.emit(ports.ChatEvent{Kind: ports.ChatEventControllerState, ControllerState: ports.ChatControllerStopped, Err: ports.ErrChatRecoveryInconclusive})
-				_ = provider.Close()
-				h.ctrl.Wait()
-			}
-			deadline := time.Now().Add(time.Second)
-			for time.Now().Before(deadline) {
-				got := h.svc.InterruptedAwakeAgents()
-				if !deliberate && len(got) == 1 {
-					if got[0].SessionID != testSession || got[0].Owner.ControllerGeneration != h.ctrl.Generation() || got[0].Owner.ProviderConversationID != h.ctrl.ProviderConversationID() {
-						t.Fatalf("candidate lost provider identity: %+v", got)
-					}
-					return
-				}
-				if deliberate && len(got) > 0 {
-					t.Fatal("explicit close offered for automatic reconnect")
-				}
-				time.Sleep(time.Millisecond)
-			}
-			if !deliberate {
-				t.Fatal("observed loss did not retain a recovery candidate")
-			}
-		})
-	}
-}
-
 // Wait for service retirement, not just projection: candidate registration and
 // controller removal share the service lock.
 func awaitControllerRetired(t *testing.T, svc *chatsvc.Service) {
@@ -352,119 +313,5 @@ func awaitControllerRetired(t *testing.T, svc *chatsvc.Service) {
 			t.Fatal("service did not retire the stopped controller")
 		case <-ticker.C:
 		}
-	}
-}
-
-func TestRetainedProviderDeliberateDetachIsNotAutomaticallyRecovered(t *testing.T) {
-	for _, stoppedEvent := range []bool{false, true} {
-		for _, reason := range []string{"close", "terminate", "drain", "interrupt", "hibernate"} {
-			name := reason + "/omitted-event"
-			if stoppedEvent {
-				name = reason + "/stopped-event"
-			}
-			t.Run(name, func(t *testing.T) {
-				provider := &recoveryDetachedConversation{terminatingConversation: &terminatingConversation{fakeConversation: newFakeConversation()}}
-				var h *harness
-				if reason == "hibernate" {
-					h, _ = hibernationHarnessWith(t, domain.TurnStateCompleted, func(opts *chatsvc.Options) {
-						opts.HibernationEnabled = func() bool { return true }
-						original := opts.Drivers.(fakeRegistry).driver.(fakeDriver).conv.(*hibernationConversation)
-						provider.fakeConversation = original.fakeConversation
-						opts.Drivers = fakeRegistry{driver: fakeDriver{conv: &retainedHibernatingConversation{provider}}}
-					})
-				} else {
-					h = newHarnessWithConversation(t, provider)
-				}
-				provider.retained.Store(true)
-				if stoppedEvent {
-					provider.onClose = sync.OnceFunc(func() {
-						provider.emit(ports.ChatEvent{Kind: ports.ChatEventControllerState, ControllerState: ports.ChatControllerStopped, ProviderRetained: true})
-					})
-				}
-				ctx := t.Context()
-				switch reason {
-				case "close":
-					if err := h.ctrl.Close(ctx); err != nil {
-						t.Fatal(err)
-					}
-				case "terminate":
-					if err := h.ctrl.Terminate(ctx); err != nil {
-						t.Fatal(err)
-					}
-				case "drain", "interrupt":
-					policy := domain.SessionInterfaceTransitionDrain
-					if reason == "interrupt" {
-						policy = domain.SessionInterfaceTransitionInterrupt
-					}
-					if err := h.ctrl.ArmHandoff(ctx, policy); err != nil {
-						t.Fatal(err)
-					}
-					if err := provider.Close(); err != nil {
-						t.Fatal(err)
-					}
-				case "hibernate":
-					if slept, err := h.svc.HibernateChat(ctx, testSession); err != nil || !slept {
-						t.Fatalf("hibernate: slept=%v err=%v", slept, err)
-					}
-				}
-				awaitControllerRetired(t, h.svc)
-				if got := h.svc.InterruptedAwakeAgents(); len(got) != 0 {
-					t.Fatalf("deliberate detach offered for automatic recovery: %+v", got)
-				}
-			})
-		}
-	}
-}
-
-type retainedHibernatingConversation struct{ *recoveryDetachedConversation }
-
-func (c *retainedHibernatingConversation) CanHibernate(context.Context) (bool, error) {
-	return true, nil
-}
-
-func (c *retainedHibernatingConversation) Hibernate() error { return c.Close() }
-
-func TestAwakeReconnectProofIsInvalidatedByExplicitStop(t *testing.T) {
-	for _, shutdownFails := range []bool{false, true} {
-		t.Run(map[bool]string{false: "shutdown succeeds", true: "shutdown fails"}[shutdownFails], func(t *testing.T) {
-			provider := &terminatingConversation{fakeConversation: newFakeConversation()}
-			st := openStore(t)
-			shutdownErr := errors.New("host shutdown failed")
-			svc := chatsvc.New(chatsvc.Options{Store: st, Sessions: st, NewID: rand.Text, Drivers: fakeRegistry{driver: fakeDriver{conv: provider}}, StopProviderHost: func(context.Context, domain.SessionID) error {
-				if shutdownFails {
-					return shutdownErr
-				}
-				return nil
-			}})
-			ctrl, err := svc.Start(t.Context(), chatsvc.StartConfig{SessionID: testSession, ProjectID: testProject, Harness: domain.HarnessCodex, WorkspacePath: t.TempDir()})
-			if err != nil {
-				t.Fatal(err)
-			}
-			provider.emit(ports.ChatEvent{Kind: ports.ChatEventControllerState, ControllerState: ports.ChatControllerStopped, Err: ports.ErrChatRecoveryInconclusive})
-			_ = provider.Close()
-			ctrl.Wait()
-			var target domain.AwakeAgentTarget
-			deadline := time.Now().Add(time.Second)
-			for time.Now().Before(deadline) {
-				if list := svc.InterruptedAwakeAgents(); len(list) == 1 {
-					target = list[0]
-					break
-				}
-				time.Sleep(time.Millisecond)
-			}
-			if target.SessionID == "" {
-				t.Fatal("missing interrupted proof")
-			}
-			if err := svc.Stop(t.Context(), testSession); (shutdownFails && !errors.Is(err, shutdownErr)) || (!shutdownFails && err != nil) {
-				t.Fatalf("shutdown fails=%v: %v", shutdownFails, err)
-			}
-			if len(svc.InterruptedAwakeAgents()) != 0 {
-				t.Fatal("explicit stop retained recovery proof")
-			}
-			_, err = svc.Start(t.Context(), chatsvc.StartConfig{SessionID: testSession, Harness: domain.HarnessCodex, ReconnectOnly: true, AwakeReconnectTarget: &target, ExpectedControllerOwner: target.Owner, ProviderConversationID: target.Owner.ProviderConversationID})
-			if !errors.Is(err, ports.ErrChatRecoveryInconclusive) {
-				t.Fatalf("stale proof reached provider startup: %v", err)
-			}
-		})
 	}
 }

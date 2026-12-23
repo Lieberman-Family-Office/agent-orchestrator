@@ -13,7 +13,10 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/filesnapshot"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
 )
+
+var writeSnapshotRefs = filesnapshot.WriteRefs
 
 // forkSnapshots also makes the turns of agents whose forks can start from an
 // older turn save a snapshot, not just turns of agents that can roll back: such
@@ -27,15 +30,22 @@ func EnableForkSnapshots(enabled bool) { forkSnapshots.Store(enabled) }
 // start, under those turns, next to the files snapshot, so a fork of an older
 // turn can copy them.
 var turnArtifactSnapshot atomic.Pointer[func(context.Context, domain.SessionID, []string)]
+var fastEmptyTurnArtifacts atomic.Bool
 
 // SetTurnArtifactSnapshot wires the artifact snapshot taken as each turn starts
 // while session forks are on. Nil turns it off.
 func SetTurnArtifactSnapshot(snapshot func(context.Context, domain.SessionID, []string)) {
+	fastEmptyTurnArtifacts.Store(false)
 	if snapshot == nil {
 		turnArtifactSnapshot.Store(nil)
 		return
 	}
 	turnArtifactSnapshot.Store(&snapshot)
+}
+
+// EnableEmptyTurnArtifactFastPath writes an empty manifest directly when a first turn has no artifacts.
+func EnableEmptyTurnArtifactFastPath(enabled bool) {
+	fastEmptyTurnArtifacts.Store(enabled)
 }
 
 // fileSnapshotBudget bounds the snapshot taken before each turn. The turn waits
@@ -149,7 +159,7 @@ func planFileRestore(ctx context.Context, workspace string, session domain.Sessi
 	return restore, "", nil
 }
 
-func (c *Controller) snapshotBeforeDispatch(ctx context.Context, turnIDs []string) (string, string) {
+func (c *Controller) snapshotBeforeDispatch(ctx context.Context, turnIDs []string, emptyArtifacts bool) (string, string) {
 	c.waitSnapshot(ctx)
 	if ctx.Err() != nil {
 		return "unavailable", captureFailureReason(ctx, ctx.Err())
@@ -170,7 +180,7 @@ func (c *Controller) snapshotBeforeDispatch(ctx context.Context, turnIDs []strin
 		c.mu.Unlock()
 		close(done)
 	}()
-	return c.snapshotFiles(snapCtx, turnIDs)
+	return c.snapshotFiles(snapCtx, turnIDs, emptyArtifacts)
 }
 
 func (c *Controller) waitSnapshot(ctx context.Context) {
@@ -213,7 +223,7 @@ func (c *Controller) cancelAndWaitSnapshot() {
 // from them. Only a session whose agent can roll back, or whose forks can start
 // from an older turn, gets one. Dispatch records this observation and applies
 // the project's policy before sending any input.
-func (c *Controller) snapshotFiles(ctx context.Context, turnIDs []string) (string, string) {
+func (c *Controller) snapshotFiles(ctx context.Context, turnIDs []string, emptyArtifacts bool) (string, string) {
 	rollsBack := ports.SupportsRollback(c.conv)
 	forForks := forkSnapshots.Load() && forksOlderTurns(c.harness) && c.reviewID == ""
 	// The session's artifacts are kept alongside the files, not after them, so
@@ -223,6 +233,15 @@ func (c *Controller) snapshotFiles(ctx context.Context, turnIDs []string) (strin
 		artifacts.Add(1)
 		go func(ctx context.Context, id domain.SessionID, turnIDs []string) {
 			defer artifacts.Done()
+			if emptyArtifacts && fastEmptyTurnArtifacts.Load() {
+				keptAt := c.now()
+				for _, turnID := range turnIDs {
+					if err := sessionartifacts.WriteTurnArtifacts(c.artifactDir, turnID, map[string]string{}, keptAt); err != nil {
+						c.log.Debug("session fork: keep empty artifacts at turn start", "session", id, "turn", turnID, "err", err)
+					}
+				}
+				return
+			}
 			(*snapshot)(ctx, id, turnIDs)
 		}(ctx, c.sessionID, turnIDs)
 	}
@@ -239,7 +258,13 @@ func (c *Controller) snapshotFiles(ctx context.Context, turnIDs []string) (strin
 	}
 	captureCtx, cancel := context.WithTimeout(ctx, fileSnapshotBudget)
 	defer cancel()
-	if err := filesnapshot.Capture(captureCtx, c.workspacePath, refs...); err != nil {
+	var err error
+	if prepared, ok := filesnapshot.ConsumePreparedClean(c.workspacePath); ok && prepared.VerifyClean(captureCtx) {
+		err = writeSnapshotRefs(captureCtx, prepared.Top, prepared.Snapshot, refs...)
+	} else {
+		err = filesnapshot.Capture(captureCtx, c.workspacePath, refs...)
+	}
+	if err != nil {
 		level := slog.LevelWarn
 		switch {
 		case errors.Is(err, filesnapshot.ErrNotRepository):
