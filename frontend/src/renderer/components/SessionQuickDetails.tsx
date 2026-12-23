@@ -26,6 +26,7 @@ import {
 	Package,
 	Settings2,
 } from "@/components/app-icons";
+import { useSettings } from "../hooks/useSettings";
 import { useCloudCp } from "../hooks/useCloudCp";
 import { useCanvasEnabled, useSessionCanvas } from "../hooks/useSessionCanvas";
 import {
@@ -1476,13 +1477,17 @@ export function SessionQuickDetailsTrigger({
 	onToggle: () => void;
 }) {
 	const { t } = useTranslation();
+	const { settings } = useSettings(undefined, false);
+	const label = settings?.orchestratorMode === "v2"
+		? t("quickDetails.label")
+		: t(isOpen ? "quickDetails.close" : "quickDetails.open");
 
 	return (
 		<Tooltip>
 			<TooltipTrigger asChild>
 				<Button
 					aria-expanded={isOpen}
-					aria-label={isOpen ? t("quickDetails.close") : t("quickDetails.open")}
+					aria-label={label}
 					aria-pressed={isOpen}
 					data-testid="quick-details-trigger"
 					onClick={onToggle}
@@ -1494,9 +1499,7 @@ export function SessionQuickDetailsTrigger({
 					<Settings2 aria-hidden="true" className="size-icon-sm" />
 				</Button>
 			</TooltipTrigger>
-			<TooltipContent side="bottom">
-				{isOpen ? t("quickDetails.close") : t("quickDetails.open")}
-			</TooltipContent>
+			<TooltipContent side="bottom">{label}</TooltipContent>
 		</Tooltip>
 	);
 }

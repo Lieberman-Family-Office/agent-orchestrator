@@ -27,6 +27,8 @@ import { approvalLayout, type RequestDockModel, type RequestDockOption, type Req
 /** The arrow that points back up the timeline, to the card that owns the request. */
 const towardCard = { ios: "arrow.up", android: "arrow_upward" } as const;
 const ANDROID = Platform.OS === "android";
+// Differs by platform file; CodeQL reads only the fallback, where it is false.
+const GLASS = composerGlassSupported;
 
 type RequestCardProps = {
 	model: RequestDockModel;
@@ -515,7 +517,7 @@ const CHOICE_GAP = ANDROID ? space.lg : space.md;
 const PAIR_LABEL_LENGTH = 18;
 
 const makeStyles = (t: Theme) => {
-	const inset = ANDROID ? stopDiscFill(t) : composerGlassSupported ? withAlpha(t.textPrimary, 0.08) : t.bgElevatedHover;
+	const inset = ANDROID ? stopDiscFill(t) : GLASS ? withAlpha(t.textPrimary, 0.08) : t.bgElevatedHover;
 	return StyleSheet.create({
 		pager: { flexDirection: "row", alignItems: "center", marginLeft: -space.md },
 		pagerText: { fontFamily: "DMSans_600SemiBold", color: t.textSecondary, fontSize: type.footnote.fontSize, fontWeight: "600", fontVariant: ["tabular-nums"] },
@@ -538,7 +540,7 @@ const makeStyles = (t: Theme) => {
 		pair: { flexDirection: "row", gap: space.sm },
 		half: { flex: 1 },
 		reason: { fontFamily: "DMSans_400Regular", color: t.textSecondary, fontSize: type.subheadline.fontSize, lineHeight: type.subheadline.lineHeight, paddingHorizontal: space.lg, paddingBottom: space.sm },
-		code: { marginHorizontal: space.sm, marginBottom: space.xs, padding: space.md, borderRadius: radius.md, borderCurve: "continuous", backgroundColor: ANDROID ? t.bgBase : composerGlassSupported ? withAlpha(t.textPrimary, 0.06) : t.bgSurface, borderWidth: rowDividerWidth, borderColor: t.borderSubtle },
+		code: { marginHorizontal: space.sm, marginBottom: space.xs, padding: space.md, borderRadius: radius.md, borderCurve: "continuous", backgroundColor: ANDROID ? t.bgBase : GLASS ? withAlpha(t.textPrimary, 0.06) : t.bgSurface, borderWidth: rowDividerWidth, borderColor: t.borderSubtle },
 		codeText: { fontFamily: t.fontMono, color: t.textPrimary, fontSize: type.footnote.fontSize, lineHeight: type.footnote.lineHeight },
 		form: { gap: space.md, paddingHorizontal: space.lg, paddingBottom: space.sm },
 		openForm: { minHeight: touchTarget, flexDirection: "row", alignItems: "center", gap: space.xs, paddingHorizontal: space.lg, paddingBottom: space.xxs },

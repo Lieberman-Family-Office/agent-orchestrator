@@ -91,6 +91,7 @@ import { CONTINUE_STOPPED_TURN_PROMPT, ChatWorkspace, SENT_OUTSIDE_TRANSCRIPT, c
 import { startingConversationSnapshot } from "./OrchestratorStartingChat";
 import { hasProviderPermissionMode, withUltracode } from "./TurnSettingsBar";
 import { useComposerReferences } from "./useComposerReferences";
+import { useComposerBots } from "./useComposerBots";
 import { withoutRemoteControlNotices } from "../../lib/remote-control-notice";
 
 export interface ConversationWorkState {
@@ -656,6 +657,7 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 	}, [hostId, session.kind, session.workspaceId, skills, skillsSettled, snapshot?.harness]);
 	const { paths, truncated, isLoading: filePathsLoading } = useWorkspaceFilePaths(session.id, Boolean(snapshot) && !session.needsResume, hostId);
 	const composerReferences = useComposerReferences(session, hostId, Boolean(snapshot) && !session.needsResume && !session.cloud);
+	const composerBots = useComposerBots(session.workspaceId, Boolean(snapshot) && !hostId && !session.cloud && !session.needsResume && isOrchestratorSession(session) && orchestratorMode === "v2");
 	// Files picked into a draft are leased to it, so a removed chip or a
 	// discarded draft frees its stored copies; a sent one keeps them.
 	const stageAttachments = useStageAttachments(session.id, hostId, !sessionIsActive(session), true);
@@ -710,6 +712,19 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 		ui.setInspectorView(uiSessionId, "sideChat");
 		ui.setInspectorOpen(uiSessionId, true);
 	};
+	const sideHarness = snapshot?.harness;
+	const sideComposerOptions = useMemo(() => sideHarness ? {
+		harness: sideHarness,
+		agentSwitch: {
+			projectId: session.workspaceId,
+			hostId,
+			agents: [{ id: sideHarness, label: agentLabel(sideHarness) }],
+			onPendingChange: () => undefined,
+			disabled: true,
+			sideChat: true,
+		},
+		configOptions: offeredConfigOptions,
+	} : undefined, [hostId, offeredConfigOptions, session.workspaceId, sideHarness]);
 	const sideChats = useIndependentSideChats(
 		session.id, models, skills, stageAttachments, Boolean(snapshot && can(snapshot, "images")), sideEnabled,
 		(annotation) => {
@@ -720,7 +735,7 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 		sideCreationEnabled,
 		updateAttachmentLeases,
 		undefined,
-		undefined,
+		sideComposerOptions,
 		sideMainSettings(snapshot?.settings, providerOptions),
 	);
 	useEffect(() => { if (sideChatContainer) sideChats.show(); }, [sideChatContainer]);
@@ -1074,13 +1089,14 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 		);
 	}
 
-	const sendToSide: NonNullable<ChatWorkspaceProps["onSend"]> = async (text, attachments, clientMessageId, excerpts, fileReferences, _displayText, _mentions, resetContext) => {
+	const sendToSide: NonNullable<ChatWorkspaceProps["onSend"]> = async (text, attachments, clientMessageId, excerpts, fileReferences, _displayText, mentions, resetContext) => {
 		// Resolve AO-owned commands before choosing main-turn delivery mode.
 		if (startupHold && sideEnabled && /^\/btw(?:\s+|$)/i.test(text)) {
 			throw new AoError("CHAT_SIDE_NOT_READY", "Side chats aren't ready yet. Try /btw again in a moment.");
 		}
 		const btw = !resetContext && sideCreationEnabled ? /^\/btw(?:\s+|$)/i.exec(text) : null;
 		if (!btw) return;
+		if (mentions?.some((mention) => mention.kind === "bot")) throw new AoError("BOT_MENTION_UNSUPPORTED", t("mention.bot.notHere"));
 		if (fileReferences?.length) {
 			throw Object.assign(new Error("File annotations cannot be sent to side chats yet. Send in the main chat or remove the file annotations."), { code: "CHAT_FILE_REFERENCES_SIDE_UNSUPPORTED" });
 		}
@@ -1187,6 +1203,7 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 				fileReferencesEnabled={Boolean(renderSnapshot.supportsFileReferences)}
 				freshSessionEnabled
 				onSend={async (text, attachments, clientMessageId, excerpts, fileReferences, displayText, mentions, resetContext) => {
+					const botMentions = (mentions ?? []).filter((mention) => mention.kind === "bot").map((mention) => ({ projectId: mention.id, name: mention.name }));
 					const side = await sendToSide(text, attachments, clientMessageId, excerpts, fileReferences, displayText, mentions, resetContext);
 					if (side === SENT_OUTSIDE_TRANSCRIPT) return side;
 					if (isOrchestratorSession(session)) {
@@ -1197,6 +1214,7 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 						text: viaClaude && (displayedSwitch ? displayedSwitch.ultracode : ultracode.on) ? withUltracode(text) : text,
 						attachments,
 						...(resetContext ? { resetContext: true } : {}),
+						...(botMentions.length ? { botMentions } : {}),
 						clientMessageId,
 						fileReferences,
 						excerpts: excerpts?.map((excerpt) => ({
@@ -1210,6 +1228,7 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 					};
 					// A new message replaces an earlier switch's failure.
 					clearSwitchError();
+					if (botMentions.length && (resetContext || displayedSwitch)) throw new AoError("BOT_MENTION_UNSUPPORTED", t("mention.bot.notHere"));
 					return sendThroughPick(message);
 				}}
 				commandError={commands.error}
@@ -1290,6 +1309,7 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 				filePathsTruncated={truncated}
 				filePathsLoading={filePathsLoading}
 				composerReferences={composerReferences}
+				composerBots={composerBots}
 				localEchos={localEchos}
 				onStageAttachments={sessionIsActive(session) || commands.resumingAgent ? stageAttachments : undefined}
 				onUpdateAttachmentLeases={updateAttachmentLeases}

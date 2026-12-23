@@ -441,3 +441,18 @@ func TestCueCommandRejectsInvalidInputAndCancellation(t *testing.T) {
 		t.Fatalf("err = %v, creates = %+v", err, rt.created)
 	}
 }
+
+func TestPowershellSingleQuoteDoublesTypographicQuotes(t *testing.T) {
+	if got, want := powershellSingleQuote(`C:\Users\O’Brien\‘a‚b‛'c`), `'C:\Users\O’’Brien\‘‘a‚‚b‛‛''c'`; got != want {
+		t.Fatalf("powershellSingleQuote = %q, want %q", got, want)
+	}
+	delivery, err := prepareCueCommand(filepath.Join(t.TempDir(), "O’Brien"), []string{"pwsh.exe"}, "echo hi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer delivery.cleanup()
+	escape := strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛")
+	if strings.Count(delivery.input, "'"+escape.Replace(delivery.file)+"'") != 2 {
+		t.Fatalf("cue input does not escape the curly apostrophe: %q", delivery.input)
+	}
+}
