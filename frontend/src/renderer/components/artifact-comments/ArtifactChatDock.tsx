@@ -119,6 +119,7 @@ export function ArtifactChatDock({ className, hostId, maxBytes, onOpenSession, s
 		};
 	}, [draftKey]);
 	// Read from storage when the notes change (a message carrying some marks them), not per keystroke.
+	// eslint-disable-next-line react-hooks/exhaustive-deps -- notes is the trigger to read storage again
 	const held = useMemo(() => heldArtifactNoteIds(sessionId, hostId), [hostId, notes, sessionId]);
 	const sendable = notes.some((entry) => entry.notes.some((note) => !held.has(note.id)));
 	const canSend = !sending && (sendable || Boolean(text.trim()));

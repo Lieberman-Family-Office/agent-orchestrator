@@ -66,6 +66,7 @@ export function ArtifactPageFeedback({
 		if (feedbackRequestKey === undefined) return;
 		if (!noFeedback) begin({ path, side: "file", surface: "focused" });
 		onFeedbackRequestConsumed?.(feedbackRequestKey);
+		// eslint-disable-next-line react-hooks/exhaustive-deps -- opens once per request, with the rest as it is then
 	}, [feedbackRequestKey, onFeedbackRequestConsumed, path]);
 	const feedbackLabel = t("files.addFeedback");
 	useLayoutEffect(() => {

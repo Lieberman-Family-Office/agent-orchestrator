@@ -9,6 +9,7 @@ export function useFocusedRequest(key: string, navigation: BlurSource): () => ()
 		const unsubscribe = navigation.addListener("blur", () => { latest.current++; });
 		return () => {
 			unsubscribe();
+			// eslint-disable-next-line react-hooks/exhaustive-deps -- a counter, not a node: cleanup must bump the latest value
 			latest.current++;
 		};
 	}, [key, navigation]);

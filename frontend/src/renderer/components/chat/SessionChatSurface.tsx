@@ -331,6 +331,7 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 		acknowledgeLocalEcho,
 		localEchos = [],
 		pendingAcceptedTurnId,
+		resumeAgent,
 	} = commands;
 	const conversationWorkKnown = Boolean(snapshot);
 	const [sideWork, setSideWork] = useState(false);
@@ -701,8 +702,8 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 		[sideCreationEnabled, skills],
 	);
 	const handleResumeAgent = useCallback(() => {
-		void commands.resumeAgent().catch(() => {});
-	}, [commands.resumeAgent]);
+		void resumeAgent().catch(() => {});
+	}, [resumeAgent]);
 	// A background task opens in its own temporary side-panel tab.
 	const openBackgroundTask = useCallback((task: BackgroundTask) => {
 		useUiStore.getState().openTaskTab(uiSessionId, task);

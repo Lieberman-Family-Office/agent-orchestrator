@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { AoError } from "../../../../packages/shared/telemetry/ao-error";
 import { apiClient } from "../lib/api-client";
 import { cloudInboxUnavailable } from "../lib/cloud-notifications";
@@ -25,9 +25,10 @@ export function useOrchestratorNotifications() {
 	const { cloudEnabled } = useCloudGate();
 	const cloud = useNotificationPreferences(v2 && cloudEnabled, true);
 	const local = settings?.orchestratorNotifications;
-	const fromCloud = cloud.preferences?.orchestratorNeedsYou !== undefined
-		? { needsYou: cloud.preferences.orchestratorNeedsYou, routines: Boolean(cloud.preferences.orchestratorRoutines) }
-		: undefined;
+	const preferences = cloud.preferences;
+	const fromCloud = useMemo(() => preferences?.orchestratorNeedsYou !== undefined
+		? { needsYou: preferences.orchestratorNeedsYou, routines: Boolean(preferences.orchestratorRoutines) }
+		: undefined, [preferences]);
 	const shown: OrchestratorNotifications | undefined = local && (fromCloud ?? local);
 	const mutation = useMutation({
 		mutationFn: async (body: Partial<OrchestratorNotifications>) => {

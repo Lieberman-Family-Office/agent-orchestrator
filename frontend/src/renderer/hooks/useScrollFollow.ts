@@ -73,7 +73,7 @@ export function useScrollFollow(
 		lastWritten.current = node.scrollTop;
 	};
 	// Re-aiming keeps the flight's origin; only glideToEnd starts a deliberate one.
-	const smoothTo = (node: HTMLElement, top: number, deliberate = flight.current?.deliberate ?? false) => {
+	const smoothTo = useCallback((node: HTMLElement, top: number, deliberate = flight.current?.deliberate ?? false) => {
 		// No long rides. Content that moved the end more than a screen away lands at
 		// once: the reader following it is kept at the end, not animated through it.
 		// A reader who asked to go there (a send from far up, Jump to latest) cuts to
@@ -118,7 +118,7 @@ export function useScrollFollow(
 		lastAimAt.current = now;
 		lastWritten.current = top;
 		node.scrollTo({ top, behavior: "smooth" });
-	};
+	}, [instantGrowth]);
 	const flying = () => {
 		const current = flight.current;
 		if (current && performance.now() - current.aimedAt > FLIGHT_MAX_MS) flight.current = null;
@@ -198,7 +198,7 @@ export function useScrollFollow(
 		if (gap <= SETTLE_PX) return;
 		if (gap <= FOLLOW_INSTANT_PX || instantGrowth) write(node, end);
 		else smoothTo(node, end);
-	}, [getNode, instantGrowth]);
+	}, [getNode, instantGrowth, smoothTo]);
 	const followEndRef = useRef(followEnd);
 	followEndRef.current = followEnd;
 
@@ -218,7 +218,7 @@ export function useScrollFollow(
 			if (!flight.current && Math.abs(node.scrollTop - end) <= SETTLE_PX) return;
 		}
 		smoothTo(node, end, true);
-	}, [getNode, instantGrowth]);
+	}, [getNode, instantGrowth, smoothTo]);
 
 	/**
 	 * Re-issue the smooth scroll in flight at the current end. Call after an instant
@@ -236,7 +236,7 @@ export function useScrollFollow(
 			return;
 		}
 		if (!flight.current!.spring && Math.abs(flight.current!.to - endOf(node)) > REAIM_PX) smoothTo(node, endOf(node));
-	}, [getNode, instantGrowth]);
+	}, [getNode, smoothTo]);
 
 	/**
 	 * Rows above the view were added, dropped or resized, moving everything on screen
@@ -262,7 +262,7 @@ export function useScrollFollow(
 		}
 		flight.current = { ...current, from: current.from + delta, to: current.to + delta };
 		smoothTo(node, end);
-	}, [getNode, instantGrowth]);
+	}, [getNode, smoothTo]);
 
 	/**
 	 * The browser finished a scroll (wire to the scroller's onScrollEnd). Only a

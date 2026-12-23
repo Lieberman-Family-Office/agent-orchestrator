@@ -1357,6 +1357,7 @@ export function useBrowserView({
 			}
 			return true;
 		},
+		// eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the agent browser's fields, not the object's identity
 		[cloudAgentBrowser?.baseUrl, cloudAgentBrowser?.orgId, cloudAgentBrowser?.sessionId, cloudSession, hasNativeBrowser, sessionId, showGlobalToast],
 	);
 	const openLink = useCallback(

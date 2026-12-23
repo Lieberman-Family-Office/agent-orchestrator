@@ -112,8 +112,8 @@ export function DeleteAccountDialog({ open, onOpenChange }: { open: boolean; onO
 
 	useEffect(() => {
 		if (open) return;
-		setTyped("");
-		setError(null);
+		setDraft((current) => ({ ...current, value: "" }));
+		setShownError(null);
 	}, [open]);
 
 	// A new sign-in (the same account, stored anew) may now delete it.
