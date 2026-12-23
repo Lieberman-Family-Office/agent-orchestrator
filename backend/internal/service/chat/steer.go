@@ -523,7 +523,9 @@ func (c *Controller) steerLocked(ctx context.Context, msg ports.ChatUserMessage)
 		return SteerResult{}, errors.Errorf("%w: claim pending messages: %w", ErrSteerDeliveryUncertain, err)
 	}
 	providerMessage := c.withSharedSkillInstructions(ctx, msg)
-	if len(batch) > 0 {
+	if len(batch) == 0 {
+		providerMessage = c.fitAgentMessage(ctx, providerMessage)
+	} else {
 		providerMessage, err = c.queuedBatchInput(ctx, batch, &msg)
 		if err != nil {
 			if releaseErr := c.store.ReleaseQueuedBatch(context.WithoutCancel(ctx), c.conversation.ID, queuedBatchIDs(batch)); releaseErr != nil {
@@ -676,6 +678,10 @@ func (c *Controller) steerOrSendLocked(ctx context.Context, msg ports.ChatUserMe
 		if !errors.Is(err, ErrNoActiveTurn) {
 			return SteerOrSendResult{}, err
 		}
+	}
+	if c.needsEndpointRefresh() {
+		turn, err := c.sendLocked(ctx, msg, true, nil, nil, nil)
+		return SteerOrSendResult{Turn: turn}, err
 	}
 
 	// A steering refusal can precede the prompt's terminal receipt. Queue until

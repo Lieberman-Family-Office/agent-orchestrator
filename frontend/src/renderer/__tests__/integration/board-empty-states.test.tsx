@@ -96,7 +96,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => {
 	};
 });
 
-import { HomePage } from "../../components/HomePage";
+import { AgentSetupReminder } from "../../components/AgentSetupReminder";
 import { FirstRunOnboarding } from "../../components/onboarding/FirstRunOnboarding";
 import { agentReadinessQueryKey } from "../../hooks/useAgentReadinessQuery";
 import { SessionsBoard } from "../../components/SessionsBoard";
@@ -260,7 +260,7 @@ describe("skipped agent setup on Home", () => {
 
 	async function confirmToolsSkip() {
 		window.localStorage.setItem("ao.firstRun.step", "tools");
-		const view = renderBoard(<><HomePage /><FirstRunOnboarding /></>);
+		const view = renderBoard(<><AgentSetupReminder /><FirstRunOnboarding /></>);
 		await userEvent.click(await screen.findByRole("button", { name: "Skip setup" }));
 		const dialog = await screen.findByRole("dialog", { name: "Skip setup?" });
 		await userEvent.click(within(dialog).getByRole("button", { name: "Skip setup" }));
@@ -271,7 +271,7 @@ describe("skipped agent setup on Home", () => {
 		const first = await confirmToolsSkip();
 		expect(await screen.findByRole("link", reminder)).toBeVisible();
 		first.unmount();
-		const home = renderBoard(<HomePage />);
+		const home = renderBoard(<AgentSetupReminder />);
 		const link = await screen.findByRole("link", reminder);
 		expect(screen.getAllByRole("link", reminder)).toHaveLength(1);
 		postMock.mockClear();
@@ -280,8 +280,7 @@ describe("skipped agent setup on Home", () => {
 		act(() => useUiStore.getState().closeSettings());
 		await userEvent.click(screen.getByRole("button", { name: "Dismiss setup reminder" }));
 		home.unmount();
-		renderBoard(<HomePage />);
-		await screen.findByText("Get started");
+		renderBoard(<AgentSetupReminder />);
 		expect(screen.queryByRole("link", reminder)).toBeNull();
 		expect(postMock).not.toHaveBeenCalled();
 	});
@@ -290,8 +289,7 @@ describe("skipped agent setup on Home", () => {
 		(await confirmToolsSkip()).unmount();
 		const get = getMock.getMockImplementation()!;
 		getMock.mockImplementation((url: string) => url === "/api/v1/agents/readiness" ? new Promise(() => {}) : get(url));
-		const home = renderBoard(<HomePage />);
-		await screen.findByText("Get started");
+		const home = renderBoard(<AgentSetupReminder />);
 		expect(screen.queryByRole("link", reminder)).toBeNull();
 		for (const state of [snapshot("not_ready", "checking"), snapshot("unknown"), snapshot("ready", "stale")]) {
 			await act(async () => { lastQueryClient!.setQueryData(agentReadinessQueryKey, state); });
@@ -303,14 +301,12 @@ describe("skipped agent setup on Home", () => {
 		await waitFor(() => expect(screen.queryByRole("link", reminder)).toBeNull());
 		home.unmount();
 		getMock.mockImplementation(get);
-		renderBoard(<HomePage />);
-		await screen.findByText("Get started");
+		renderBoard(<AgentSetupReminder />);
 		expect(screen.queryByRole("link", reminder)).toBeNull();
 	});
 
 	it("leaves a profile that never skipped unchanged", async () => {
-		renderBoard(<HomePage />);
-		await screen.findByText("Get started");
+		renderBoard(<AgentSetupReminder />);
 		expect(screen.queryByRole("link", reminder)).toBeNull();
 	});
 });

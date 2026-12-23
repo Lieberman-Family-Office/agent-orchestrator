@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import { TooltipProvider } from "./ui/tooltip";
 import { apiClient } from "../lib/api-client";
+import { aoBridge } from "../lib/bridge";
 import { fetchPairingCode } from "../lib/mobile-pairing-code";
 import { useUiStore } from "../stores/ui-store";
 
@@ -54,7 +55,7 @@ const { mobileStatus } = vi.hoisted(() => ({
 // covered with the real useAwake hook in AwakeControl.test.tsx.
 vi.mock("../hooks/useAwake", () => ({
 	awakeQueryKey: ["awake"],
-	useAwake: () => ({ state: { sessions: [], rules: [], capabilities: [{ id: "idle", available: true }] }, actAsync: vi.fn().mockResolvedValue({ active: true }), busy: false }),
+	useAwake: () => ({ state: { sessions: [], capabilities: [{ id: "idle", available: true }] }, actAsync: vi.fn().mockResolvedValue({ active: true }), busy: false }),
 	awakeCapability: () => ({ available: true }),
 }));
 
@@ -370,6 +371,20 @@ test("shows the store links as one segmented control beside Get the app", async 
 	expect(ios.parentElement).toBe(android.parentElement);
 	expect(ios.parentElement).toHaveClass("bg-(--color-bg-settings-input)");
 	expect(ios.parentElement?.parentElement).toHaveTextContent("Get the app");
+});
+
+// A storefront-pinned App Store link ("/us/") fails for visitors elsewhere.
+test("store links open the public listings", async () => {
+	const openExternal = vi.spyOn(aoBridge.app, "openExternal").mockResolvedValue(undefined);
+	try {
+		renderMobileSettings();
+		await userEvent.click(await screen.findByRole("button", { name: "Open Orchestrator on the App Store" }));
+		expect(openExternal).toHaveBeenLastCalledWith("https://apps.apple.com/app/ao-mobile/id6792552173");
+		await userEvent.click(screen.getByRole("button", { name: "Open Orchestrator on Google Play" }));
+		expect(openExternal).toHaveBeenLastCalledWith("https://play.google.com/store/apps/details?id=aoagents.dev&pcampaignid=web_share");
+	} finally {
+		openExternal.mockRestore();
+	}
 });
 
 test("shows a square Google Play QR tooltip for Android", async () => {

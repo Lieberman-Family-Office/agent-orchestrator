@@ -26,6 +26,7 @@ func clientPayloadHash(msg ports.ChatUserMessage) (string, error) {
 	}
 	payload, err := json.Marshal(struct {
 		Excerpts         []ports.ChatExcerptReference `json:",omitempty"`
+		Mentioned        []domain.ProjectID           `json:",omitempty"`
 		Text             string
 		Content          []ports.ChatContent
 		Origin           domain.MessageOrigin
@@ -34,7 +35,7 @@ func clientPayloadHash(msg ports.ChatUserMessage) (string, error) {
 		Continuation     bool `json:",omitempty"`
 		Settings         ports.ChatTurnSettings
 		InterruptAndSend bool `json:",omitempty"`
-	}{msg.Excerpts, msg.Text, content, normalizeOrigin(msg.Origin), msg.SenderSessionID, msg.AuthoredByUser, msg.Continuation, msg.Settings, msg.InterruptAndSend})
+	}{msg.Excerpts, msg.MentionedProjectIDs, msg.Text, content, normalizeOrigin(msg.Origin), msg.SenderSessionID, msg.AuthoredByUser, msg.Continuation, msg.Settings, msg.InterruptAndSend})
 	if err != nil {
 		return "", errors.Errorf("encode client message payload: %w", err)
 	}

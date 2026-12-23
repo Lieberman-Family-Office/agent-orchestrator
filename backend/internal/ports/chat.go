@@ -140,6 +140,10 @@ var (
 // wait for the user to resume it.
 var ErrChatLaunchChanged = errors.New("chat provider launch changed")
 
+// ErrChatRuntimeSettingUnsupported means a live turn-setting change cannot be
+// applied to the running provider session and requires restarting Chat.
+var ErrChatRuntimeSettingUnsupported = errors.New("chat runtime setting change is unsupported")
+
 // ChatHistoryMismatchDimension identifies the exact durable checkpoint fact a
 // provider replay has not reached. Callers may offer provider-history recovery
 // only when every dimension is legacy hook text; trusted text and AO high-water
@@ -220,7 +224,10 @@ const (
 	ChatCapabilityStreaming ChatCapability = "streaming"
 	ChatCapabilityTools     ChatCapability = "tools"
 	ChatCapabilityApprovals ChatCapability = "approvals"
-	ChatCapabilityInterrupt ChatCapability = "interrupt"
+	// ChatCapabilityAutoApproves means the provider approves its own actions in
+	// auto mode, so an auto session needs no AO approval channel.
+	ChatCapabilityAutoApproves ChatCapability = "auto_approves"
+	ChatCapabilityInterrupt    ChatCapability = "interrupt"
 	// ChatCapabilityInterruptAndSend is added by AO when durable queue-preserving interrupt intake is available.
 	ChatCapabilityInterruptAndSend ChatCapability = "interrupt_send"
 	ChatCapabilitySteer            ChatCapability = "steer"
@@ -322,10 +329,14 @@ func MissingProductionCapabilities(caps ChatCapabilities) []ChatCapability {
 
 // MissingCapabilitiesForPermissions applies the production floor for a
 // specific session permission mode. An explicit bypass-permissions choice does
-// not require an approval channel because the user has opted out of approvals.
+// not require an approval channel because the user has opted out of approvals,
+// nor does auto on a provider that approves its own actions in that mode.
 func MissingCapabilitiesForPermissions(caps ChatCapabilities, permissions PermissionMode) []ChatCapability {
 	missing := MissingProductionCapabilities(caps)
-	if NormalizePermissionMode(permissions) != PermissionModeBypassPermissions {
+	mode := NormalizePermissionMode(permissions)
+	approvalFree := mode == PermissionModeBypassPermissions ||
+		(mode == PermissionModeAuto && caps.Has(ChatCapabilityAutoApproves))
+	if !approvalFree {
 		return missing
 	}
 	out := missing[:0]
@@ -385,13 +396,12 @@ type ChatStartConfig struct {
 	// ReadOnly requires a provider-enforced sandbox that cannot modify the
 	// workspace. It is used for review-owned conversations.
 	ReadOnly bool
-	// NoFileEdits limits file edits to the session's artifacts folder while shell
-	// commands still run. Orchestrator V2 sets it for its orchestrators, which
-	// coordinate workers and write only deliverables. Claude denies its edit tools
-	// in the workspace; Codex runs in its read-only sandbox and accepts only
-	// artifact patches; ACP agents run ask-first (OpenCode asks before every edit),
-	// so AO refuses edits outside the folder and applies the user's mode to the
-	// rest. A driver that can do none of these refuses the start.
+	// NoFileEdits keeps a session from changing a repo or its workspace, or
+	// publishing. Orchestrator V2 sets it for its orchestrators, which leave that
+	// to workers. Claude denies its edit tools in the workspace; Codex runs in its
+	// read-only sandbox; ACP agents run ask-first. Each call then reaches AO, which
+	// refuses those (localshell.Policy) and runs the rest under the user's mode,
+	// without asking. A driver that can do none of these refuses the start.
 	NoFileEdits bool
 	// DisableNetwork requests tool network isolation for read-only background
 	// conversations. Supporting drivers must not inherit reviewer network access.
@@ -552,6 +562,10 @@ type ChatUserMessage struct {
 	// SpawnOpeningPrompt excludes the task brief delivered during session creation
 	// from direct Chat message usage, regardless of who requested the spawn.
 	SpawnOpeningPrompt bool
+	// AgentNote travels to the agent with the message, hidden from the chat.
+	AgentNote string
+	// MentionedProjectIDs is part of the request's identity, so a retry cannot change who it is shared with.
+	MentionedProjectIDs []domain.ProjectID
 	// SenderSessionID identifies the AO session that authored an automation steer.
 	// It is presentation metadata only and is never sent to the provider.
 	SenderSessionID string
@@ -624,6 +638,8 @@ type ChatTurnSettings struct {
 	Fast bool
 	// Plan asks the provider to plan the work rather than carry it out.
 	Plan bool
+	// ApprovalRevision orders this snapshot against live SetApprovalMode updates.
+	ApprovalRevision uint64
 }
 
 // IsZero reports whether nothing was chosen, so a dispatch can omit the fields
@@ -1292,6 +1308,16 @@ type ChatInputResponder interface {
 	ResolveInput(ctx context.Context, requestID string, response ChatInputResponse) error
 }
 
+// ErrChatReplyUndelivered means the answer was committed locally but the
+// provider transport refused the write. The saved answer must still be kept in
+// history, and the caller is told the delivery failed.
+var ErrChatReplyUndelivered = errors.New("chat reply was not delivered to the provider")
+
+// ErrChatReplyUnconfirmed means the answer was committed locally and the caller
+// stopped waiting before the transport reported the write outcome. Delivery may
+// still have succeeded; the saved answer must be kept either way.
+var ErrChatReplyUnconfirmed = errors.New("chat reply delivery was not confirmed")
+
 // ChatEventKind discriminates ChatEvent. These are provider-neutral: a driver
 // translates its native notifications into this set and drops what has no
 // meaning here rather than inventing semantics.
@@ -1635,6 +1661,19 @@ type ChatProviderRetentionReporter interface {
 	ProviderRetained() bool
 }
 
+// ChatTurnSettingsValidator is optionally implemented by a live conversation
+// that checks per-turn setting changes against the running provider process
+// before AO persists them.
+type ChatTurnSettingsValidator interface {
+	ValidateTurnSettings(settings ChatTurnSettings) error
+}
+
+// ChatApprovalModeSetter is optionally implemented by a live conversation so an
+// approval-mode change saved mid-turn takes effect before the next permission request.
+type ChatApprovalModeSetter interface {
+	SetApprovalMode(mode PermissionMode, revision uint64)
+}
+
 // ChatProviderTerminator is optionally implemented when explicit session
 // destruction must do more than detach the controller.
 type ChatProviderTerminator interface {
@@ -1648,6 +1687,12 @@ type ChatProviderHibernator interface {
 	// An error must leave the provider running.
 	CanHibernate(ctx context.Context) (bool, error)
 	Hibernate() error
+}
+
+// ChatEndpointRefresher reports a live-reconnected provider holding a stale
+// daemon endpoint that should be replaced once CanHibernate allows it.
+type ChatEndpointRefresher interface {
+	NeedsEndpointRefresh() bool
 }
 
 // ChatLiveReconnector identifies attachment to the same initialized provider

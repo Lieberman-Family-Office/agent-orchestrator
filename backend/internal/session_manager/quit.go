@@ -9,7 +9,9 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/shutdownreceipt"
 )
 
-// StopAgentsForQuit releases processes without terminating sessions or removing worktrees.
+// StopAgentsForQuit releases processes without terminating sessions or removing
+// worktrees. An agent stopped mid-turn is recorded so the next launch resumes
+// it (see ResumeAfterQuit).
 func (m *Manager) StopAgentsForQuit(ctx context.Context) error {
 	return m.StopAgentsForQuitObserved(ctx, func(string, string, string) {})
 }
@@ -49,6 +51,25 @@ func (m *Manager) StopAgentsForQuitObserved(ctx context.Context, report func(str
 				report("reviewer", string(rec.ID), shutdownreceipt.Outcome(reviewErr))
 			}
 			attempted := true
+			// Markers first, so a crash during the stop still brings the
+			// session back. A failed record only costs the automatic resume,
+			// never the quit. An orchestrator running at the quit is started
+			// again at the next launch; one a person had stopped is not.
+			if rec.Kind == domain.KindOrchestrator && rec.Activity.State != domain.ActivityExited && rec.HibernatedAt == nil {
+				if err := m.noteStartAfterRestart(rec.ID); err != nil && m.logger != nil {
+					m.logger.Warn("record an orchestrator to start after restart", "sessionID", rec.ID, "error", err)
+				}
+			} else {
+				m.clearStartAfterRestart(rec.ID)
+			}
+			// A session not mid-turn now drops a marker an earlier quit left.
+			if rec.Activity.State == domain.ActivityActive {
+				if err := m.noteResumeAfterQuit(rec.ID); err != nil && m.logger != nil {
+					m.logger.Warn("record a session to resume after quit", "sessionID", rec.ID, "error", err)
+				}
+			} else {
+				m.clearResumeAfterQuit(rec.ID)
+			}
 			var stopErr error
 			if ctx.Err() != nil {
 				stopErr = ctx.Err()
@@ -63,7 +84,7 @@ func (m *Manager) StopAgentsForQuitObserved(ctx context.Context, report func(str
 					attempted = false
 				}
 			} else {
-				_, stopErr = m.ExitAgent(ctx, rec.ID)
+				_, stopErr = m.exitAgent(ctx, rec.ID, true, false)
 				if errors.Is(stopErr, ErrAgentExited) {
 					attempted = false
 					stopErr = nil

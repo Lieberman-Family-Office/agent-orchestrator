@@ -53,7 +53,7 @@ test("desktop: a confirmed setup skip leads to one explicit first task", async (
 		await checkReadiness("ready");
 		await page.keyboard.press("Escape");
 		await page.reload();
-		await expect(page.getByRole("button", { name: "Open a local folder" })).toBeVisible();
+		await expect(page.getByRole("combobox", { name: "Message the agent" })).toBeVisible();
 		await expect.poll(() => page.evaluate(() => localStorage.getItem("ao.firstRun.agentSetupSkipped"))).toBeNull();
 		const projects = await request.post(`${api}/projects`, { data: { path: process.env.AO_FIRST_TASK_REPO! } });
 		expect(projects.status()).toBe(201);
