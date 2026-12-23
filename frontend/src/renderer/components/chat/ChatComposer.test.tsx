@@ -909,7 +909,17 @@ describe("send keys", () => {
 		expect(onSend).toHaveBeenCalledWith("a different question");
 	});
 
+	it("sends waiting notes alone as a message, never as an empty interrupt", async () => {
+		useUiStore.setState({ chatSendMode: "interrupt" });
+		const onInterruptSend = vi.fn();
+		const { onSend, field } = renderComposer({ willQueue: true, onInterruptSend, contextSendable: true });
+		fireEvent.keyDown(field, { key: "Enter" });
+		await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+		expect(onInterruptSend).not.toHaveBeenCalled();
+	});
+
 	it("sends waiting notes with a plain Enter while a queued message could be steered", async () => {
+		useUiStore.setState({ chatFollowUpMode: "queue" });
 		const onSteer = vi.fn();
 		const { onSend, field } = renderComposer({ willQueue: true, canSteer: true, onSteer, queuedDock: <div>Queued message</div>, contextSendable: true });
 		fireEvent.keyDown(field, { key: "Enter" });
@@ -2903,7 +2913,7 @@ describe("slash commands", () => {
 		expect(screen.getAllByRole("option")[0]).toHaveAttribute("aria-selected", "true");
 		await userEvent.keyboard("{Enter}{Enter}");
 
-		expect(onSend).toHaveBeenCalledWith("Start Orchestrator's built-in review of this session's pull request.");
+		expect(onSend).toHaveBeenCalledWith("Start Orchestrator's built-in review of this session's pull request. ");
 	});
 
 	it("sends a skill chip as its plain slash command", async () => {

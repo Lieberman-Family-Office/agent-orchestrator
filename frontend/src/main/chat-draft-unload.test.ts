@@ -45,7 +45,9 @@ function createMacQuitHarness(initialRisks: ChatDraftBoundaryKind[] = []) {
 	const desktopQuit = createDesktopQuitController({
 		platform: "darwin",
 		hasTray: () => trayAlive && !browserQuitRequested,
-		isUpdateRestartRequested: () => false,
+		preserveAgents: () => false,
+		confirmAgentQuit: async () => true,
+		quitCanceled: vi.fn(),
 		hasWindow: () => windowOpen,
 		closeWindow: () => closeMainWindow(),
 		hideDock: vi.fn(),
@@ -128,6 +130,12 @@ function createMacQuitHarness(initialRisks: ChatDraftBoundaryKind[] = []) {
 
 	return {
 		flushRequests,
+		/** Answers the flush, accepts the quit preview, then answers the flush its re-entered quit asks for. */
+		passFlushAndPreview: async () => {
+			gate.resolve(flushRequests.at(-1)!);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			gate.resolve(flushRequests.at(-1)!);
+		},
 		gate,
 		desktopQuit,
 		showDialog,
@@ -240,50 +248,50 @@ describe("native Chat draft unload confirmation", () => {
 		}
 	});
 
-	it("preserves full macOS Quit Completely when final app.quit closes the window after async cleanup", () => {
+	it("preserves full macOS Quit Completely when final app.quit closes the window after async cleanup", async () => {
 		const h = createMacQuitHarness();
 
 		h.desktopQuit.quitCompletely();
 		expect(h.flushRequests).toEqual([1]);
 		expect(h.state()).toMatchObject({ agentQuitCleanupInProgress: false, quitCompleted: false });
 
-		h.gate.resolve(1);
+		await h.passFlushAndPreview();
 		expect(h.state()).toMatchObject({ agentQuitCleanupInProgress: true, windowOpen: true, quitCompleted: false });
 
 		h.finishPhase1();
 		expect(h.state()).toMatchObject({ agentQuitCleanupComplete: true, browserQuitRequested: true, trayAlive: false, quitCompleted: false });
 
 		h.finishPhase2();
-		expect(h.flushRequests).toEqual([1]);
+		expect(h.flushRequests).toEqual([1, 2]);
 		expect(h.showDialog).not.toHaveBeenCalled();
 		expect(h.state()).toMatchObject({ windowOpen: false, quitCompleted: true });
 	});
 
-	it("keeps guarding window closes when Quit Completely is cancelled, and bypasses final close even if confirmation resets during teardown", () => {
+	it("keeps guarding window closes when Quit Completely is cancelled, and bypasses final close even if confirmation resets during teardown", async () => {
 		const h = createMacQuitHarness(["persistence-failed"]);
 
 		h.desktopQuit.quitCompletely();
-		h.gate.resolve(1);
+		await h.passFlushAndPreview();
 		expect(h.showDialog).toHaveBeenCalledTimes(1);
 		expect(h.state()).toMatchObject({ windowOpen: true, quitCompleted: false, teardownActive: false });
 
 		h.closeMainWindow();
-		expect(h.flushRequests).toEqual([1, 2]);
-		h.gate.resolve(2);
+		expect(h.flushRequests).toEqual([1, 2, 3]);
+		h.gate.resolve(3);
 		expect(h.showDialog).toHaveBeenCalledTimes(2);
 		expect(h.state().windowOpen).toBe(true);
 
 		h.showDialog.mockReturnValueOnce(1);
 		h.desktopQuit.quitCompletely();
-		expect(h.flushRequests).toEqual([1, 2, 3]);
-		h.gate.resolve(3);
+		expect(h.flushRequests).toEqual([1, 2, 3, 4]);
+		await h.passFlushAndPreview();
 		expect(h.showDialog).toHaveBeenCalledTimes(3);
 		expect(h.state().agentQuitCleanupInProgress).toBe(true);
 
 		h.resetQuitConfirmationWithRisks(["persistence-failed", "unsaved-files"]);
 		h.finishPhase1();
 		h.finishPhase2();
-		expect(h.flushRequests).toEqual([1, 2, 3]);
+		expect(h.flushRequests).toEqual([1, 2, 3, 4, 5]);
 		expect(h.showDialog).toHaveBeenCalledTimes(3);
 		expect(h.state()).toMatchObject({ windowOpen: false, quitCompleted: true });
 	});

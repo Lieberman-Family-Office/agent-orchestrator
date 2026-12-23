@@ -3168,7 +3168,9 @@ export const ChatComposer = memo(function ChatComposer({
 			return all.length > 0 ? all : undefined;
 		};
 		const shouldSteer = Boolean(forceSteer && !sendResetContext && !savingQueuedEdit && contextReferences.length === 0);
-		const shouldInterrupt = Boolean(!shouldSteer && !sendResetContext && willQueue && interruptMode && !savingQueuedEdit);
+		// Notes sent on their own go as an ordinary send: only that adds their text, so an interrupt would be empty.
+		const notesAlone = !body.trim() && !hasAttachments && contextReferences.length === 0;
+		const shouldInterrupt = Boolean(!shouldSteer && !sendResetContext && willQueue && interruptMode && !savingQueuedEdit && !notesAlone);
 		// The bytes are still here: leave them for the sent message's tiles, which would
 		// otherwise draw empty until they read each file back from the daemon.
 		// A cloud file is kept under its reference, which its message's tile looks up.

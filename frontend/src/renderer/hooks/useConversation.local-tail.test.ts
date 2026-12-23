@@ -927,7 +927,8 @@ describe("applyLiveChatDelta", () => {
 			clearLiveChatDeltas(client);
 			expect(vi.getTimerCount()).toBe(0);
 
-			for (let i = 1; i <= 6; i += 1) {
+			// One past the 25 local chats the fork keeps cached.
+			for (let i = 1; i <= 26; i += 1) {
 				getMock.mockResolvedValueOnce(wire({
 					conversationId: `c-lru-${i}`,
 					sessionId: `lru-${i}`,

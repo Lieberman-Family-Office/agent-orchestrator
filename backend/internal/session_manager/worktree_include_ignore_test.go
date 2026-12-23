@@ -133,7 +133,8 @@ func TestWalledWorkspaceGetsNoProjectSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := domain.ProjectRecord{Path: project, Config: domain.ProjectConfig{Symlinks: []string{".env.local"}}}
-	if err := (&Manager{}).provisionWorkspace(context.Background(), record, domain.SessionRecord{}, ports.WorkspaceInfo{Path: workspace}); err != nil {
+	m, _, _, _ := newManager()
+	if err := m.provisionWorkspace(context.Background(), record, domain.SessionRecord{}, ports.WorkspaceInfo{Path: workspace}); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{".env", ".env.local"} {

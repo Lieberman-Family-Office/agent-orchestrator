@@ -2710,6 +2710,7 @@ describe("ChatWorkspace timeline", () => {
 	});
 
 	it("keeps a local steer with an image in the composer when the turn ended first", async () => {
+		useUiStore.setState({ chatFollowUpMode: "queue" }); // Ctrl+Enter steers.
 		const onSteer = vi.fn().mockResolvedValue({ status: "not-accepted", reason: "The turn ended.", code: "CHAT_NO_ACTIVE_TURN" });
 		const onSend = vi.fn();
 		openQuestionChat({ onSteer, onSend, onStageAttachments: vi.fn().mockResolvedValue([".ao/attachments/shot.png"]), nativeImages: true, snapshot: { ...chatFixtureEmpty, sessionId: "local-steer-image", latestSequence: 2, turns: [{ id: "asking", state: "running", requestedAt: "2026-08-11T10:01:00Z", startedAt: "2026-08-11T10:01:00Z" }], items: [] } });
@@ -2726,6 +2727,7 @@ describe("ChatWorkspace timeline", () => {
 	});
 
 	it.each([[true, 0], [false, 1]])("shows a steer that names Cloud files at once unless Cloud queues it (Cloud: %s)", async (cloud, shown) => {
+		useUiStore.setState({ chatFollowUpMode: "queue" }); // Ctrl+Enter steers.
 		let accept: (outcome: { status: "accepted" }) => void = () => undefined;
 		const onSteer = vi.fn(() => new Promise<{ status: "accepted" }>((resolve) => { accept = resolve; }));
 		openQuestionChat({ onSteer, ...(cloud ? { cloudAttachments: { maxBytes: 1024 } } : {}) });
@@ -2738,6 +2740,7 @@ describe("ChatWorkspace timeline", () => {
 	});
 
 	it("steers a message a Cloud steer with files queued", async () => {
+		useUiStore.setState({ chatFollowUpMode: "queue" }); // Ctrl+Enter steers.
 		const onSteer = vi.fn().mockResolvedValue({ status: "accepted", queuedTurnId: "queued-7" });
 		const onPromoteQueuedTurn = vi.fn().mockResolvedValue(undefined);
 		openQuestionChat({ onSteer, onPromoteQueuedTurn });
@@ -2757,6 +2760,7 @@ describe("ChatWorkspace timeline", () => {
 	});
 
 	it("sends a Cloud steer refused TURN_FINISHED as a message", async () => {
+		useUiStore.setState({ chatFollowUpMode: "queue" }); // Ctrl+Enter steers.
 		const onSteer = vi.fn().mockResolvedValue({ status: "not-accepted", reason: "chat.draft.steerTurnEnded", code: "TURN_FINISHED" });
 		const onSend = vi.fn().mockResolvedValue(undefined);
 		openQuestionChat({ onSteer, onSend });
@@ -2767,6 +2771,7 @@ describe("ChatWorkspace timeline", () => {
 	});
 
 	it("resends a fallback send that got no answer when Retry finds the turn gone, never clearing it unsent", async () => {
+		useUiStore.setState({ chatFollowUpMode: "queue" }); // Ctrl+Enter steers.
 		const snapshot = { ...chatFixtureEmpty, latestSequence: 1, turns: [{ id: "t", state: "running" as const, requestedAt: "2026-08-11T10:01:00Z", startedAt: "2026-08-11T10:01:00Z" }], items: [] };
 		const onSteer = vi.fn().mockResolvedValue({ status: "not-accepted", reason: "chat.draft.steerTurnEnded", code: "TURN_FINISHED" });
 		const onSend = vi.fn().mockRejectedValueOnce(new Error("network down")).mockResolvedValue(undefined);
@@ -2783,6 +2788,7 @@ describe("ChatWorkspace timeline", () => {
 	});
 
 	it("keeps a steered /btw in the composer when its turn has ended, rather than opening a side chat", async () => {
+		useUiStore.setState({ chatFollowUpMode: "queue" }); // Ctrl+Enter steers.
 		const onSteer = vi.fn().mockResolvedValue({ status: "not-accepted", reason: "chat.draft.steerTurnEnded", code: "TURN_FINISHED" });
 		const onSend = vi.fn().mockResolvedValue(undefined);
 		openQuestionChat({ onSteer, onSend });
@@ -2795,6 +2801,7 @@ describe("ChatWorkspace timeline", () => {
 	});
 
 	it("sends a steer's fallback exactly as typed, without artifact comments added after the steer went out", async () => {
+		useUiStore.setState({ chatFollowUpMode: "queue" }); // Ctrl+Enter steers.
 		const snapshot = { ...chatFixtureEmpty, latestSequence: 1, turns: [{ id: "t", state: "running" as const, requestedAt: "2026-08-11T10:01:00Z", startedAt: "2026-08-11T10:01:00Z" }], items: [] };
 		const key = artifactCommentsKey(snapshot.sessionId, "notes.md");
 		let refuse: (value: ChatSteerOutcome) => void = () => {};
@@ -2818,6 +2825,7 @@ describe("ChatWorkspace timeline", () => {
 	});
 
 	it("retries a fallback send as a message even when another turn has started", async () => {
+		useUiStore.setState({ chatFollowUpMode: "queue" }); // Ctrl+Enter steers.
 		const at = "2026-08-11T10:01:00Z";
 		const snapshot = { ...chatFixtureEmpty, latestSequence: 1, turns: [{ id: "t", state: "running" as const, requestedAt: at, startedAt: at }], items: [] };
 		const onSteer = vi.fn().mockResolvedValueOnce({ status: "not-accepted", reason: "chat.draft.steerTurnEnded", code: "TURN_FINISHED" }).mockResolvedValue({ status: "accepted" });
@@ -8514,6 +8522,7 @@ describe("ChatWorkspace send preferences", () => {
 		expect(onSend).not.toHaveBeenCalled();
 		expect(onSteer).not.toHaveBeenCalled();
 		expect(onInterruptSend).not.toHaveBeenCalled();
+		fireEvent(window, new Event("blur")); // Drafts are saved after a pause, or at once on blur.
 		expect(readChatSessionDraft(snapshot.sessionId).composer.text).toBe("  draft kept during IME  ");
 		expect(readChatSessionDraft(snapshot.sessionId).composer.delivery).toBeUndefined();
 	});

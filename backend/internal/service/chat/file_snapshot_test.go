@@ -404,7 +404,7 @@ func (d *deferredHistoryRecorder) StartDeferredTurn(providerTurnID string) error
 
 func (*deferredHistoryRecorder) DiscardDeferredTurn(string) {}
 
-func TestPreparedCleanSnapshotDoesNotBlockDeferredTurnAndRollbackAwaitsRefWrite(t *testing.T) {
+func TestPreparedCleanSnapshotIsWrittenBeforeDeferredTurnStarts(t *testing.T) {
 	ctx := context.Background()
 	workspace := gitWorkspace(t)
 	if err := filesnapshot.PrecomputeClean(ctx, workspace); err != nil {
@@ -432,50 +432,40 @@ func TestPreparedCleanSnapshotDoesNotBlockDeferredTurnAndRollbackAwaitsRefWrite(
 	h := newGitHarness(t, recorder, workspace)
 	t.Cleanup(release)
 
-	turn, err := h.svc.Send(ctx, testSession, ports.ChatUserMessage{Text: "first"})
-	if err != nil {
-		t.Fatalf("Send: %v", err)
+	type sendResult struct {
+		turn domain.ConversationTurn
+		err  error
 	}
-	select {
-	case providerTurnID := <-recorder.started:
-		if providerTurnID == "" {
-			t.Fatal("StartDeferredTurn received empty providerTurnID")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("StartDeferredTurn blocked waiting on WriteRefs")
-	}
+	sending := make(chan sendResult, 1)
+	go func() {
+		turn, err := h.svc.Send(ctx, testSession, ports.ChatUserMessage{Text: "first"})
+		sending <- sendResult{turn, err}
+	}()
 	select {
 	case <-writeStarted:
 	case <-time.After(2 * time.Second):
 		t.Fatal("WriteRefs was not invoked")
 	}
-
-	writeWorkspaceFile(t, workspace, "a.txt", "agent edit\n")
-	previewDone := make(chan chatsvc.RollbackPreview, 1)
-	previewErr := make(chan error, 1)
-	go func() {
-		preview, err := h.svc.RollbackPreview(ctx, testSession, turn.ID)
-		if err != nil {
-			previewErr <- err
-			return
-		}
-		previewDone <- preview
-	}()
+	// Coverage is recorded, and a project can require it, before anything is dispatched.
 	select {
-	case p := <-previewDone:
-		t.Fatalf("RollbackPreview returned before ref write completed: %+v", p)
-	case err := <-previewErr:
-		t.Fatalf("RollbackPreview failed early: %v", err)
+	case <-recorder.started:
+		t.Fatal("the turn started before its snapshot ref was written")
 	case <-time.After(50 * time.Millisecond):
 	}
 	release()
-	var preview chatsvc.RollbackPreview
-	select {
-	case err := <-previewErr:
+	sent := <-sending
+	if sent.err != nil {
+		t.Fatalf("Send: %v", sent.err)
+	}
+	turn := sent.turn
+	if providerTurnID := <-recorder.started; providerTurnID == "" {
+		t.Fatal("StartDeferredTurn received empty providerTurnID")
+	}
+
+	writeWorkspaceFile(t, workspace, "a.txt", "agent edit\n")
+	preview, err := h.svc.RollbackPreview(ctx, testSession, turn.ID)
+	if err != nil {
 		t.Fatalf("RollbackPreview: %v", err)
-	case preview = <-previewDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("RollbackPreview did not complete after releasing WriteRefs")
 	}
 	want := []filesnapshot.Change{{Path: "a.txt", Kind: filesnapshot.ChangeReverted}}
 	if preview.Unavailable != "" || !reflect.DeepEqual(preview.Changes, want) {

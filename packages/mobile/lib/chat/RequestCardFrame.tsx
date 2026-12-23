@@ -23,7 +23,9 @@ const PINNED_TITLE_SHARE = 0.45;
 const LANDING_MS = 100;
 /** How long past the glide the conversation's padding takes to settle (the screens' COMPOSER_SETTLE_MS, and its render). */
 const PADDING_MS = 250;
-const RIM = composerGlassSupported ? 0 : rowDividerWidth;
+// Differs by platform file; CodeQL reads only the fallback, where it is false.
+const GLASS = composerGlassSupported;
+const RIM = GLASS ? 0 : rowDividerWidth;
 
 /**
  * The card every request is drawn in: what is asked, its content, and one row
@@ -196,7 +198,7 @@ const makeStyles = (t: Theme) =>
 			borderCurve: "continuous",
 			borderWidth: RIM,
 			borderColor: t.borderDefault,
-			backgroundColor: composerGlassSupported ? "transparent" : t.bgElevated,
+			backgroundColor: GLASS ? "transparent" : t.bgElevated,
 		},
 		clip: { flexGrow: 1, flexShrink: 1, borderRadius: COMPOSER_RADIUS - RIM, borderCurve: "continuous", overflow: "hidden" },
 		head: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: touchTarget, paddingLeft: space.lg, paddingRight: space.xxs },

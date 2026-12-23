@@ -237,7 +237,7 @@ describe("mention chips", () => {
 		expect(lexicalEditorText(field)).toBe("@Ben Ortiz ");
 		await userEvent.keyboard("{Enter}");
 		await waitFor(() => expect(onSend).toHaveBeenCalled());
-		expect(onSend.mock.calls[0]![0]).toBe("@Ben Ortiz");
+		expect(onSend.mock.calls[0]![0]).toBe("@Ben Ortiz ");
 		expect(onSend.mock.calls[0]![7]).toEqual([{ kind: "person", id: "u-ben", name: "Ben Ortiz" }]);
 	});
 

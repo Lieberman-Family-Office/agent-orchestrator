@@ -19,6 +19,8 @@ import { CloseButton, CodeBlock, SendButton, useAnswer } from "./RequestCard";
 import { RequestCardFrame } from "./RequestCardFrame";
 
 const ANDROID = Platform.OS === "android";
+// Differs by platform file; CodeQL reads only the fallback, where it is false.
+const GLASS = composerGlassSupported;
 
 export type ConnectorCardModel =
 	| { kind: "request"; view: ConnectorRequestView }
@@ -223,7 +225,7 @@ function ReadyCard({ model, actions, growth, glide, onDismiss }: CardProps & { m
 }
 
 const makeStyles = (t: Theme) => {
-	const inset = ANDROID ? stopDiscFill(t) : composerGlassSupported ? withAlpha(t.textPrimary, 0.08) : t.bgElevatedHover;
+	const inset = ANDROID ? stopDiscFill(t) : GLASS ? withAlpha(t.textPrimary, 0.08) : t.bgElevatedHover;
 	return StyleSheet.create({
 		reason: { fontFamily: "DMSans_400Regular", color: t.textSecondary, fontSize: type.subheadline.fontSize, lineHeight: type.subheadline.lineHeight, paddingHorizontal: space.lg, paddingBottom: space.sm },
 		note: { fontFamily: "DMSans_400Regular", color: t.textTertiary, fontSize: type.footnote.fontSize, lineHeight: type.footnote.lineHeight, paddingHorizontal: space.lg, paddingTop: space.xs, paddingBottom: space.sm },

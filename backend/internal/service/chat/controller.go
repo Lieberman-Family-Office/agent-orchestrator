@@ -3890,6 +3890,9 @@ func (c *Controller) ResolveInput(
 	if !resolved {
 		current, err := c.store.ConversationInput(persistCtx, c.conversation.ID, requestID)
 		if err != nil || current.Status != domain.ActivityStatusResolved {
+			if committed {
+				return errors.Errorf("resolve input %s: %w", requestID, resolveErr)
+			}
 			return errors.Errorf("%w: input ownership changed after delivery", ErrSteerDeliveryUncertain)
 		}
 		var accepted struct {
