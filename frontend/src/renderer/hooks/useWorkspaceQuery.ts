@@ -1,5 +1,7 @@
+import { AoError } from "../../../../packages/shared/telemetry/ao-error";
 import { markApiError } from "../lib/reported-errors";
 import { type QueryClient, replaceEqualDeep, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { localArtifactFilesKey, readLocalArtifactFiles } from "../lib/local-artifact-files";
 import { useRemoteUnpinStore, withRemoteUnpins } from "../stores/remote-unpin-store";
 import { cleanUpLegacyPreparedCloudSessions } from "../lib/cloud-session-prestart";
 import type { TraySessionEntry } from "../../shared/tray";
@@ -7,7 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "r
 import { useTranslation } from "react-i18next";
 import { useStableArray } from "./useStable";
 import type { components } from "../../api/schema";
-import { apiClient, apiErrorCode, hasTrustedApiBaseUrl } from "../lib/api-client";
+import { apiClient, apiErrorCode, getApiBaseUrl, hasTrustedApiBaseUrl } from "../lib/api-client";
 import { startsInPlace } from "../lib/cloud-offering";
 import { CLOUD_WORKSPACE_LAYOUT, isCloudWorkspaceProject, projectRepositoryUrls, repoDirName } from "../lib/cloud-project-repos";
 import { CloudCpError, type CloudCpClient, type CloudCpProject, type CloudCpSession, type CloudCpSharedProject, type CloudCpSessionArtifact } from "../lib/cloud-cp";
@@ -201,6 +203,17 @@ export function toWorkspaceSession(
 }
 
 export const workspaceQueryKey = ["workspaces"] as const;
+const localArtifactKey = (session: WorkspaceSession) =>
+	[...localArtifactFilesKey(session.id), session.workspaceId, session.createdAt, session.artifactSummary] as const;
+
+function withLocalArtifacts(client: QueryClient, session: WorkspaceSession): WorkspaceSession {
+	if (!session.artifactSummary || session.cloud || session.hostId) return session;
+	const files = client.getQueryData<SessionArtifact[]>(localArtifactKey(session));
+	if (!files || replaceEqualDeep(session.artifactFiles, files) === session.artifactFiles) return session;
+	const stored = session.artifactSummary.outputType;
+	const outputType = files.length && stored === "none" ? "artifact" : files.length && stored === "pr" ? "pr_artifact" : stored;
+	return { ...session, outputType, artifactFiles: files, artifactFilesPending: undefined };
+}
 export const remoteWorkspaceQueryKey = (hostId: string) => ["remote-workspaces", hostId] as const;
 export const workspaceQueryKeyForHost = (hostId?: string) => hostId ? remoteWorkspaceQueryKey(hostId) : workspaceQueryKey;
 export const remoteProjectsQueryKey = (hostId: string) => [...remoteWorkspaceQueryKey(hostId), "projects"] as const;
@@ -353,7 +366,7 @@ class DaemonNotReadyError extends Error {
 	}
 }
 
-async function fetchWorkspaces(): Promise<WorkspaceSummary[]> {
+async function fetchWorkspaces({ client }: { client: QueryClient }): Promise<WorkspaceSummary[]> {
 	// A rename confirmed while this read is out shows over what it returns.
 	const readStartedAt = renameReadStarted();
 	if (usesPreviewWorkspaceData) {
@@ -369,15 +382,17 @@ async function fetchWorkspaces(): Promise<WorkspaceSummary[]> {
 	}
 
 	const [{ data: projectsData, error: projectsError }, { data: sessionsData, error: sessionsError }] =
-		await Promise.all([apiClient.GET("/api/v1/projects"), apiClient.GET("/api/v1/sessions")]);
+		await Promise.all([apiClient.GET("/api/v1/projects"), apiClient.GET("/api/v1/sessions", { params: { query: { summary: true } } })]);
 
 	if (projectsError || sessionsError) {
 		throw projectsError ?? sessionsError;
 	}
+	if (!Array.isArray(projectsData?.projects) || !Array.isArray(sessionsData?.sessions) || sessionsData.nextCursor ||
+		(sessionsData.total != null && sessionsData.total !== sessionsData.sessions.length) || sessionsData.prState) {
+		throw new AoError("WORKSPACE_SESSION_LIST_INCOMPLETE", appI18n.t("shell.couldNotLoadSessions"));
+	}
 
-	const sessions = sessionsData?.sessions ?? [];
-	const standaloneName = standaloneWorkspaceName();
-	const projects = (projectsData?.projects ?? []).map((project) => {
+	const projects = projectsData.projects.map((project) => {
 		const kind = toProjectKind(project.kind);
 		return {
 			id: project.id,
@@ -393,16 +408,21 @@ async function fetchWorkspaces(): Promise<WorkspaceSummary[]> {
 			...(project.rootManaged ? { rootManaged: true } : {}),
 			identity: project.identity,
 			orchestratorAgent: project.orchestratorAgent ? toAgentProvider(project.orchestratorAgent) : undefined,
-			sessions: sessions
-				.filter((session) => session.projectId === project.id)
-				.map((session) => toWorkspaceSession(session, project)),
+			sessions: [] as WorkspaceSession[],
 		};
 	});
-	const standalone = standaloneWorkspace(
-		sessions
-			.filter((session) => !session.projectId)
-			.map((session) => toLocalWorkspaceSession(session, STANDALONE_WORKSPACE_ID, standaloneName)),
-	);
+	const standalone = standaloneWorkspace([]);
+	const byProject = new Map(projects.map((project) => [project.id, project]));
+	for (const row of sessionsData.sessions) {
+		const project = row.projectId ? byProject.get(row.projectId) : standalone;
+		if (!project) continue;
+		const session = toWorkspaceSession(row, project);
+		if (row.artifactFilesOmitted) {
+			session.artifactSummary = { baseUrl: getApiBaseUrl(), outputType: row.outputType };
+			if (row.outputType === "artifact" || row.outputType === "pr_artifact") session.artifactFilesPending = true;
+		}
+		project.sessions.push(withLocalArtifacts(client, session));
+	}
 	// A project the user just removed stays gone while the daemon tears it down.
 	const workspaces = applyOptimisticProjectRemovals(
 		standalone.sessions.length > 0 ? placeStandaloneWorkspaceLast([...projects, standalone]) : projects,
@@ -636,7 +656,7 @@ export const workspaceQueryOptions = {
 };
 
 export const workspaceRefetchInterval = (query: Query<WorkspaceSummary[]>) => {
-	if (workspaceStatusesChecking(query.state.data)) return 300;
+	if (workspaceStatusesChecking(query.state.data)) return 1_500;
 	return getEventsConnectionState() === "connected" ? 60_000 : 15_000;
 };
 
@@ -877,6 +897,7 @@ export function toCloudWorkspace(project: CloudCpProject, sessions: CloudCpSessi
 }
 
 type WorkspaceSubscriptionOptions = {
+	localArtifacts?: "all" | { sessionId: string } | { projectId: string } | { linked: readonly string[] };
 	subscribed?: boolean;
 	enabled?: boolean;
 	includeCloud?: boolean;
@@ -969,21 +990,20 @@ export function useCloudProjectsQuery(options: WorkspaceSubscriptionOptions = {}
 	});
 }
 
-/** At most this many cloud artifact lists are read at once. */
-const CLOUD_ARTIFACT_LIST_CONCURRENCY = 4;
-let cloudArtifactListsRunning = 0;
-const cloudArtifactListWaiters: Array<() => void> = [];
+const ARTIFACT_LIST_CONCURRENCY = 4;
+let artifactListsRunning = 0;
+const artifactListWaiters: Array<() => void> = [];
 
-async function withCloudArtifactListSlot<T>(read: () => Promise<T>): Promise<T> {
-	if (cloudArtifactListsRunning >= CLOUD_ARTIFACT_LIST_CONCURRENCY) {
-		await new Promise<void>((resolve) => cloudArtifactListWaiters.push(resolve));
-	}
-	cloudArtifactListsRunning++;
+async function withArtifactListSlot<T>(read: () => Promise<T>): Promise<T> {
+	if (artifactListsRunning >= ARTIFACT_LIST_CONCURRENCY) {
+		await new Promise<void>((resolve) => artifactListWaiters.push(resolve));
+	} else artifactListsRunning++;
 	try {
 		return await read();
 	} finally {
-		cloudArtifactListsRunning--;
-		cloudArtifactListWaiters.shift()?.();
+		const next = artifactListWaiters.shift();
+		if (next) next();
+		else artifactListsRunning--;
 	}
 }
 
@@ -1030,7 +1050,7 @@ export function useCloudSessionsQuery(options: WorkspaceSubscriptionOptions = {}
 			staleTime: Infinity,
 			retry: 1,
 			queryFn: ({ signal }: { signal: AbortSignal }) =>
-				withCloudArtifactListSlot(async () => (await client.listSessionArtifacts(orgId ?? "", session.id, { signal })).artifacts),
+				withArtifactListSlot(async () => (await client.listSessionArtifacts(orgId ?? "", session.id, { signal })).artifacts),
 		})),
 		// useQueries reads subscribed here, beside queries, never per query.
 		subscribed: options.subscribed,
@@ -1135,7 +1155,7 @@ async function withSharedArtifactFiles(
 			staleTime: Infinity,
 			retry: 1,
 			queryFn: ({ signal }) =>
-				withCloudArtifactListSlot(async () => (await client.listSessionArtifacts(session.orgId, session.id, { signal })).artifacts),
+				withArtifactListSlot(async () => (await client.listSessionArtifacts(session.orgId, session.id, { signal })).artifacts),
 		});
 		reads.failed.delete(key);
 		reads.last.set(key, artifactFiles);
@@ -1382,8 +1402,67 @@ export function useCloudWorkspacesLoading(enabled = true): boolean {
 	return enabled && (loading || org.isLoading || own.isLoading || shared.isLoading);
 }
 
+function useLocalArtifactLists(workspaces: WorkspaceSummary[] | undefined, scope: WorkspaceSubscriptionOptions["localArtifacts"]) {
+	const client = useQueryClient();
+	const target = scope && scope !== "all" ? scope : undefined;
+	const sessionId = target && "sessionId" in target ? target.sessionId : undefined;
+	const projectId = target && "projectId" in target ? target.projectId : undefined;
+	const linked = target && "linked" in target ? target.linked : undefined;
+	const all = scope === "all";
+	const sessions = useMemo(() => {
+		if (!workspaces || !(all || sessionId || projectId || linked?.length)) return [];
+		return workspaces.flatMap((workspace) => workspace.sessions.filter((session) => {
+			if (!session.artifactSummary || session.cloud || session.hostId) return false;
+			if (session.id === sessionId || linked?.includes(session.id)) return true;
+			return (all || workspace.id === projectId) && (session.outputType === "artifact" || session.outputType === "pr_artifact");
+		}));
+	}, [all, sessionId, projectId, linked, workspaces]);
+	const previous = useRef(new Map<string, WorkspaceSession>());
+	useEffect(() => {
+		for (const session of sessions) {
+			const last = previous.current.get(session.id);
+			if (last && last.createdAt === session.createdAt && last.updatedAt !== session.updatedAt && last.artifactSummary?.outputType === session.artifactSummary?.outputType) {
+				void client.invalidateQueries({ queryKey: localArtifactKey(session) }, { cancelRefetch: false });
+			}
+		}
+		previous.current = new Map(sessions.map((session) => [session.id, session]));
+	}, [client, sessions]);
+	const files = useQueries({
+		queries: sessions.map((session) => ({
+			queryKey: localArtifactKey(session),
+			queryFn: ({ signal }: { signal: AbortSignal }) => withArtifactListSlot(async () => {
+				signal.throwIfAborted();
+				const detail = await readLocalArtifactFiles(session, signal);
+				return (detail.artifactFiles ?? []).map(toSessionArtifact);
+			}),
+			enabled: !usesPreviewWorkspaceData && hasTrustedApiBaseUrl(),
+			staleTime: sessionId ? 5_000 : 30_000,
+			refetchInterval: sessionId ? 15_000 : false as const,
+			retry: 1,
+		})),
+		combine: queryResultsData,
+	});
+	useEffect(() => {
+		if (!sessions.length) return;
+		const state = client.getQueryState<WorkspaceSummary[]>(workspaceQueryKey);
+		if (!state?.data || state.status !== "success" || state.isInvalidated) return;
+		const loaded = new Map<WorkspaceSession, WorkspaceSession>();
+		for (const session of sessions) {
+			const next = withLocalArtifacts(client, session);
+			if (next !== session) loaded.set(session, next);
+		}
+		if (!loaded.size) return;
+		const next = state.data.map((workspace) => ({
+			...workspace,
+			sessions: workspace.sessions.map((session) => loaded.get(session) ?? session),
+		}));
+		client.setQueryData(workspaceQueryKey, next, { updatedAt: state.dataUpdatedAt });
+	}, [client, files, sessions]);
+}
+
 export function useWorkspaceQuery(options: WorkspaceSubscriptionOptions = {}) {
 	const local = useQuery({ ...workspaceQueryOptions, subscribed: options.subscribed, enabled: options.enabled });
+	useLocalArtifactLists(local.data, options.enabled === false || options.subscribed === false ? undefined : options.localArtifacts);
 	const includeCloud = options.includeCloud !== false;
 	const cloudOptions = { ...options, enabled: includeCloud && options.enabled !== false };
 	const cloud = useCloudProjectsQuery(cloudOptions);

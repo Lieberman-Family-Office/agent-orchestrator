@@ -406,7 +406,7 @@ func (c *SessionsController) list(w http.ResponseWriter, r *http.Request) {
 		envelope.WriteError(w, r, err)
 		return
 	}
-	views, err := c.withReadStates(r, c.withLatestMessages(r, sessionViews(r, c.HostID, page.Sessions)))
+	views, err := c.withReadStates(r, c.withLatestMessages(r, sessionViews(r, c.HostID, page.Sessions, filter.Summary)))
 	if err != nil {
 		envelope.WriteError(w, r, err)
 		return
@@ -415,14 +415,14 @@ func (c *SessionsController) list(w http.ResponseWriter, r *http.Request) {
 	writeJSONWithETag(w, r, ListSessionsResponse{
 		Sessions:   views,
 		NextCursor: page.NextCursor,
-		Archived:   archiveSummaryView(page.Archived),
+		Archived:   archiveSummaryView(page.Archived, filter.Summary),
 		PRState:    filter.PRState,
 		Total:      page.Total,
 		Version:    page.Version,
 	})
 }
 
-func archiveSummaryView(in *sessionsvc.ArchiveSummary) *SessionArchiveSummary {
+func archiveSummaryView(in *sessionsvc.ArchiveSummary, summary bool) *SessionArchiveSummary {
 	if in == nil {
 		return nil
 	}
@@ -430,7 +430,11 @@ func archiveSummaryView(in *sessionsvc.ArchiveSummary) *SessionArchiveSummary {
 	for project, count := range in.ByProject {
 		byProject[string(project)] = count
 	}
-	return &SessionArchiveSummary{Total: in.Total, ByProject: byProject}
+	view := &SessionArchiveSummary{Total: in.Total, ByProject: byProject}
+	if summary {
+		view.Orchestrators = &in.Orchestrators
+	}
+	return view
 }
 
 func (c *SessionsController) spawn(w http.ResponseWriter, r *http.Request) {
@@ -3410,7 +3414,7 @@ func (c *SessionsController) listOrchestrators(w http.ResponseWriter, r *http.Re
 		return
 	}
 	// The same latest line and read state as the sessions list: clients list orchestrators from here.
-	views, err := c.withReadStates(r, c.withLatestMessages(r, sessionViews(r, c.HostID, sessions)))
+	views, err := c.withReadStates(r, c.withLatestMessages(r, sessionViews(r, c.HostID, sessions, false)))
 	if err != nil {
 		envelope.WriteError(w, r, err)
 		return
@@ -3460,6 +3464,13 @@ func parseSessionListFilter(r *http.Request) (sessionsvc.ListFilter, error) {
 			return sessionsvc.ListFilter{}, errors.New("active must be a boolean")
 		}
 		filter.Active = &active
+	}
+	if raw := q.Get("summary"); raw != "" {
+		summary, err := strconv.ParseBool(raw)
+		if err != nil {
+			return sessionsvc.ListFilter{}, errors.New("summary must be a boolean")
+		}
+		filter.Summary = summary
 	}
 	if raw := q.Get("orchestratorOnly"); raw != "" {
 		orchestratorOnly, err := strconv.ParseBool(raw)
@@ -3731,6 +3742,12 @@ func sessionLinkURL(hostID string, projectID domain.ProjectID, id domain.Session
 }
 
 func sessionView(r *http.Request, hostID string, s domain.Session) SessionView {
+	view := sessionSummaryView(hostID, s)
+	view.ArtifactFiles = sessionArtifactFiles(r, s)
+	return view
+}
+
+func sessionSummaryView(hostID string, s domain.Session) SessionView {
 	terminalGeneration := s.Metadata.RuntimeLaunchID
 	view := SessionView{
 		URL:                      sessionLinkURL(hostID, s.ProjectID, s.ID),
@@ -3766,7 +3783,6 @@ func sessionView(r *http.Request, hostID string, s domain.Session) SessionView {
 		LatestMessage: metadataLatestMessage(s.Metadata),
 		LastEventAt:   s.LastEventAt(),
 		PRs:           sessionPRFacts(s.PRs),
-		ArtifactFiles: sessionArtifactFiles(r, s),
 	}
 	return view
 }
@@ -3861,10 +3877,19 @@ func latestMessageLine(text string) string {
 	return ""
 }
 
-func sessionViews(r *http.Request, hostID string, sessions []domain.Session) []SessionView {
+func sessionViews(r *http.Request, hostID string, sessions []domain.Session, summary bool) []SessionView {
 	out := make([]SessionView, 0, len(sessions))
 	for _, s := range sessions {
-		out = append(out, sessionView(r, hostID, s))
+		if summary {
+			view := sessionSummaryView(hostID, s)
+			view.ArtifactFilesOmitted = true
+			for i, pr := range s.PRs {
+				view.PRs[i].UnresolvedThreadCount = pr.UnresolvedThreadCount
+			}
+			out = append(out, view)
+		} else {
+			out = append(out, sessionView(r, hostID, s))
+		}
 	}
 	return out
 }

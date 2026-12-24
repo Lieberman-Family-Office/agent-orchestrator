@@ -139,6 +139,20 @@ func TestProviderSwitchRouteNamesTheModeAnAgentNeeds(t *testing.T) {
 	}
 }
 
+func TestSessionHistoryRouteLeavesExpiredRequestsToTheTransport(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithTimeout(t.Context(), 0)
+	defer stop()
+	for _, ctx := range []context.Context{canceled, expired} {
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/sessions/p1-1/history", nil)
+		rec := serveConversations(&fakeConversationService{historyErr: fmt.Errorf("waiting for history: %w", ctx.Err())}, req)
+		if rec.Body.Len() != 0 || rec.Header().Get("Content-Type") != "" {
+			t.Errorf("%v: handler wrote %d %s", ctx.Err(), rec.Code, rec.Body)
+		}
+	}
+}
+
 func TestSessionHistoryRoutePagesAndValidates(t *testing.T) {
 	at := time.Date(2026, 10, 11, 9, 0, 0, 0, time.UTC)
 	svc := &fakeConversationService{historyTotal: 7, history: []domain.HandoffTurn{
@@ -162,6 +176,11 @@ func TestSessionHistoryRoutePagesAndValidates(t *testing.T) {
 		if status, body := providerSwitchRouteRequest(t, svc, http.MethodGet, "/sessions/p1-1/history?"+query, ""); status != http.StatusBadRequest {
 			t.Errorf("%s = %d %s, want 400", query, status, body)
 		}
+	}
+	svc.historyErr = chatsvc.ErrHistoryBusy
+	rec := serveConversations(svc, httptest.NewRequest(http.MethodGet, "/sessions/p1-1/history", nil))
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "1" || !strings.Contains(rec.Body.String(), "SESSION_HISTORY_BUSY") {
+		t.Fatalf("history overload = %d %v %s", rec.Code, rec.Header(), rec.Body)
 	}
 	svc.historyErr = errors.Join(ports.ErrSessionNotFound)
 	if status, _ := providerSwitchRouteRequest(t, svc, http.MethodGet, "/sessions/p1-1/history", ""); status != http.StatusNotFound {

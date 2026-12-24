@@ -95,6 +95,8 @@ type sessionDTO struct {
 	PRs           []sessionPRDTO       `json:"prs"`
 	Mode          string               `json:"mode,omitempty"`
 	ArtifactFiles []sessionArtifactDTO `json:"artifactFiles,omitempty"`
+
+	ArtifactFilesOmitted bool `json:"artifactFilesOmitted,omitempty"`
 	// WorkspaceCleanup is the recorded teardown outcome of a terminated
 	// session's workspace, empty when none has been recorded.
 	WorkspaceCleanup string `json:"workspaceCleanup,omitempty"`
@@ -134,12 +136,16 @@ type sessionActivity struct {
 }
 
 type sessionListResponse struct {
-	Sessions []sessionDTO `json:"sessions"`
+	Sessions []sessionDTO       `json:"sessions"`
+	Archived *sessionArchiveDTO `json:"archived,omitempty"`
 }
 
-// sessionPRSummaryResponse mirrors the daemon's curated PR read model. The
-// list endpoint already carries aggregate PR facts, while this response adds
-// the unresolved-thread count needed by the human-readable session table.
+type sessionArchiveDTO struct {
+	Total         int  `json:"total"`
+	Orchestrators *int `json:"orchestrators,omitempty"`
+}
+
+// Older daemons only report thread counts on the PR detail route.
 type sessionPRSummaryResponse struct {
 	PRs []sessionPRSummaryDTO `json:"prs"`
 }
@@ -235,6 +241,7 @@ type sessionPRDTO struct {
 	Mergeability   string    `json:"mergeability"`
 	ReviewComments bool      `json:"reviewComments"`
 	UpdatedAt      time.Time `json:"updatedAt"`
+	Threads        *int      `json:"unresolvedThreadCount,omitempty"`
 }
 
 type claimPRResponse struct {
@@ -834,7 +841,7 @@ func (c *commandContext) listSessions(ctx context.Context, cmd *cobra.Command, o
 	}
 	hiddenTerminatedCount := 0
 	if !opts.includeTerminated {
-		terminatedCount, terminatedOrchestratorCount, err := c.countHiddenTerminated(ctx, opts.project, parent, opts.all)
+		terminatedCount, terminatedOrchestratorCount, err := c.countHiddenTerminated(ctx, res.Archived, opts.project, parent, opts.all)
 		if err != nil {
 			return err
 		}
@@ -856,14 +863,8 @@ func (c *commandContext) listSessions(ctx context.Context, cmd *cobra.Command, o
 	return writeSessionList(cmd, sessions, prSummaries, hiddenTerminatedCount, hiddenOrchestratorCount, hiddenTerminatedOrchestratorCount, c.deps.Now())
 }
 
-// listSessionPRSummaries fetches rich PR facts concurrently from the daemon.
-// Individual summary failures are intentionally non-fatal: the list response
-// still contains the persisted PR/CI/review facts and remains useful while an
-// SCM observation is incomplete or unavailable.
-// sessionListParams scopes a session list to a project and, for --mine, to
-// the sessions one session started.
 func sessionListParams(project, parent string) url.Values {
-	params := url.Values{}
+	params := url.Values{"summary": {"true"}}
 	if project != "" {
 		params.Set("project", project)
 	}
@@ -897,6 +898,13 @@ func (c *commandContext) listSessionPRSummaries(ctx context.Context, sessions []
 		if len(sess.PRs) == 0 {
 			continue
 		}
+		if sess.ArtifactFilesOmitted {
+			sort.SliceStable(sess.PRs, func(i, j int) bool {
+				a, b := sess.PRs[i], sess.PRs[j]
+				return (a.State != "merged" && a.State != "closed") && (b.State == "merged" || b.State == "closed")
+			})
+			continue
+		}
 		id := sess.ID
 		wg.Add(1)
 		go func() {
@@ -923,7 +931,15 @@ func (c *commandContext) listSessionPRSummaries(ctx context.Context, sessions []
 	return out, nil
 }
 
-func (c *commandContext) countHiddenTerminated(ctx context.Context, project, parent string, includeOrchestrators bool) (int, int, error) {
+func (c *commandContext) countHiddenTerminated(ctx context.Context, archive *sessionArchiveDTO, project, parent string, includeOrchestrators bool) (int, int, error) {
+	if archive != nil {
+		if includeOrchestrators || archive.Total == 0 {
+			return archive.Total, 0, nil
+		}
+		if archive.Orchestrators != nil {
+			return archive.Total - *archive.Orchestrators, *archive.Orchestrators, nil
+		}
+	}
 	params := sessionListParams(project, parent)
 	params.Set("active", "false")
 	var res sessionListResponse
@@ -1450,11 +1466,9 @@ func listPRsForSession(sess sessionDTO, summaries []sessionPRSummaryDTO) []sessi
 		return out
 	}
 
-	// Preserve useful list facts when the more detailed endpoint failed or its
-	// snapshot has already been replaced.
 	out := make([]sessionListPR, 0, len(sess.PRs))
 	for _, pr := range sess.PRs {
-		out = append(out, sessionListPR{Number: pr.Number, CI: pr.CI, Review: pr.Review})
+		out = append(out, sessionListPR{Number: pr.Number, CI: pr.CI, Review: pr.Review, Threads: pr.Threads})
 	}
 	return out
 }

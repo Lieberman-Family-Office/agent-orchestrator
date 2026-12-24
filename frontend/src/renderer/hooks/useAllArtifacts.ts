@@ -33,7 +33,7 @@ export function useAllArtifacts({ enabled = true }: {
 } = {}) {
 	const { t } = useTranslation();
 	const cloudArtifacts = useCloudOffering().artifacts;
-	const workspaceQuery = useWorkspaceQuery({ includeCloud: cloudArtifacts, subscribed: enabled });
+	const workspaceQuery = useWorkspaceQuery({ includeCloud: cloudArtifacts, subscribed: enabled, localArtifacts: "all" });
 	const workspaces = workspaceQuery.data;
 	// Every saved remote host, so an offline host's last list still shows.
 	const remoteHosts = useShellMaybe()?.remoteHosts;

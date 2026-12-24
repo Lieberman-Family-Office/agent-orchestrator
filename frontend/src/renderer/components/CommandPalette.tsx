@@ -279,7 +279,10 @@ const CommandPaletteBody = memo(function CommandPaletteBody({
 	// The palette stays mounted to preserve its close animation and global
 	// shortcut. While closed, commands are invisible, so retain the cached
 	// snapshot without subscribing this hidden surface to streamed updates.
-	const workspaces = useWorkspaceQuery({ subscribed: isOpen }).data ?? [];
+	const [archiveTarget, setArchiveTarget] = useState<WorkspaceSession | null>(null);
+	const workspaces = useWorkspaceQuery({ subscribed: isOpen || Boolean(archiveTarget?.artifactSummary) }).data ?? [];
+	const archiveSession = archiveTarget?.artifactSummary ? workspaces.find((workspace) => workspace.id === archiveTarget.workspaceId && workspace.kind !== "cloud")
+		?.sessions.find((session) => session.id === archiveTarget.id && session.createdAt === archiveTarget.createdAt) : archiveTarget;
 
 	const [view, setView] = useState<PaletteView>({ mode: "root" });
 	const [query, setQuery] = useState("");
@@ -640,7 +643,6 @@ const CommandPaletteBody = memo(function CommandPaletteBody({
 		: view.mode === "menu-submenu" || view.mode === "rename-session"
 			? findSession(workspaces, view.sessionId)?.session
 			: undefined;
-	const [archiveTarget, setArchiveTarget] = useState<WorkspaceSession | null>(null);
 	const [removeTarget, setRemoveTarget] = useState<WorkspaceSummary | null>(null);
 	const { mutate: terminateSession } = useTerminateSession();
 	const copyToClipboard = useCopyToClipboard();
@@ -1355,7 +1357,7 @@ const CommandPaletteBody = memo(function CommandPaletteBody({
 		[markCommandPick, runAction],
 	);
 
-	const hasChildModalOpen = createProjectFlowStatus !== "idle" || archiveTarget !== null || removeTarget !== null;
+	const hasChildModalOpen = createProjectFlowStatus !== "idle" || Boolean(archiveSession) || removeTarget !== null;
 	useEffect(() => {
 		onKeepMountedChange(hasChildModalOpen);
 		return () => onKeepMountedChange(false);
@@ -1651,11 +1653,11 @@ const CommandPaletteBody = memo(function CommandPaletteBody({
 			</CommandDialog>
 
 			<SessionArchiveDialog
-				open={archiveTarget !== null}
-				session={archiveTarget ?? undefined}
+				open={Boolean(archiveSession)}
+				session={archiveSession ?? undefined}
 				onOpenChange={(open) => { if (!open) setArchiveTarget(null); }}
 				onConfirm={({ deleteArtifacts }) => {
-					if (archiveTarget) terminateSession({ ...archiveTarget, deleteArtifacts });
+					if (archiveSession) terminateSession({ ...archiveSession, deleteArtifacts });
 					setArchiveTarget(null);
 				}}
 			/>

@@ -19,6 +19,7 @@ import { aoBridge } from "../lib/bridge";
 import type { CloudCpClient } from "../lib/cloud-cp";
 import { artifactChangeError, artifactKey, canChangeSessionArtifacts, findHostShareLink } from "../lib/artifacts";
 import { evictArtifactFramesForArtifact } from "../lib/artifact-frame-cache";
+import { localArtifactFilesKey } from "../lib/local-artifact-files";
 import { fileMediaKind } from "../lib/file-media";
 import { isMacPlatform, isWindowsPlatform } from "../lib/platform";
 import { captureRendererEvent } from "../lib/telemetry";
@@ -188,7 +189,7 @@ export function ArtifactActionsMenu({
 			onDeleted?.();
 			await Promise.all([
 				queryClient.invalidateQueries({ queryKey: session.cloud ? cloudSessionsQueryKey : workspaceQueryKeyForHost(hostId) }),
-				...(local ? [queryClient.invalidateQueries({ queryKey: keptArtifactsQueryKey })] : []),
+				...(local ? [queryClient.invalidateQueries({ queryKey: keptArtifactsQueryKey }), queryClient.invalidateQueries({ queryKey: localArtifactFilesKey(session.id) })] : []),
 			]);
 		},
 	});

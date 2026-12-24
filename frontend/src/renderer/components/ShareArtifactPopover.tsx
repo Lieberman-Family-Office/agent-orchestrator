@@ -33,6 +33,7 @@ import { useCloudSession } from "../lib/cloud-session";
 import { clearSignInSource, noteSignInSource, noteUpgradeSource } from "../lib/cloud-telemetry";
 import { captureRendererEvent } from "../lib/telemetry";
 import { onArtifactLinksUnpublished, trackPublish } from "../lib/unpublish-artifacts";
+import { localArtifactFilesKey } from "../lib/local-artifact-files";
 import { cn } from "../lib/utils";
 import { artifactCommentsKey, useArtifactCommentsStore } from "../stores/artifact-comments-store";
 import { useUiStore } from "../stores/ui-store";
@@ -664,6 +665,7 @@ function SharePanel({
 	 * serves each artifact's shareUrl from the publish records this panel changed.
 	 */
 	const refreshArtifacts = () => {
+		if (!file.hostId && !file.orgId) void queryClient.invalidateQueries({ queryKey: localArtifactFilesKey(file.sessionId) });
 		void queryClient.invalidateQueries({ queryKey: workspaceQueryKeyForHost() });
 		// Kept artifacts get their shareUrl from their own list.
 		void queryClient.invalidateQueries({ queryKey: keptArtifactsQueryKey });

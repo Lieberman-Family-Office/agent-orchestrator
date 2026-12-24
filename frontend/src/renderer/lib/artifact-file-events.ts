@@ -2,6 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { workspaceQueryKey } from "../hooks/useWorkspaceQuery";
 import { eventStreamBaseUrl, getApiBaseUrl, hasTrustedApiBaseUrl, subscribeApiBaseUrl } from "./api-client";
 import { computeSseRetryDelayMs } from "./sse-backoff";
+import { localArtifactFilesKey } from "./local-artifact-files";
 
 /** How long after the first change an open file is reread. */
 const FILE_REFRESH_MS = 150;
@@ -66,6 +67,7 @@ function openArtifactStream(sessionId: string, queryClient: QueryClient): () => 
 			listPending = true;
 			return;
 		}
+		void queryClient.invalidateQueries({ queryKey: localArtifactFilesKey(sessionId) });
 		void queryClient.invalidateQueries({ queryKey: workspaceQueryKey });
 		listTimer = setTimeout(() => {
 			listTimer = undefined;

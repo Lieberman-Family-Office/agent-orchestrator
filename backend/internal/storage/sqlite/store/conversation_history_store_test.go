@@ -70,6 +70,28 @@ func conversationFixtureIn(t *testing.T, s *sqlite.Store) (*sqlite.Store, domain
 	return s, session.ID, conversation.ID
 }
 
+func TestQueueReaderCancellationDistinguishesPoolWaitFromQueryFailure(t *testing.T) {
+	_, _, id, path := guardedConversationFixture(t)
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro")
+	mustNoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	s := store.NewStore(db, db)
+	held, err := db.Conn(t.Context())
+	mustNoError(t, err)
+	defer func() { _ = held.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err = s.NextQueuedTurn(ctx, id)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "acquire queue reader") {
+		t.Fatalf("timeout waiting for a reader: %v", err)
+	}
+	mustNoError(t, held.Close())
+	if _, err := s.NextQueuedTurn(t.Context(), id); !errors.Is(err, domain.ErrNoQueuedTurn) || db.Stats().InUse != 0 {
+		t.Fatalf("reader did not return to the pool: %v, %+v", err, db.Stats())
+	}
+}
+
 func TestQueuedBatchReservationIsRecoverableAfterReconnect(t *testing.T) {
 	s, session, conversation := conversationFixture(t)
 	ctx := context.Background()

@@ -2,11 +2,14 @@ package chat_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +23,153 @@ import (
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
+
+func BenchmarkSessionHistoryLatestPage(b *testing.B) {
+	for _, count := range []int{53306, 106612} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			dir := b.TempDir()
+			st := openStoreAt(b, dir)
+			b.Cleanup(func() { _ = st.Close() })
+			ctx := b.Context()
+			at := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+			if _, err := st.CreateConversation(ctx, "history", domain.ConversationScopeProject, testProject, testSession, at); err != nil {
+				b.Fatal(err)
+			}
+			db, err := sql.Open("ao-sqlite", "file:"+filepath.Join(dir, "ao.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?)
+				INSERT INTO conversation_turns(id, conversation_id, handled_by_session_id, state, requested_at)
+				SELECT 'turn-'||n, 'history', ?, 'completed', ? FROM seq`, count, testSession, at); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := db.Exec(`INSERT INTO conversation_messages(id, conversation_id, turn_id, sequence, role, origin, text, created_at, updated_at)
+				SELECT t.id||m.role, t.conversation_id, t.id, 2*t.rowid+m.delta, m.role, m.origin,
+				       CASE m.role WHEN 'user' THEN printf('%-512s',t.id) ELSE t.id END, t.requested_at, t.requested_at
+				FROM conversation_turns t CROSS JOIN (SELECT 'user' role, 'human' origin, 0 delta UNION ALL SELECT 'assistant','provider',1) m`); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := db.Exec(`INSERT INTO conversation_activities(id, conversation_id, turn_id, sequence, kind, status, created_at, updated_at)
+				SELECT t.id||'-'||n, t.conversation_id, t.id, 2*?+4*t.rowid+n, 'command','completed',t.requested_at,t.requested_at
+				FROM conversation_turns t CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3)`, count); err != nil {
+				b.Fatal(err)
+			}
+			svc := chatsvc.New(chatsvc.Options{Store: st, Sessions: st, Reader: fullSnapshotReader(st)})
+			for b.Loop() {
+				got, total, err := svc.SessionHistory(ctx, testSession, 0, 1)
+				if err != nil || total != count || len(got) != 1 || got[0].AgentResponse != fmt.Sprintf("turn-%d", count) {
+					b.Fatalf("history: %+v total=%d err=%v", got, total, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSessionHistoryPagesEligibleExchangesWithoutSnapshot(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st := openStoreAt(t, dir)
+	t.Cleanup(func() { _ = st.Close() })
+	at := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	svc := chatsvc.New(chatsvc.Options{Store: st, Sessions: st, Reader: chatsvc.SnapshotReaderFunc(func(context.Context, string) (chatsvc.ConversationRows, error) {
+		return chatsvc.ConversationRows{}, errors.New("history read a full snapshot")
+	})})
+	if _, _, err := svc.SessionHistory(ctx, "missing", 0, 1); !errors.Is(err, ports.ErrSessionNotFound) {
+		t.Fatalf("missing session: %v", err)
+	}
+	if got, total, err := svc.SessionHistory(ctx, testSession, 0, 1); err != nil || got == nil || len(got) != 0 || total != 0 {
+		t.Fatalf("empty session: %+v, total %d, %v", got, total, err)
+	}
+	for _, request := range []string{"terminal 1", "terminal 2"} {
+		if err := st.RecordTerminalTurnRequest(ctx, domain.TerminalTurn{SessionID: testSession, UserRequest: request, RequestedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RecordTerminalTurnResponse(ctx, testSession, "reply", at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, total, err := svc.SessionHistory(ctx, testSession, 1, 1); err != nil || total != 2 || len(got) != 1 || got[0].UserRequest != "terminal 1" {
+		t.Fatalf("terminal-only session: %+v, total %d, %v", got, total, err)
+	}
+	if _, err := st.CreateConversation(ctx, "history", domain.ConversationScopeSession, testProject, testSession, at); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("ao-sqlite", "file:"+filepath.Join(dir, "ao.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	turn := func(id, state, provider string) {
+		exec(`INSERT INTO conversation_turns(id, conversation_id, handled_by_session_id, state, provider_turn_id, requested_at)
+			VALUES (?, 'history', ?, ?, ?, ?)`, id, testSession, state, provider, at)
+	}
+	msg := func(seq int, id, role, origin, text string, streaming bool) {
+		exec(`INSERT INTO conversation_messages(id, conversation_id, turn_id, sequence, role, origin, text, streaming, created_at, updated_at)
+			VALUES (?, 'history', ?, ?, ?, ?, ?, ?, ?, ?)`, fmt.Sprint(seq), id, seq, role, origin, text, streaming, at, at)
+	}
+	turn("done", "completed", "first")
+	msg(1, "done", "user", "daemon", "internal", false)
+	msg(2, "done", "user", "human", "pending", true)
+	msg(3, "done", "user", "automation", "first request", false)
+	msg(4, "done", "user", "human", "later request", false)
+	msg(5, "done", "assistant", "provider", "draft", false)
+	msg(6, "done", "assistant", "provider", "answer", false)
+	msg(7, "done", "assistant", "provider", "stream", true)
+	turn("old-interrupt", "interrupted", "old-provider-id")
+	msg(8, "old-interrupt", "user", "human", "inactive provider", false)
+	msg(9, "done", "assistant", "provider", "outside fork", false)
+	exec(`INSERT INTO conversation_branches(id, conversation_id, parent_branch_id, fork_after_sequence, provider_scope_id, provider_conversation_id, created_at)
+		VALUES ('active', 'history', 'history:root', 8, 'new-scope', 'new-thread', ?)`, at)
+	exec(`UPDATE conversations SET active_branch_id = 'active' WHERE id = 'history'`)
+	exec(`INSERT INTO conversation_activities(id, conversation_id, sequence, kind, status, detail_json, created_at, updated_at)
+		VALUES ('switch', 'history', 10, 'system', 'completed', '{"event":"provider_switch","sourceHarness":"codex","targetHarness":"claude-code"}', ?, ?)`, at, at)
+	turn("failed", "failed", "")
+	msg(11, "failed", "user", "human", "failure", false)
+	msg(12, "failed", "assistant", "provider", "partial", false)
+	exec(`UPDATE conversation_turns SET error_message = ' rejected ' WHERE id = 'failed'`)
+	turn("recovered", "recovered", "")
+	msg(13, "recovered", "user", "human", "recovery", false)
+	exec(`UPDATE conversation_messages SET created_at = ? WHERE sequence = 13`, at.Add(-time.Second))
+	turn("started", "interrupted", "bound")
+	msg(14, "started", "user", "human", "interrupted", false)
+	turn("blank", "failed", "")
+	msg(15, "blank", "user", "human", "\t\n\u2003", false)
+	msg(16, "blank", "user", "human", "not first", false)
+	for i, state := range []string{"interrupted", "running", "queued", "cancelled", "completed", "failed", "recovered"} {
+		id := fmt.Sprintf("skip-%d", i)
+		turn(id, state, "")
+		msg(17+i, id, "user", "human", id, false)
+	}
+	exec(`UPDATE conversation_turns SET rolled_back_at = ? WHERE id = 'skip-5'`, at)
+	exec(`UPDATE conversation_turns SET promoted_to_turn_id = 'done', batched_input = 1 WHERE id = 'skip-6'`)
+	exec(`UPDATE session_terminal_turns SET requested_at = '2026-10-01 14:00:00 +0200 CEST' WHERE user_request = 'terminal 1'`)
+	full := chatsvc.New(chatsvc.Options{Store: st, Sessions: st, Reader: fullSnapshotReader(st)})
+	want, err := full.SessionTurns(ctx, testSession)
+	if err != nil || len(want) != 6 || want[1].AgentResponse != "answer" || want[1].Harness != "codex" || want[2].Harness != "claude-code" {
+		t.Fatalf("full history: %+v, %v", want, err)
+	}
+	slices.Reverse(want)
+	for _, limit := range []int{1, 3, 10} {
+		for offset := 0; offset <= len(want)+1; offset++ {
+			got, total, err := svc.SessionHistory(ctx, testSession, offset, limit)
+			page := want[min(offset, len(want)):min(offset+limit, len(want))]
+			if err != nil || total != len(want) || got == nil || !slices.EqualFunc(got, page, func(a, b domain.HandoffTurn) bool {
+				a.At, b.At = a.At.UTC(), b.At.UTC()
+				return a == b
+			}) {
+				t.Fatalf("offset %d limit %d: got %+v, total %d, %v; want %+v, total %d", offset, limit, got, total, err, page, len(want))
+			}
+		}
+	}
+}
 
 // historyRecorder is a provider double that CAN do the history operations, so a test
 // can tell "the driver refuses" from "the driver does not offer this at all". The

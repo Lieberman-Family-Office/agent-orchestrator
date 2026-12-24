@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -3122,7 +3123,20 @@ func (s *Store) SettleActivityStreamedText(
 // is durable before it is delivered, so a daemon that dies with one queued can
 // still account for it.
 func (s *Store) NextQueuedTurn(ctx context.Context, conversationID string) (domain.QueuedTurn, error) {
-	row, err := s.qr.SelectNextQueuedConversationTurn(ctx, gen.SelectNextQueuedConversationTurnParams{ConversationID: conversationID, AutoReportDelivery: s.autoReportDelivery})
+	start := time.Now()
+	conn, err := s.readDB.Conn(ctx)
+	if err != nil {
+		return domain.QueuedTurn{}, errors.Errorf("acquire queue reader after %s: %w", time.Since(start), err)
+	}
+	acquired := time.Now()
+	defer func() {
+		finished := time.Now()
+		_ = conn.Close()
+		if s.queueLog != nil && finished.Sub(start) >= time.Second {
+			s.queueLog.Warn("slow queue lookup", "reader_wait", acquired.Sub(start), "query_time", finished.Sub(acquired))
+		}
+	}()
+	row, err := gen.New(utcTimes{conn}).SelectNextQueuedConversationTurn(ctx, gen.SelectNextQueuedConversationTurnParams{ConversationID: conversationID, AutoReportDelivery: s.autoReportDelivery})
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.QueuedTurn{}, ErrNoQueuedTurn
 	}
@@ -3251,11 +3265,13 @@ func (s *Store) ReleaseConversationQueueHeldBy(ctx context.Context, conversation
 
 // ListQueuedBatch previews the current queue without reserving any message.
 func (s *Store) ListQueuedBatch(ctx context.Context, conversationID string, limit int) ([]domain.QueuedTurn, error) {
-	rows, err := s.qr.SelectQueuedConversationBatch(ctx, gen.SelectQueuedConversationBatchParams{ConversationID: conversationID, AutoReportDelivery: s.autoReportDelivery})
+	rows, err := s.qr.SelectQueuedConversationBatch(ctx, gen.SelectQueuedConversationBatchParams{
+		ConversationID: conversationID, AutoReportDelivery: s.autoReportDelivery, BatchLimit: int64(cmp.Or(limit, -1)),
+	})
 	if err != nil {
 		return nil, errors.Errorf("list queued batch: %w", err)
 	}
-	rows = queuedDispatchRows(rows, limit)
+	rows = queuedDispatchRows(rows)
 	if len(rows) == 0 {
 		return nil, domain.ErrNoQueuedTurn
 	}
@@ -3274,15 +3290,11 @@ func (s *Store) ListQueuedBatch(ctx context.Context, conversationID string, limi
 }
 
 // Interrupt prompts remain individual priority turns; ordinary messages may batch.
-func queuedDispatchRows(rows []gen.SelectQueuedConversationBatchRow, limit int) []gen.SelectQueuedConversationBatchRow {
+func queuedDispatchRows(rows []gen.SelectQueuedConversationBatchRow) []gen.SelectQueuedConversationBatchRow {
 	for i, row := range rows {
 		if row.InterruptTargetProviderTurnID != "" {
-			rows = rows[:max(i, 1)]
-			break
+			return rows[:max(i, 1)]
 		}
-	}
-	if limit > 0 && len(rows) > limit {
-		rows = rows[:limit]
 	}
 	return rows
 }
@@ -3298,12 +3310,12 @@ func (s *Store) ClaimQueuedBatch(ctx context.Context, conversationID string, dis
 		// A steer combines queued inputs with the user's message. Worker reports
 		// may drain normally in auto mode, but never join that combined input.
 		rows, err := q.SelectQueuedConversationBatch(ctx, gen.SelectQueuedConversationBatchParams{
-			ConversationID: conversationID, AutoReportDelivery: dispatch && s.autoReportDelivery,
+			ConversationID: conversationID, AutoReportDelivery: dispatch && s.autoReportDelivery, BatchLimit: int64(cmp.Or(limit, -1)),
 		})
 		if err != nil {
 			return err
 		}
-		rows = queuedDispatchRows(rows, limit)
+		rows = queuedDispatchRows(rows)
 		for _, row := range rows {
 			// A message sent to another agent, and those behind it, wait for that switch.
 			if row.ProviderSwitchJson != "" {

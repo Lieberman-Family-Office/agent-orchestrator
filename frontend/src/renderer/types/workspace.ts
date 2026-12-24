@@ -310,7 +310,7 @@ export type WorkspaceSession = {
 	 * is `"artifact"`. Empty/absent for sessions whose output is a PR or nothing.
 	 */
 	artifactFiles?: SessionArtifact[];
-	/** A cloud session counts artifacts whose list has not loaded yet. */
+	artifactSummary?: { baseUrl: string; outputType: SessionOutputType };
 	artifactFilesPending?: boolean;
 	/**
 	 * Present only for sessions that run in a control-plane sandbox. Carries the

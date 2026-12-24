@@ -7,6 +7,7 @@ import type { CloudCpClient } from "../lib/cloud-cp";
 import { clientForSessionHost } from "../lib/host-clients";
 import { sessionArtifactFileQueryOptions } from "./useSessionWorkspaceFiles";
 import { cloudSessionsQueryKey, workspaceQueryKeyForHost } from "./useWorkspaceQuery";
+import { localArtifactFilesKey } from "../lib/local-artifact-files";
 
 export type ArtifactVersionSummary = components["schemas"]["ArtifactVersionSummary"];
 export type ArtifactVersion = components["schemas"]["ArtifactVersionResponse"];
@@ -120,6 +121,7 @@ export function useRestoreArtifactVersion({ cloud, hostId, path, rawUrl, session
 			await Promise.all([
 				queryClient.invalidateQueries({ queryKey: sessionArtifactFileQueryOptions(sessionId, path, rawUrl).queryKey }),
 				queryClient.invalidateQueries({ queryKey: versionsKey(sessionId, path, hostId) }),
+				!cloud && !hostId && queryClient.invalidateQueries({ queryKey: localArtifactFilesKey(sessionId) }),
 				// The session's artifact list carries each file's modified time
 				// (and, for a cloud file, the link that changes with it).
 				queryClient.invalidateQueries({ queryKey: cloud ? cloudSessionsQueryKey : workspaceQueryKeyForHost(hostId) }),

@@ -95,7 +95,7 @@ export function SessionsBoard({ projectId, hostId, cloudScope }: SessionsBoardPr
 	// in review -> ready. The middle two are one review-feedback loop, split by
 	// whose turn it is.
 	const columns: KanbanColumnView[] = boardKanbanColumnOrder.map((column) => getKanbanColumnView(column, t));
-	const localWorkspaceQuery = useWorkspaceQuery();
+	const localWorkspaceQuery = useWorkspaceQuery({ localArtifacts: hostId || cloudScope ? undefined : projectId ? { projectId } : "all" });
 	const remoteProjectQuery = useRemoteProjectQuery(hostId ?? "", projectId ?? "");
 	const all = localWorkspaceQuery.data ?? [];
 	const workspaces = hostId

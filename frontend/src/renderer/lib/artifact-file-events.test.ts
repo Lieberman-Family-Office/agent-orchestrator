@@ -127,6 +127,7 @@ describe("subscribeArtifactFileChanges", () => {
 		const stream = EventSourceStub.instances[0];
 
 		stream.dispatch("artifacts_changed");
+		expect(client.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["local-artifact-files", "ao-1"] });
 		stream.dispatch("artifacts_changed");
 		expect(fileRefreshes()).toHaveLength(0);
 		vi.advanceTimersByTime(150);

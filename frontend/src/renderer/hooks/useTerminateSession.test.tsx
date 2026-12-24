@@ -8,15 +8,16 @@ import { useUiStore } from "../stores/ui-store";
 import { useArtifactCommentsStore } from "../stores/artifact-comments-store";
 import { aoBridge } from "../lib/bridge";
 
-const { createCloudClientMock, deleteSessionMock, postMock, remotePostMock } = vi.hoisted(() => ({
+const { createCloudClientMock, deleteSessionMock, getMock, postMock, remotePostMock } = vi.hoisted(() => ({
 	createCloudClientMock: vi.fn(),
+	getMock: vi.fn(),
 	deleteSessionMock: vi.fn(),
 	postMock: vi.fn(),
 	remotePostMock: vi.fn(),
 }));
 
 vi.mock("../lib/api-client", () => ({
-	apiClient: { POST: postMock },
+	apiClient: { GET: getMock, POST: postMock },
 	apiErrorMessage: (_error: unknown, fallback: string) => fallback,
 }));
 
@@ -136,6 +137,13 @@ describe("useTerminateSession", () => {
 				order.push("kill");
 				return { data: { ok: true, artifactsDeleted: true }, error: undefined };
 			});
+		});
+
+		it("refuses to delete files that replaced the ones the user confirmed", async () => {
+			const requested = { ...published, createdAt: "2026-12-01", deleteArtifacts: true };
+			getMock.mockResolvedValueOnce({ data: { session: { ...requested, projectId: requested.workspaceId, artifactFiles: [{ ...published.artifactFiles[0], id: "replacement" }] } } });
+			await expect(archive(requested)).rejects.toThrow();
+			expect(order).toEqual([]);
 		});
 
 		it("looks the links up, archives, then unpublishes them once the files are deleted", async () => {

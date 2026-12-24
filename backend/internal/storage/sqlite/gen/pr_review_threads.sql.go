@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"database/sql"
 	"time"
 )
 
@@ -22,6 +23,53 @@ type DeletePRReviewThreadParams struct {
 func (q *Queries) DeletePRReviewThread(ctx context.Context, arg DeletePRReviewThreadParams) error {
 	_, err := q.db.ExecContext(ctx, deletePRReviewThread, arg.PRURL, arg.ThreadID)
 	return err
+}
+
+const listObservedPRThreadsForSessions = `-- name: ListObservedPRThreadsForSessions :many
+SELECT pr.url, pr.review_observed_at, t.thread_id, t.resolved, t.is_bot, t.updated_at
+FROM pr
+LEFT JOIN pr_review_threads t ON t.pr_url = pr.url
+WHERE pr.session_id IN (SELECT value FROM json_each(?))
+  AND pr.review_observed_at IS NOT NULL AND pr.review_partial = FALSE
+`
+
+type ListObservedPRThreadsForSessionsRow struct {
+	URL              string
+	ReviewObservedAt sql.NullTime
+	ThreadID         sql.NullString
+	Resolved         sql.NullInt64
+	IsBot            sql.NullInt64
+	UpdatedAt        sql.NullTime
+}
+
+func (q *Queries) ListObservedPRThreadsForSessions(ctx context.Context, jsonEach interface{}) ([]ListObservedPRThreadsForSessionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listObservedPRThreadsForSessions, jsonEach)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListObservedPRThreadsForSessionsRow{}
+	for rows.Next() {
+		var i ListObservedPRThreadsForSessionsRow
+		if err := rows.Scan(
+			&i.URL,
+			&i.ReviewObservedAt,
+			&i.ThreadID,
+			&i.Resolved,
+			&i.IsBot,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listPRReviewThreads = `-- name: ListPRReviewThreads :many

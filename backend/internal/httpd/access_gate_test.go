@@ -20,6 +20,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/caller"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/mcpserver"
 	"github.com/aoagents/agent-orchestrator/backend/internal/mobilebridge"
@@ -166,7 +167,8 @@ func TestGateHoldsATokenToItsGrant(t *testing.T) {
 		"limited: session elsewhere":             {gateCall{method: http.MethodPost, path: "/api/v1/sessions/web-1/send", token: operateAPI}, 403, "GRANT_REFUSED", access.ReasonProject},
 		"limited: unknown session":               {gateCall{method: http.MethodGet, path: "/api/v1/sessions/ghost", token: operateAPI}, 403, "GRANT_REFUSED", access.ReasonProject},
 		"limited: list needs a project":          {gateCall{method: http.MethodGet, path: "/api/v1/sessions", token: operateAPI}, 403, "GRANT_REFUSED", access.ReasonProject},
-		"limited: list in its project":           {gateCall{method: http.MethodGet, path: "/api/v1/sessions?project=api", token: operateAPI}, 200, "", ""},
+		"limited: list in its project":           {gateCall{method: http.MethodGet, path: "/api/v1/sessions?project=api&summary=true", token: operateAPI}, 200, "", ""},
+		"limited: summary elsewhere":             {gateCall{method: http.MethodGet, path: "/api/v1/sessions?project=web&summary=true", token: operateAPI}, 403, "GRANT_REFUSED", access.ReasonProject},
 		"limited: every project":                 {gateCall{method: http.MethodGet, path: "/api/v1/projects", token: operateAPI}, 403, "GRANT_REFUSED", access.ReasonProject},
 		"limited: machine data":                  {gateCall{method: http.MethodGet, path: "/api/v1/settings", token: operateAPI}, 200, "", ""},
 		"limited: spawn in its project":          {gateCall{method: http.MethodPost, path: "/api/v1/sessions", body: spawn("api"), token: operateAPI}, 200, "", ""},
@@ -394,6 +396,41 @@ type connectSink struct{ events int }
 
 func (s *connectSink) Emit(context.Context, ports.TelemetryEvent) { s.events++ }
 func (s *connectSink) Close(context.Context) error                { return nil }
+
+type grantSessions struct {
+	controllers.SessionService
+	records recordSessions
+}
+
+func (s grantSessions) GetRecord(ctx context.Context, id domain.SessionID) (domain.SessionRecord, error) {
+	return s.records.GetRecord(ctx, id)
+}
+
+func (s grantSessions) Get(context.Context, domain.SessionID) (domain.Session, error) {
+	return domain.Session{}, io.ErrUnexpectedEOF
+}
+
+func TestScopedHistoryUsesOnlyTheSessionRecordOnBothListeners(t *testing.T) {
+	f := newGateFixture(t)
+	token := f.token("history-reader", access.LevelRead, "api")
+	sessions := grantSessions{records: recordSessions{"api-1": {ProjectID: "api"}, "web-1": {ProjectID: "web"}}}
+	router := NewRouterWithControl(config.Config{}, slog.New(slog.DiscardHandler), nil, APIDeps{Access: f.registry, Sessions: sessions}, ControlDeps{})
+	state := &authState{agents: f.registry}
+	state.setHash(mobilebridge.HashPassword("secret12"))
+	lan := NewLANManager(router, state, 0, slog.Default(), &connectSink{})
+	for name, handler := range map[string]http.Handler{"loopback": router, "lan": lan.dispatch()} {
+		// Only an authorized request can reach the unconfigured history handler (501).
+		for id, status := range map[string]int{"api-1": http.StatusNotImplemented, "web-1": http.StatusForbidden, "broken": http.StatusForbidden, "missing": http.StatusForbidden} {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/"+id+"/history", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != status {
+				t.Errorf("%s %s: got %d, want %d: %s", name, id, w.Code, status, w.Body)
+			}
+		}
+	}
+}
 
 func TestRemoteListenerAcceptsAnAgentTokenAndKeepsItGated(t *testing.T) {
 	registry, err := access.LoadRegistry(access.TokensPath(t.TempDir()))

@@ -24,6 +24,7 @@ import { workspaceQueryKeyForHost } from "../hooks/useWorkspaceQuery";
 import { keptArtifactsQueryKey } from "../hooks/useKeptArtifacts";
 import { useSettings } from "../hooks/useSettings";
 import { prepareUnpublish, sessionDeleteTargets, sessionPublishedCheck, warnLinksStillLive } from "../lib/unpublish-artifacts";
+import { verifyLocalArtifactDeletion } from "../lib/local-artifact-files";
 import { sessionBranchPresentation } from "../lib/session-branch";
 import { BranchNamingLabel } from "./BranchNamingLabel";
 import { formatTimeCompact } from "../lib/format-time";
@@ -836,14 +837,15 @@ export function DeleteArchivedSessionDialog({
 	const queryClient = useQueryClient();
 	const [deleting, setDeleting] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const [deleteArtifacts, setDeleteArtifacts] = useState(false);
+	const [confirmedFiles, setConfirmedFiles] = useState<WorkspaceSession["artifactFiles"]>();
+	const deleteArtifacts = confirmedFiles !== undefined && confirmedFiles === session.artifactFiles;
 	// Each opening starts without the last attempt's error, keeping the artifacts.
 	const [wasOpen, setWasOpen] = useState(open);
 	if (open !== wasOpen) {
 		setWasOpen(open);
 		if (open) {
 			setError(null);
-			setDeleteArtifacts(false);
+			setConfirmedFiles(undefined);
 		}
 	}
 	const released = session.workspaceCleanup === "removed" || session.workspaceCleanup === "not_applicable";
@@ -863,6 +865,7 @@ export function DeleteArchivedSessionDialog({
 		setDeleting(true);
 		setError(null);
 		try {
+			await verifyLocalArtifactDeletion(session, !keeping);
 			// Looked up while the files are there; unpublished only once they are gone.
 			const links = keeping ? null : await prepareUnpublish(baseUrl, await sessionDeleteTargets(baseUrl, session), { deleting: [{ hostId: session.hostId, sessionId: session.id }] });
 			const { error: deleteError } = await (session.hostId ? clientForHost(session.hostId) : apiClient).DELETE("/api/v1/sessions/{sessionId}", {
@@ -910,7 +913,7 @@ export function DeleteArchivedSessionDialog({
 						id={checkboxId}
 						className="mt-0.5"
 						checked={deleteArtifacts}
-						onCheckedChange={(next) => setDeleteArtifacts(next === true)}
+						onCheckedChange={(next) => setConfirmedFiles(next === true ? session.artifactFiles : undefined)}
 					/>
 					<div className="min-w-0 text-control leading-5">
 						<label htmlFor={checkboxId} className="text-foreground">

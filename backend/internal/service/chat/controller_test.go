@@ -7608,7 +7608,7 @@ func TestConcurrentInterruptSendsCaptureOriginalTargetBeforeCancellationFinishes
 	}
 	conv.emit(ports.ChatEvent{Kind: ports.ChatEventTurnCompleted, ProviderTurnID: first.ProviderTurnID, TurnState: domain.TurnStateInterrupted})
 	h.awaitSnapshot(t, func(s store.ConversationSnapshot) bool {
-		return turnStateByText(t, s)["first priority"] == domain.TurnStateRunning
+		return turnStateByText(t, s)["first priority"] == domain.TurnStateRunning && conv.sendCallCount() >= 2
 	})
 	if !reflect.DeepEqual(conv.sentTexts(), []string{"running", "first priority"}) {
 		t.Fatalf("wrong concurrent order: %v", conv.sentTexts())

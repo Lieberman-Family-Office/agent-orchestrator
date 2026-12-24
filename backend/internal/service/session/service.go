@@ -56,6 +56,7 @@ type Store interface {
 	GetDisplayPRFactsForSession(ctx context.Context, id domain.SessionID) (domain.PRFacts, bool, error)
 	ListPRFactsForSession(ctx context.Context, id domain.SessionID) ([]domain.PRFacts, error)
 	ListPRFactsForSessions(ctx context.Context, ids []domain.SessionID) (map[domain.SessionID][]domain.PRFacts, error)
+	ListObservedPRThreadsForSessions(ctx context.Context, ids []domain.SessionID) (map[string][]domain.PullRequestReviewThread, error)
 	ListPRStateTimes(ctx context.Context, state domain.PRState) (map[domain.SessionID]time.Time, error)
 	ListCurrentHeadReviewRunsForSession(ctx context.Context, id domain.SessionID) ([]domain.CurrentHeadReviewRun, error)
 	ListCurrentHeadReviewRunsForSessions(ctx context.Context, ids []domain.SessionID) (map[domain.SessionID][]domain.CurrentHeadReviewRun, error)
@@ -78,6 +79,7 @@ type ListFilter struct {
 	Active           *bool
 	OrchestratorOnly bool
 	Fresh            bool
+	Summary          bool
 	// Kind keeps one kind of session. KindWorker matches every session that is
 	// not an orchestrator, so rows written before kinds existed still list.
 	Kind domain.SessionKind
@@ -1683,6 +1685,7 @@ func (s *Service) InvalidateArtifacts(id domain.SessionID) {
 }
 
 type artifactFacts struct {
+	omitted  bool
 	rows     []domain.SessionArtifactRecord
 	files    []domain.SessionArtifactFile
 	revision uint64
@@ -2227,7 +2230,7 @@ func (s *Service) ListPage(ctx context.Context, filter ListFilter) (ListPage, er
 	if filter.Limit > 0 {
 		matched, page.NextCursor = pageSessionRecords(matched, keyOf, after, filter.Limit)
 	}
-	page.Sessions, err = s.sessionsFromRecords(ctx, matched, recoveryRevision)
+	page.Sessions, err = s.sessionsFromRecords(ctx, matched, recoveryRevision, filter.Summary)
 	if err != nil {
 		return ListPage{}, err
 	}
@@ -2236,7 +2239,7 @@ func (s *Service) ListPage(ctx context.Context, filter ListFilter) (ListPage, er
 
 // sessionsFromRecords builds the read model for already-selected rows, batching
 // every per-session fact read so the cost does not grow with the row count.
-func (s *Service) sessionsFromRecords(ctx context.Context, filtered []domain.SessionRecord, recoveryRevision uint64) ([]domain.Session, error) {
+func (s *Service) sessionsFromRecords(ctx context.Context, filtered []domain.SessionRecord, recoveryRevision uint64, summary bool) ([]domain.Session, error) {
 	ids := make([]domain.SessionID, 0, len(filtered))
 	var archived []domain.SessionID
 	for _, rec := range filtered {
@@ -2257,9 +2260,17 @@ func (s *Service) sessionsFromRecords(ctx context.Context, filtered []domain.Ses
 	if err != nil {
 		return nil, errors.Errorf("list interrupted sessions: %w", err)
 	}
-	artifactsBySession, err := s.listArtifactFacts(ctx, filtered)
-	if err != nil {
-		return nil, errors.Errorf("list session artifacts: %w", err)
+	var artifactsBySession map[domain.SessionID]artifactFacts
+	var observedThreads map[string][]domain.PullRequestReviewThread
+	if summary {
+		observedThreads, err = s.store.ListObservedPRThreadsForSessions(ctx, ids)
+		if err != nil {
+			return nil, errors.Errorf("list observed PR threads: %w", err)
+		}
+	} else {
+		if artifactsBySession, err = s.listArtifactFacts(ctx, filtered); err != nil {
+			return nil, errors.Errorf("list session artifacts: %w", err)
+		}
 	}
 	var cleanupBySession map[domain.SessionID]domain.SessionCleanupRecord
 	if len(archived) > 0 {
@@ -2274,9 +2285,14 @@ func (s *Service) sessionsFromRecords(ctx context.Context, filtered []domain.Ses
 	for _, rec := range filtered {
 		rec = withSubagentActivity(rec, subagents)
 		facts, found := cleanupBySession[rec.ID]
-		sess, err := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], artifactsBySession[rec.ID], currentWorkspaceCleanup(rec, facts, found))
+		artifacts := artifactsBySession[rec.ID]
+		artifacts.omitted = summary
+		sess, err := s.toSessionWithFacts(ctx, rec, prsBySession[rec.ID], runsBySession[rec.ID], interrupted[rec.ID], artifacts, currentWorkspaceCleanup(rec, facts, found))
 		if err != nil {
 			return nil, err
+		}
+		if summary {
+			fillSummaryThreadCounts(sess.PRs, prsBySession[rec.ID], observedThreads)
 		}
 		sess.TerminalTitle = presentedTerminalTitle(rec, titles[rec.ID])
 		sess.LastTurnError = turnErrors[rec.ID]
@@ -2396,6 +2412,16 @@ func (s *Service) Get(ctx context.Context, id domain.SessionID) (domain.Session,
 }
 
 func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, artifactRows artifactFacts, cleanup domain.SessionCleanupRecord) (domain.Session, error) { //nolint:unparam // Every read-model caller propagates this error.
+	var artifactFiles []domain.SessionArtifactFile
+	if !artifactRows.omitted {
+		rec, artifactFiles = s.sessionArtifactOutput(ctx, rec, len(prs), artifactRows)
+	}
+	runs = canonicalizeCurrentHeadReviewRuns(prs, runs)
+	prs = clearStaleChangesRequested(deduplicatePRFacts(prs), runs)
+	return s.buildSession(rec, prs, runs, interrupted, artifactFiles, cleanup), nil
+}
+
+func (s *Service) sessionArtifactOutput(ctx context.Context, rec domain.SessionRecord, prCount int, artifactRows artifactFacts) (domain.SessionRecord, []domain.SessionArtifactFile) {
 	// A row created before artifact_dir existed carries it as '' (the
 	// migration's default) even though session_manager always prompts the
 	// agent to write into the deterministic dataDir/artifacts/<id> path.
@@ -2434,16 +2460,14 @@ func (s *Service) toSessionWithFacts(ctx context.Context, rec domain.SessionReco
 		// Reflect the repair in this response's OutputType too, not just
 		// future ones: the persisted write below lands asynchronously
 		// relative to this read.
-		rec.OutputType = sessionartifacts.DeriveOutputType(len(prs), len(artifactFiles))
+		rec.OutputType = sessionartifacts.DeriveOutputType(prCount, len(artifactFiles))
 		if s.outputTypeReconciler != nil {
 			if err := s.outputTypeReconciler.ReconcileSessionOutputType(ctx, rec.ID); err != nil && s.logger != nil {
 				s.logger.Warn("reconcile output type on read", "session", rec.ID, "err", err)
 			}
 		}
 	}
-	runs = canonicalizeCurrentHeadReviewRuns(prs, runs)
-	prs = clearStaleChangesRequested(deduplicatePRFacts(prs), runs)
-	return s.buildSession(rec, prs, runs, interrupted, artifactFiles, cleanup), nil
+	return rec, artifactFiles
 }
 
 func (s *Service) buildSession(rec domain.SessionRecord, prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun, interrupted bool, artifactFiles []domain.SessionArtifactFile, cleanup domain.SessionCleanupRecord) domain.Session {

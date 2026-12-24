@@ -303,7 +303,7 @@ func TestReadToolCallsItsRouteAndTrimsTheAnswer(t *testing.T) {
 	if isError {
 		t.Fatalf("session_list failed: %s", text)
 	}
-	if got := daemon.last(t, "GET", "/api/v1/sessions").query; got != "active=true&limit=50&project=proj" {
+	if got := daemon.last(t, "GET", "/api/v1/sessions").query; got != "active=true&limit=50&project=proj&summary=true" {
 		t.Errorf("query = %q", got)
 	}
 	if strings.Contains(text, "artifactFiles") || !strings.Contains(text, `"activity":"active"`) || !strings.Contains(text, `"id":"ao-2"`) ||

@@ -453,6 +453,7 @@ type SessionInterfaceTransitionIDParam struct {
 
 // ListSessionsQuery is the query string accepted by GET /api/v1/sessions.
 type ListSessionsQuery struct {
+	Summary          *bool  `query:"summary,omitempty" description:"When true, return stored output types without reading artifact files or reconciling output. GET /sessions/{sessionId} returns the files on demand."`
 	Project          string `query:"project,omitempty" description:"Project id filter."`
 	Active           *bool  `query:"active,omitempty" description:"When true, return non-terminated sessions; when false, return terminated sessions."`
 	OrchestratorOnly *bool  `query:"orchestratorOnly,omitempty" description:"When true, return only orchestrator sessions."`
@@ -724,9 +725,10 @@ type SessionView struct {
 	// LastEventAt is when something a person would notice last happened: an
 	// activity-state transition, a PR lifecycle or CI change, or a review
 	// submission. Derived at read time; see domain.Session.LastEventAt.
-	LastEventAt   time.Time             `json:"lastEventAt"`
-	PRs           []SessionPRFacts      `json:"prs"`
-	ArtifactFiles []SessionArtifactView `json:"artifactFiles,omitempty"`
+	LastEventAt          time.Time             `json:"lastEventAt"`
+	PRs                  []SessionPRFacts      `json:"prs"`
+	ArtifactFiles        []SessionArtifactView `json:"artifactFiles,omitempty"`
+	ArtifactFilesOmitted bool                  `json:"artifactFilesOmitted,omitempty" description:"True on summary rows. The artifact files were not loaded; their number is unknown."`
 }
 
 // SessionArtifactView is one inferred file artifact for a session.
@@ -800,7 +802,8 @@ type ListSessionsResponse struct {
 
 // SessionArchiveSummary sizes the archive behind an active-only session list.
 type SessionArchiveSummary struct {
-	Total int `json:"total"`
+	Total         int  `json:"total"`
+	Orchestrators *int `json:"orchestrators,omitempty" description:"Number of archived orchestrators included in total. Present on summary lists."`
 	// ByProject counts per project id. Standalone sessions count under "".
 	ByProject map[string]int `json:"byProject"`
 }
@@ -1837,7 +1840,8 @@ type SessionPRFacts struct {
 	// StackParent is the number of the open PR whose branch this PR targets.
 	// Absent when the PR's base branch has no open PR in a live session, e.g.
 	// the default branch.
-	StackParent int `json:"stackParent,omitempty"`
+	StackParent           int  `json:"stackParent,omitempty"`
+	UnresolvedThreadCount *int `json:"unresolvedThreadCount,omitempty" description:"Unresolved human review threads on summary rows. Absent if unknown or only partially observed; zero means a complete observation found none."`
 }
 
 // SessionPRSummary is the concise desktop SCM read model returned by GET

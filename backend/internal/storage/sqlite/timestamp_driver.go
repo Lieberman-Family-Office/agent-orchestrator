@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"database/sql/driver"
 
+	sqlitedriver "modernc.org/sqlite"
+
 	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/timestamps"
 )
@@ -12,6 +14,16 @@ import (
 // Read legacy times while the bounded repair catches up. Keep the driver's
 // declared column metadata: timestamp-looking TEXT and BLOB values stay text.
 func init() {
+	// Legacy terminal timestamps can still have local offsets when a history page is ordered.
+	sqlitedriver.MustRegisterDeterministicScalarFunction("ao_history_time", 1,
+		func(_ *sqlitedriver.FunctionContext, args []driver.Value) (driver.Value, error) {
+			value, _ := args[0].(string)
+			at, ok := timestamps.ParseLegacy(value)
+			if !ok {
+				return nil, errors.New("invalid session history timestamp")
+			}
+			return at.String(), nil
+		})
 	db, err := sql.Open("sqlite", "")
 	if err != nil {
 		panic(err)

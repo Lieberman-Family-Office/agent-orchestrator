@@ -15,6 +15,7 @@ import { cloudSessionsQueryKey, workspaceQueryKeyForHost } from "../hooks/useWor
 import { keptArtifactsQueryKey } from "../hooks/useKeptArtifacts";
 import { useStartSessionFromArtifact } from "../hooks/useStartSessionFromArtifact";
 import { useAllArtifacts } from "../hooks/useAllArtifacts";
+import { localArtifactFilesKey } from "../lib/local-artifact-files";
 import {
 	ARTIFACT_OWNERS,
 	ARTIFACT_SHARINGS,
@@ -339,7 +340,9 @@ export function ArtifactsView() {
 			for (const id of deleted) unpinArtifact(id);
 			setSelectedIds((current) => new Set([...current].filter((id) => !deleted.includes(id))));
 			const hostIds = new Set(rows.flatMap((row) => row.hostId && !row.cloud ? [row.hostId] : []));
+			const localIds = new Set(rows.filter((row) => !row.hostId && !row.cloud && !row.kept).map((row) => row.sessionId));
 			await Promise.all([
+				...[...localIds].map((id) => queryClient.invalidateQueries({ queryKey: localArtifactFilesKey(id) })),
 				queryClient.invalidateQueries({ queryKey: workspaceQueryKeyForHost() }),
 				...(rows.some((row) => row.kept) ? [queryClient.invalidateQueries({ queryKey: keptArtifactsQueryKey })] : []),
 				...[...hostIds].map((hostId) => queryClient.invalidateQueries({ queryKey: workspaceQueryKeyForHost(hostId) })),

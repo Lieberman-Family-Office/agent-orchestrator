@@ -25,6 +25,7 @@ const { captureRendererEventMock, cloudState, getMock, getProjectMock, getSessio
 
 vi.mock("../lib/api-client", () => ({
 	apiClient: { GET: getMock },
+	getApiBaseUrl: () => "http://127.0.0.1:3001",
 	hasTrustedApiBaseUrl: hasTrustedApiBaseUrlMock,
 }));
 
@@ -193,6 +194,117 @@ describe("cloud sessions shared with this person", () => {
 });
 
 describe("useWorkspaceQuery", () => {
+	it("lists compact local rows first, then shares the deferred artifact files across refreshes", async () => {
+		const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		const shared = ({ children }: { children: ReactNode }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+		const worker = { id: "doc", projectId: "p", createdAt: "2026-12-01", updatedAt: "2026-12-01T00:00:00Z", displayName: "Doc", outputType: "pr_artifact", status: "idle", activity: { state: "idle" } };
+		const archived = { id: "archived", createdAt: "2026-12-02", isTerminated: true, outputType: "artifact", status: "terminated", activity: { state: "exited" } };
+		let rows = [worker, archived, { ...worker, id: "plain", outputType: "none" }];
+		const file = { path: "report.html", previousPaths: ["old.html"], inlineUrl: "http://ao-inline-artifact.x.localhost:3001/report.html", shareUrl: "https://viewer.test/a" };
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => { release = resolve; });
+		const details: string[] = [];
+		getMock.mockImplementation(async (path, options) => {
+			if (path === "/api/v1/projects") return { data: { projects: [{ id: "p", name: "Project" }] } };
+			if (path === "/api/v1/sessions") return { data: { sessions: rows.map((row) => ({ ...row, artifactFilesOmitted: true })) } };
+			const id = options.params.path.sessionId;
+			details.push(id);
+			await held;
+			const current = rows.find((row) => row.id === id);
+			return { data: { session: { ...current, artifactFiles: current?.outputType === "pr" ? [] : [file] } } };
+		});
+		const { result } = renderHook(() => useWorkspaceQuery(), { wrapper: shared });
+		await waitFor(() => expect(result.current.isSuccess).toBe(true));
+		expect(getMock).toHaveBeenCalledWith("/api/v1/sessions", { params: { query: { summary: true } } });
+		expect(result.current.data?.[0].sessions[0]).toMatchObject({ outputType: "pr_artifact", artifactFilesPending: true });
+		expect(result.current.data?.[1].sessions[0]).toMatchObject({ id: "archived", isTerminated: true });
+		expect(details).toEqual([]);
+		renderHook(() => useWorkspacePolling(), { wrapper: shared });
+		expect(details).toEqual([]);
+		renderHook(() => useWorkspaceQuery({ localArtifacts: { sessionId: "doc" } }), { wrapper: shared });
+		await waitFor(() => expect(details).toEqual(["doc"]));
+		renderHook(() => useWorkspaceQuery({ localArtifacts: "all" }), { wrapper: shared });
+		await waitFor(() => expect(details.toSorted()).toEqual(["archived", "doc"]));
+		rows = [{ ...worker, displayName: "New title" }, archived];
+		await act(async () => { await result.current.refetch(); release(); });
+		await waitFor(() => expect(result.current.data?.[0].sessions[0].artifactFiles?.[0]).toMatchObject(file));
+		expect(result.current.data?.[0].sessions[0].title).toBe("New title");
+		expect(result.current.data?.[1].sessions[0].artifactFiles?.[0]).toMatchObject(file);
+		await act(async () => { await queryClient.invalidateQueries({ queryKey: workspaceQueryKey }); });
+		expect(details).toHaveLength(2);
+		expect(queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey)?.[0].sessions[0].artifactFiles?.[0]).toMatchObject(file);
+		file.path = "renamed.html";
+		await act(async () => { await queryClient.invalidateQueries({ queryKey: ["local-artifact-files", worker.id] }); });
+		await waitFor(() => expect(result.current.data?.[0].sessions[0].artifactFiles?.[0].path).toBe("renamed.html"));
+		expect(details.toSorted()).toEqual(["archived", "doc", "doc"]);
+		file.path = "published.html";
+		rows = [{ ...worker, updatedAt: "2026-12-01T01:00:00Z" }, archived];
+		await act(async () => { await result.current.refetch(); });
+		await waitFor(() => expect(result.current.data?.[0].sessions[0].artifactFiles?.[0].path).toBe("published.html"));
+		expect(details.toSorted()).toEqual(["archived", "doc", "doc", "doc"]);
+		rows = [{ ...worker, outputType: "pr" }];
+		await act(async () => { await result.current.refetch(); });
+		await waitFor(() => expect(result.current.data?.[0].sessions[0]).toMatchObject({ outputType: "pr", artifactFiles: [] }));
+		expect(result.current.data).toHaveLength(1);
+	});
+
+	it("does not read the archive on startup and caps file requests when opening the library", async () => {
+		const rows = Array.from({ length: 10 }, (_, index) => ({
+			id: String(index), createdAt: "2026-12-01", status: "idle", activity: { state: "idle" }, outputType: "artifact", isTerminated: index < 9,
+		}));
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => { release = resolve; });
+		const started: string[] = [];
+		getMock.mockImplementation(async (path, options) => {
+			if (path === "/api/v1/projects") return { data: { projects: [] } };
+			if (path === "/api/v1/sessions") return { data: { sessions: rows.map((row) => ({ ...row, artifactFilesOmitted: true })) } };
+			const id = options.params.path.sessionId;
+			started.push(id);
+			await held;
+			return { data: { session: rows[Number(id)] } };
+		});
+		const queryClient = new QueryClient();
+		const shared = ({ children }: { children: ReactNode }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+		const { result, rerender } = renderHook((library: boolean) => useWorkspaceQuery({ localArtifacts: library ? "all" : { sessionId: "9" } }), { wrapper: shared, initialProps: false });
+		try {
+			await waitFor(() => expect(started).toEqual(["9"]));
+			rerender(true);
+			await waitFor(() => expect(started).toHaveLength(4));
+			await act(async () => { await result.current.refetch(); });
+			expect(started).toHaveLength(4);
+		} finally {
+			await act(async () => { release(); });
+		}
+		await waitFor(() => expect(result.current.data?.[0].sessions.every((session) => !session.artifactFilesPending)).toBe(true));
+		expect(started).toHaveLength(rows.length);
+	});
+
+	it("checks only the open session when its stored output predates the first artifact", async () => {
+		const row = { id: "open", createdAt: "2026-12-01", status: "idle", activity: { state: "idle" }, outputType: "none" };
+		const details: string[] = [];
+		getMock.mockImplementation(async (path, options) => {
+			if (path === "/api/v1/projects") return { data: { projects: [] } };
+			if (path === "/api/v1/sessions") return { data: { sessions: ["other", "open"].map((id) => ({ ...row, id, artifactFilesOmitted: true })) } };
+			details.push(options.params.path.sessionId);
+			return { data: { session: { ...row, outputType: "artifact", artifactFiles: [{ path: "first.md" }] } } };
+		});
+		const { result } = renderHook(() => useWorkspaceQuery({ localArtifacts: { sessionId: "open" } }), { wrapper });
+		await waitFor(() => expect(result.current.data?.[0].sessions[1]).toMatchObject({ outputType: "artifact", artifactFiles: [{ path: "first.md" }] }));
+		await act(async () => { await result.current.refetch(); });
+		expect(result.current.data?.[0].sessions[1].artifactFiles?.[0].path).toBe("first.md");
+		expect(details).toEqual(["open"]);
+	});
+
+	it("never publishes an incomplete list as a successful replacement for cached chats", async () => {
+		respondWith({ sessions: { data: { sessions: [{ id: "saved", status: "idle", isTerminated: true, activity: { state: "exited" } }] } } });
+		const { result } = renderHook(() => useWorkspaceQuery(), { wrapper });
+		await waitFor(() => expect(result.current.isSuccess).toBe(true));
+		respondWith({ sessions: { data: { sessions: [], nextCursor: "more" } } });
+		await act(async () => { await result.current.refetch(); });
+		await waitFor(() => expect(result.current.isError).toBe(true));
+		expect(result.current.data?.[0].sessions[0].id).toBe("saved");
+	});
+
 	it.each(["pending", "failed", "removed"])("keeps local workspace cleanup state %s", async (workspaceCleanup) => {
 		respondWith({
 			projects: { data: { projects: [{ id: "p1", name: "Project", path: "/tmp/project" }] } },
@@ -1024,6 +1136,27 @@ describe("useWorkspaceScope board presentation", () => {
 });
 
 describe("useWorkspacePolling", () => {
+	it("backs off while status checks settle, then resumes normal polling", async () => {
+		vi.useFakeTimers();
+		try {
+			const row = { id: "worker", statusReadiness: "checking", status: "working", activity: { state: "active" } };
+			respondWith({ sessions: { data: { sessions: [row] } } });
+			const queryClient = new QueryClient();
+			const shared = ({ children }: { children: ReactNode }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+			renderHook(() => useWorkspacePolling(), { wrapper: shared });
+			await vi.advanceTimersByTimeAsync(950);
+			const latest = () => queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKey)?.[0].sessions[0];
+			expect(latest()).toMatchObject({ statusReadiness: "checking", status: "unknown" });
+			expect(getMock).toHaveBeenCalledTimes(2);
+			row.statusReadiness = "ready";
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(latest()?.status).toBe("working");
+			expect(getMock).toHaveBeenCalledTimes(4);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("polls once per interval however many components subscribe", async () => {
 		vi.useFakeTimers();
 		try {

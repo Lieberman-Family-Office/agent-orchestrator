@@ -17,6 +17,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
 )
 
 func (c *ConversationsController) switchProvider(w http.ResponseWriter, r *http.Request) {
@@ -248,7 +249,7 @@ const providerSwitchedHeader = "X-AO-Provider-Switched"
 // first, for what a handoff note left out.
 func (c *ConversationsController) sessionHistory(w http.ResponseWriter, r *http.Request) {
 	if c.Svc == nil {
-		apispec.NotImplemented(w, r, r.Method, r.URL.Path)
+		apispec.NotImplemented(w, r, r.Method, "/api/v1/sessions/{sessionId}/history")
 		return
 	}
 	query := r.URL.Query()
@@ -259,6 +260,14 @@ func (c *ConversationsController) sessionHistory(w http.ResponseWriter, r *http.
 		return
 	}
 	turns, total, err := c.Svc.SessionHistory(r.Context(), domain.SessionID(chi.URLParam(r, "sessionId")), offset, min(limit, 50))
+	if cause := r.Context().Err(); cause != nil && errors.Is(err, cause) {
+		return
+	}
+	if errors.Is(err, chatsvc.ErrHistoryBusy) {
+		w.Header().Set("Retry-After", "1")
+		envelope.WriteAPIError(w, r, http.StatusTooManyRequests, "too_many_requests", "SESSION_HISTORY_BUSY", "Session history is busy. Retry shortly.", nil)
+		return
+	}
 	if err != nil {
 		writeConversationError(w, r, err)
 		return

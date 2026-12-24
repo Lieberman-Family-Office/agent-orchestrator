@@ -54,6 +54,41 @@ func deduplicatePRFacts(prs []domain.PRFacts) []domain.PRFacts {
 	return out
 }
 
+func fillSummaryThreadCounts(prs, raw []domain.PRFacts, observed map[string][]domain.PullRequestReviewThread) {
+	var aliases map[string][]string
+	if len(prs) != len(raw) {
+		byKey := make(map[string][]string)
+		for _, pr := range raw {
+			key := pullRequestAliasKey(pr.URL, pr.Number, pr.SourceBranch, pr.TargetBranch, pr.HeadSHA)
+			if key != "" {
+				byKey[key] = append(byKey[key], pr.URL)
+			}
+		}
+		aliases = make(map[string][]string)
+		for _, urls := range byKey {
+			for _, url := range urls {
+				aliases[url] = urls
+			}
+		}
+	}
+	for i, pr := range prs {
+		threads, exact := observed[pr.URL]
+		if urls := aliases[pr.URL]; len(urls) > 1 {
+			threads = nil
+			for _, url := range urls {
+				rows, ok := observed[url]
+				exact = exact && ok
+				threads = append(threads, rows...)
+			}
+			threads = dedupeReviewThreads(threads)
+		}
+		if exact {
+			count := unresolvedHumanThreadCount(threads)
+			prs[i].UnresolvedThreadCount = &count
+		}
+	}
+}
+
 func canonicalizeCurrentHeadReviewRuns(prs []domain.PRFacts, runs []domain.CurrentHeadReviewRun) []domain.CurrentHeadReviewRun {
 	if len(prs) == 0 || len(runs) == 0 {
 		return append([]domain.CurrentHeadReviewRun(nil), runs...)

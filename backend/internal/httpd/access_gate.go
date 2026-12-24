@@ -60,7 +60,7 @@ func newAccessGate(registry *access.Registry, routes chi.Routes, sessions contro
 			if sessions == nil {
 				return "", false
 			}
-			session, err := sessions.Get(ctx, domain.SessionID(sessionID))
+			session, err := sessions.GetRecord(ctx, domain.SessionID(sessionID))
 			if err != nil {
 				return "", false
 			}

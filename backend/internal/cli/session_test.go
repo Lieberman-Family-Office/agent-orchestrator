@@ -63,7 +63,7 @@ func sessionCommandServer(t *testing.T) (*httptest.Server, *sessionRequestLog) {
 					sessionJSON("demo-old", "demo", "worker", "terminated", true)+`,`+
 					sessionJSON("demo-orch", "demo", "orchestrator", "terminated", true)+`]}`)
 			default:
-				_, _ = io.WriteString(w, `{"sessions":[`+
+				_, _ = io.WriteString(w, `{"archived":{"total":2,"orchestrators":1},"sessions":[`+
 					sessionJSON("demo-2", "demo", "orchestrator", "idle", false)+`,`+
 					sessionJSON("demo-1", "demo", "worker", "working", false)+`]}`)
 			}
@@ -161,8 +161,7 @@ func TestSessionList_ProjectFilterAndDefaultFiltering(t *testing.T) {
 		t.Fatalf("hidden orchestrator hint missing:\n%s", out)
 	}
 	want := []string{
-		"GET /api/v1/sessions?active=true&project=demo",
-		"GET /api/v1/sessions?active=false&project=demo",
+		"GET /api/v1/sessions?active=true&project=demo&summary=true",
 	}
 	if got := log.all(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("requests = %#v, want %#v", got, want)
@@ -180,7 +179,7 @@ func TestSessionList_MineScopesToTheCallingSession(t *testing.T) {
 	if _, errOut, err := executeCLI(t, deps, "session", "ls", "--mine"); err != nil {
 		t.Fatalf("session ls --mine failed: %v\nstderr=%s", err, errOut)
 	}
-	if got := log.all(); len(got) == 0 || got[0] != "GET /api/v1/sessions?active=true&parentSessionId=demo-2" {
+	if got := log.all(); len(got) == 0 || got[0] != "GET /api/v1/sessions?active=true&parentSessionId=demo-2&summary=true" {
 		t.Fatalf("requests = %#v, want the first scoped to the calling session", got)
 	}
 
@@ -371,6 +370,40 @@ func TestSessionList_EnrichesPRColumnsAndKeepsFallbackFacts(t *testing.T) {
 	}
 	if got.Data[1].PRs[0].Threads != nil || got.Data[1].PRs[0].CI != "failing" || got.Data[1].PRs[0].Review != "changes_requested" {
 		t.Fatalf("fallback entry = %#v, want basic facts and unknown thread count", got.Data[1])
+	}
+}
+
+func TestSessionList_SummaryNeedsNoDetailRequests(t *testing.T) {
+	cfg := setConfigEnv(t)
+	log := &sessionRequestLog{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.append(r)
+		if r.URL.Path != "/api/v1/sessions" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"archived":{"total":3,"orchestrators":0},"sessions":[
+			{"id":"demo-1","projectId":"demo","kind":"worker","artifactFilesOmitted":true,"prs":[
+				{"number":3,"state":"merged","reviewComments":true},
+				{"number":1,"state":"open","ci":"passing","review":"approved","unresolvedThreadCount":2},
+				{"number":2,"state":"draft","unresolvedThreadCount":0}]}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	writeRunFileFor(t, cfg, srv)
+	out, _, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "session", "ls", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := log.all(); !reflect.DeepEqual(got, []string{"GET /api/v1/sessions?active=true&summary=true"}) {
+		t.Errorf("requests = %v, want one summary list", got)
+	}
+	var got sessionListOutput
+	if err := json.Unmarshal([]byte(out), &got); err != nil || got.Meta.HiddenTerminatedCount != 3 || len(got.Data) != 1 || len(got.Data[0].PRs) != 3 {
+		t.Fatalf("unexpected list: %s, error %v", out, err)
+	}
+	prs := got.Data[0].PRs
+	if prs[0].Threads == nil || *prs[0].Threads != 2 || prs[1].Threads == nil || *prs[1].Threads != 0 || prs[2].Threads != nil {
+		t.Fatalf("want counts 2, 0, unknown: %s", out)
 	}
 }
 

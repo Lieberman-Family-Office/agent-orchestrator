@@ -36,6 +36,7 @@ type PRFacts struct {
 	// review-feedback loop is on.
 	ExternalApproved         bool
 	ExternalChangesRequested bool
+	UnresolvedThreadCount    *int
 	// StaleChangesRequested is evidence of a GitHub request on an older head
 	// with no current-head request from any reviewer, including bots.
 	StaleChangesRequested bool

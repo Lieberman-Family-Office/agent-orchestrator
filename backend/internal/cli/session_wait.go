@@ -193,7 +193,7 @@ func (c *commandContext) waitForSessions(cmd *cobra.Command, ids []string, opts 
 			if state == "idle" && !sent && !worked[id] && c.deps.Now().Sub(idleSince[id]) < startupGrace {
 				var history sessionHistoryResponse
 				if err := get(id, "/history?limit=1", &history); err != nil {
-					if passing(id, err) {
+					if historyBusy(err) || passing(id, err) {
 						pause = min(pause, opts.interval)
 						continue
 					}
