@@ -1904,6 +1904,7 @@ describe("SessionChatSurface link routing", () => {
 				] }, error: undefined, response: { status: 200 } }
 				: { data: {}, error: undefined, response: { status: 200 } });
 		const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+		queryClient.setQueryData(workspaceQueryKey, []);
 
 		render(<Wrapper client={queryClient}><SessionChatSurface session={{ ...session, provider: "claude-code" }} /></Wrapper>);
 

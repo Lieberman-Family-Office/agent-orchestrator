@@ -1,3 +1,4 @@
+import { AoError } from "../../../../packages/shared/telemetry/ao-error";
 import { markApiError } from "../lib/reported-errors";
 import { type QueryClient, replaceEqualDeep, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { localArtifactFilesKey, readLocalArtifactFiles } from "../lib/local-artifact-files";
@@ -388,7 +389,7 @@ async function fetchWorkspaces({ client }: { client: QueryClient }): Promise<Wor
 	}
 	if (!Array.isArray(projectsData?.projects) || !Array.isArray(sessionsData?.sessions) || sessionsData.nextCursor ||
 		(sessionsData.total != null && sessionsData.total !== sessionsData.sessions.length) || sessionsData.prState) {
-		throw new Error(appI18n.t("shell.couldNotLoadSessions"));
+		throw new AoError("WORKSPACE_SESSION_LIST_INCOMPLETE", appI18n.t("shell.couldNotLoadSessions"));
 	}
 
 	const projects = projectsData.projects.map((project) => {
