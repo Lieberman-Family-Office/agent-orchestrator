@@ -423,7 +423,7 @@ export function ArtifactLinkPreviewCard({
 }) {
 	const { t } = useTranslation();
 	const target = parseArtifactLink(href);
-	const source = useSessionLinkSource(sourceHostId, sourceKind);
+	const source = useSessionLinkSource(sourceHostId, sourceKind, target ? [target.sessionId] : undefined);
 	const workspace = target ? source.workspaces.find((candidate) => candidate.id === target.projectId) : undefined;
 	const session = workspace?.sessions.find((candidate) => candidate.id === target?.sessionId);
 	const artifact = target ? artifactAtPath(session?.artifactFiles, target.path) : undefined;
@@ -432,6 +432,7 @@ export function ArtifactLinkPreviewCard({
 			<ArtifactCardBody artifact={artifact} session={session} remote={sourceKind === "cloud" || Boolean(sourceHostId && sourceHostId !== LOCAL_HOST)} />
 		</HoverCardContent>
 	);
+	if (session?.artifactFilesPending) return <LoadingCard />;
 	if (session) return (
 		<HoverCardContent collisionPadding={8} sideOffset={6} className="p-3">
 			<p role="status" className="text-sm font-medium text-foreground">{t("artifactLink.unavailable")}</p>

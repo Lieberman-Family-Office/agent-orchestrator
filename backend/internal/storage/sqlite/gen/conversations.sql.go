@@ -2438,9 +2438,10 @@ WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     JOIN conversation_branches AS branch ON branch.id = path.branch_id
     WHERE branch.parent_branch_id IS NOT NULL
 )
-SELECT conversation_turns.provider_turn_id FROM conversation_turns
+SELECT conversation_turns.provider_turn_id FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
 JOIN active_path AS path ON path.branch_id = conversation_turns.branch_id
 WHERE conversation_turns.conversation_id = ?1
+  AND conversation_turns.state IN ('queued', 'running')
   AND conversation_turns.state = 'running'
   AND conversation_turns.promoted_to_turn_id IS NULL
   AND (path.max_sequence IS NULL OR EXISTS (
@@ -6065,15 +6066,16 @@ SELECT conversation_turns.id,
        conversation_messages.sender_project_id,
        conversation_messages.sender_display_name,
        conversation_turns.provider_switch_json
-FROM conversation_turns
+FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
 JOIN conversation_messages
     ON conversation_messages.turn_id = conversation_turns.id
     AND conversation_messages.role = 'user'
 LEFT JOIN conversation_turns interrupt_target
-    ON conversation_turns.interrupt_target_provider_turn_id <> ''
+    ON interrupt_target.provider_turn_id <> ''
     AND interrupt_target.conversation_id = conversation_turns.conversation_id
     AND interrupt_target.provider_turn_id = conversation_turns.interrupt_target_provider_turn_id
 WHERE conversation_turns.conversation_id = ?
+  AND conversation_turns.state IN ('queued', 'running')
   AND conversation_turns.state = 'queued'
   AND conversation_turns.promotion_started_at IS NULL
   -- Manual-only worker reports must not drain automatically after an upgrade.
@@ -6245,15 +6247,16 @@ SELECT conversation_turns.id,
        conversation_messages.sender_display_name,
        conversation_turns.provider_switch_json,
        conversation_messages.authored_by_user
-FROM conversation_turns
+FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
 JOIN conversation_messages
     ON conversation_messages.turn_id = conversation_turns.id
     AND conversation_messages.role = 'user'
 LEFT JOIN conversation_turns interrupt_target
-    ON conversation_turns.interrupt_target_provider_turn_id <> ''
+    ON interrupt_target.provider_turn_id <> ''
     AND interrupt_target.conversation_id = conversation_turns.conversation_id
     AND interrupt_target.provider_turn_id = conversation_turns.interrupt_target_provider_turn_id
 WHERE conversation_turns.conversation_id = ?
+  AND conversation_turns.state IN ('queued', 'running')
   AND conversation_turns.state = 'queued'
   AND conversation_turns.promotion_started_at IS NULL
   AND conversation_turns.rolled_back_at IS NULL
@@ -6277,11 +6280,13 @@ ORDER BY CASE
          CASE WHEN interrupt_target.state IN ('completed', 'interrupted') AND interrupt_target.rolled_back_at IS NULL THEN interrupt_target.started_at END DESC,
          CASE WHEN interrupt_target.state IN ('completed', 'interrupted') AND interrupt_target.rolled_back_at IS NULL THEN interrupt_target.rowid END DESC,
          conversation_turns.requested_at, conversation_turns.rowid
+LIMIT ?3
 `
 
 type SelectQueuedConversationBatchParams struct {
 	ConversationID     string
 	AutoReportDelivery bool
+	BatchLimit         int64
 }
 
 type SelectQueuedConversationBatchRow struct {
@@ -6299,7 +6304,7 @@ type SelectQueuedConversationBatchRow struct {
 }
 
 func (q *Queries) SelectQueuedConversationBatch(ctx context.Context, arg SelectQueuedConversationBatchParams) ([]SelectQueuedConversationBatchRow, error) {
-	rows, err := q.db.QueryContext(ctx, selectQueuedConversationBatch, arg.ConversationID, arg.AutoReportDelivery)
+	rows, err := q.db.QueryContext(ctx, selectQueuedConversationBatch, arg.ConversationID, arg.AutoReportDelivery, arg.BatchLimit)
 	if err != nil {
 		return nil, err
 	}

@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { sessionArtifacts, sessionDeliverables, type WorkspaceSession } from "../types/workspace";
 import { sessionPublishedCheck, type PublishedCheck } from "../lib/unpublish-artifacts";
 import { usePublishedLinkCount } from "../hooks/usePublishedLinkCount";
+import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
 import { useSettings } from "../hooks/useSettings";
 import { useHostShareLinks } from "./ShareArtifactPopover";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -40,9 +41,15 @@ export function SessionArchiveDialog(props: {
 	return (
 		<>
 			{props.trigger}
+			{props.open && props.session?.artifactSummary && <LoadArchiveFiles sessionId={props.session.id} />}
 			{mounted ? <SessionArchiveDialogModal {...props} /> : null}
 		</>
 	);
+}
+
+function LoadArchiveFiles({ sessionId }: { sessionId: string }) {
+	useWorkspaceQuery({ includeCloud: false, localArtifacts: { sessionId } });
+	return null;
 }
 
 function SessionArchiveDialogModal({
@@ -58,11 +65,9 @@ function SessionArchiveDialogModal({
 }) {
 	const { t } = useTranslation();
 	const checkboxId = useId();
-	const [deleteArtifacts, setDeleteArtifacts] = useState(false);
-	// Every open starts from keeping the artifacts.
-	useEffect(() => {
-		if (open) setDeleteArtifacts(false);
-	}, [open]);
+	const [confirmedFiles, setConfirmedFiles] = useState<WorkspaceSession["artifactFiles"]>();
+	const deleteArtifacts = confirmedFiles !== undefined && confirmedFiles === session?.artifactFiles;
+	useEffect(() => { setConfirmedFiles(undefined); }, [open, session?.id, session?.artifactFiles]);
 	// A cloud session's teardown is restorable too — the control plane keeps its
 	// conversation and work so it can be re-provisioned later.
 	const isCloud = session?.cloud !== undefined;
@@ -91,7 +96,7 @@ function SessionArchiveDialogModal({
 							id={checkboxId}
 							className="mt-0.5"
 							checked={deleteArtifacts}
-							onCheckedChange={(next) => setDeleteArtifacts(next === true)}
+							onCheckedChange={(next) => setConfirmedFiles(next === true ? session?.artifactFiles : undefined)}
 						/>
 						<div className="min-w-0 text-control leading-5">
 							<label htmlFor={checkboxId} className="text-foreground">

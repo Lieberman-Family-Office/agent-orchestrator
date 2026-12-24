@@ -10084,6 +10084,8 @@ export interface components {
         ControllersSessionView: {
             activity: components["schemas"]["DomainActivity"];
             artifactFiles?: components["schemas"]["SessionArtifact"][];
+            /** @description True on summary rows. The artifact files were not loaded; their number is unknown. */
+            artifactFilesOmitted?: boolean;
             autoInjectCI: boolean;
             autoInjectReview: boolean;
             autoReviewEnabled: boolean;
@@ -12918,6 +12920,8 @@ export interface components {
             byProject: {
                 [key: string]: number;
             } | null;
+            /** @description Number of archived orchestrators included in total. Present on summary lists. */
+            orchestrators?: null | number;
             total: number;
         };
         SessionArtifact: {
@@ -13137,6 +13141,8 @@ export interface components {
             stackParent?: number;
             /** @enum {string} */
             state: "draft" | "open" | "merged" | "closed";
+            /** @description Unresolved human review threads on summary rows. Absent if unknown or only partially observed; zero means a complete observation found none. */
+            unresolvedThreadCount?: null | number;
             /** Format: date-time */
             updatedAt: string;
             url: string;
@@ -29265,6 +29271,8 @@ export interface operations {
     listSessions: {
         parameters: {
             query?: {
+                /** @description When true, return stored output types without reading artifact files or reconciling output. GET /sessions/{sessionId} returns the files on demand. */
+                summary?: null | boolean;
                 /** @description Project id filter. */
                 project?: string;
                 /** @description When true, return non-terminated sessions; when false, return terminated sessions. */
@@ -35857,6 +35865,15 @@ export interface operations {
             };
             /** @description Not Found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

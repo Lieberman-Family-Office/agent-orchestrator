@@ -773,6 +773,10 @@ func (f *fakeStore) ListPRReviews(_ context.Context, prURL string) ([]domain.Pul
 	return append([]domain.PullRequestReview(nil), f.reviews[prURL]...), nil
 }
 
+func (f *fakeStore) ListObservedPRThreadsForSessions(context.Context, []domain.SessionID) (map[string][]domain.PullRequestReviewThread, error) {
+	return f.threads, nil
+}
+
 func (f *fakeStore) ListPRReviewThreads(_ context.Context, prURL string) ([]domain.PullRequestReviewThread, error) {
 	return append([]domain.PullRequestReviewThread(nil), f.threads[prURL]...), nil
 }

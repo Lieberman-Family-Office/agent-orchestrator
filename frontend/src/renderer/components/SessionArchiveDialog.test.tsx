@@ -38,6 +38,18 @@ test("offers to delete a cloud session's artifacts", async () => {
 	expect(onConfirm).toHaveBeenCalledWith({ deleteArtifacts: true });
 });
 
+test("clears delete consent when the files change under the open dialog", async () => {
+	const local = { ...cloudSession, cloud: undefined };
+	const onConfirm = vi.fn();
+	const dialog = (session: WorkspaceSession) => <SessionArchiveDialog open onOpenChange={vi.fn()} onConfirm={onConfirm} session={session} />;
+	const view = render(dialog(local));
+	await userEvent.click(screen.getByRole("checkbox"));
+	view.rerender(dialog({ ...local, artifactFiles: local.artifactFiles?.map((file) => ({ ...file, id: "replacement" })) }));
+	expect(screen.getByRole("checkbox")).not.toBeChecked();
+	await userEvent.click(screen.getByRole("button", { name: "Confirm, archive session" }));
+	expect(onConfirm).toHaveBeenCalledWith({ deleteArtifacts: false });
+});
+
 test("says how many of the artifacts are published, since their links stop working with them", () => {
 	const local = {
 		...cloudSession,

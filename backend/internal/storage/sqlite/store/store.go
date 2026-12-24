@@ -27,6 +27,7 @@ type Store struct {
 	stopTimestampRepair   func()
 	writeDB               *sql.DB
 	readDB                *sql.DB
+	queueLog              *slog.Logger
 	qw                    *gen.Queries // bound to the single writer connection
 	qr                    *gen.Queries // bound to the reader pool
 	writeMu               *contextMutex
@@ -111,6 +112,9 @@ func (s *Store) SetUsageTelemetryAllowed(allowed func() bool) {
 func (s *Store) usageAllowed() bool {
 	return s.usageTelemetryAllowed != nil && s.usageTelemetryAllowed()
 }
+
+// SetQueueLogger enables local timing diagnostics before the daemon starts serving requests.
+func (s *Store) SetQueueLogger(log *slog.Logger) { s.queueLog = log }
 
 // SetWriteLockObserver reports every write lock held for a second or more,
 // after it is released, with the holder's call stack.

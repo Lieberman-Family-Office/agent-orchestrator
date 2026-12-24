@@ -37,6 +37,15 @@ type HandoffTurn struct {
 	Unfinished bool `json:"unfinished,omitempty"`
 }
 
+// SessionHistoryPage holds one page of eligible chat and terminal exchanges and their combined total.
+type SessionHistoryPage struct {
+	Turns    []ConversationTurn
+	Messages []ConversationMessage
+	Markers  []ConversationActivity
+	Terminal []HandoffTurn
+	Total    int
+}
+
 // HandoffNoteInput is everything a handoff note is rendered from. Turns holds
 // every turn AO knows about, oldest first; the builder decides what fits.
 type HandoffNoteInput struct {

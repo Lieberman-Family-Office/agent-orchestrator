@@ -236,7 +236,7 @@ describe("ArtifactLinkPreviewCard", () => {
 
 		renderWithQuery(<ArtifactLinkPreviewCard href="ao://sessions/project-a/worker-367/artifacts/plans/plan.md" sourceHostId="box-a" />);
 
-		expect(mocks.source).toHaveBeenCalledWith("box-a", undefined);
+		expect(mocks.source).toHaveBeenCalledWith("box-a", undefined, ["worker-367"]);
 		expect(screen.getByText("plan.md")).toBeInTheDocument();
 		expect(screen.getByText("Implement worker link previews")).toHaveTextContent("Implement worker link previews · worker-367");
 		expect(await screen.findByText(/Ship artifact links\./)).toBeInTheDocument();
@@ -356,6 +356,10 @@ describe("ArtifactLinkPreviewCard", () => {
 	});
 
 	it("reports an artifact the session no longer lists", () => {
+		mocks.source.mockReturnValue(source({ workspaces: [workspace(session({ artifactFilesPending: true }))] }));
+		const pending = renderWithQuery(<ArtifactLinkPreviewCard href="ao://sessions/project-a/worker-367/artifacts/gone.md" />);
+		expect(screen.getByRole("status")).not.toHaveTextContent("Artifact unavailable");
+		pending.unmount();
 		mocks.source.mockReturnValue(source({ workspaces: [workspace(session({ artifactFiles: [] }))] }));
 
 		renderWithQuery(<ArtifactLinkPreviewCard href="ao://sessions/project-a/worker-367/artifacts/gone.md" />);

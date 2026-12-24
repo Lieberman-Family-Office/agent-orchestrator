@@ -1457,7 +1457,8 @@ const artifactListsAsked = new Set<string>();
 
 export function ReplyArtifactCards({ hrefs }: { hrefs: readonly string[] }) {
 	const { openSession, sessionLinkHostId, sessionLinkSourceKind } = useContext(OpenChatLink);
-	const source = useSessionLinkSource(sessionLinkHostId, sessionLinkSourceKind);
+	const linked = useMemo(() => hrefs.flatMap((href) => parseArtifactLink(href)?.sessionId ?? []), [hrefs]);
+	const source = useSessionLinkSource(sessionLinkHostId, sessionLinkSourceKind, linked);
 	const queryClient = useContext(QueryClientContext);
 	const cards = hrefs.flatMap((href) => {
 		const target = parseArtifactLink(href);

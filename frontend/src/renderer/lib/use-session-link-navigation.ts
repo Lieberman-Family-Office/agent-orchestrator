@@ -19,8 +19,8 @@ export type SessionLinkSource = {
 	workspaces: WorkspaceSummary[];
 };
 
-function useLocalLinkSource(_hostId: string): SessionLinkSource {
-	const query = useWorkspaceQuery({ includeCloud: false });
+function useLocalLinkSource(_hostId: string, linked?: readonly string[]): SessionLinkSource {
+	const query = useWorkspaceQuery({ includeCloud: false, localArtifacts: linked ? { linked } : undefined });
 	return { ready: query.isSuccess, isLoading: query.isLoading, isError: query.isError, workspaces: query.data ?? [] };
 }
 
@@ -57,10 +57,10 @@ function useRemoteLinkSource(hostId: string): SessionLinkSource {
 	};
 }
 
-export function useSessionLinkSource(sourceHostId?: string, sourceKind?: "cloud"): SessionLinkSource {
+export function useSessionLinkSource(sourceHostId?: string, sourceKind?: "cloud", linked?: readonly string[]): SessionLinkSource {
 	const remoteHostId = sourceHostId && sourceHostId !== LOCAL_HOST ? sourceHostId : undefined;
 	const useSource = remoteHostId ? useRemoteLinkSource : sourceKind === "cloud" ? useCloudLinkSource : useLocalLinkSource;
-	return useSource(remoteHostId ?? "");
+	return useSource(remoteHostId ?? "", linked);
 }
 
 export function useSessionLinkNavigation(sourceHostId?: string, sourceKind?: "cloud"): (url: string) => boolean {

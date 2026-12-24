@@ -108,6 +108,7 @@ import { SessionFileWorkspace } from "./SessionFileWorkspace";
 import { SessionFilesPopOut } from "./SessionFilesPopOut";
 import { sessionPreviewUnavailable, warmSessionArtifactPreviews } from "../lib/artifact-preview";
 import { nextArtifactRequestKey } from "../lib/artifact-requests";
+import { localArtifactFilesKey } from "../lib/local-artifact-files";
 import { SessionBrowserPopOut } from "./SessionBrowserPopOut";
 import { inspectorPanelDef, InspectorPanelVisibleContext, SessionInspector } from "./SessionInspector";
 import {
@@ -773,7 +774,7 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		() => queryClient.invalidateQueries({ queryKey: workspaceQueryKeyForHost(hostId) }),
 		[hostId, queryClient],
 	);
-	const workspaceQuery = useWorkspaceQuery({ enabled: !hostId });
+	const workspaceQuery = useWorkspaceQuery({ enabled: !hostId, localArtifacts: { sessionId } });
 	const remoteSessionQuery = useWorkspaceSession(sessionId, hostId, false);
 	const workspaces = hostId ? [] : workspaceQuery.data ?? [];
 	const routedWorkspaces = projectId ? workspaces.filter((workspace) => workspace.id === projectId) : [];
@@ -3113,6 +3114,7 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 		async (path: string) => {
 			const listed = (artifacts: SessionArtifact[] | undefined) => artifactAtPath(artifacts, path) !== undefined;
 			if (!listed(session?.artifactFiles)) {
+				if (!hostId && session?.artifactSummary) await queryClient.invalidateQueries({ queryKey: localArtifactFilesKey(sessionId) });
 				await refreshWorkspaces();
 				const refreshed = queryClient.getQueryData<WorkspaceSummary[]>(workspaceQueryKeyForHost(hostId))
 					?.flatMap((workspace) => workspace.sessions)
@@ -3122,7 +3124,7 @@ export function SessionView({ sessionId, cloudOrgId, projectId, hostId }: Sessio
 			handleOpenArtifact({ path });
 			return true;
 		},
-		[handleOpenArtifact, hostId, queryClient, refreshWorkspaces, session?.artifactFiles, sessionId],
+		[handleOpenArtifact, hostId, queryClient, refreshWorkspaces, session?.artifactFiles, session?.artifactSummary, sessionId],
 	);
 
 	const activeSessionKeyRef = useRef<string | null>(null);

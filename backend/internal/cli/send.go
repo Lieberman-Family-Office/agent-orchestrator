@@ -165,7 +165,7 @@ func (c *commandContext) sendAndWait(cmd *cobra.Command, opts sendOptions) error
 	}
 	if err == nil {
 		var history sessionHistoryResponse
-		if readErr := c.getJSON(cmd.Context(), "sessions/"+url.PathEscape(session)+"/history?limit=1", &history); readErr != nil {
+		if readErr := c.getHistoryPage(cmd.Context(), "sessions/"+url.PathEscape(session)+"/history?limit=1", &history); readErr != nil {
 			err = fmt.Errorf("the message was sent and answered, but reading the reply failed; read it with %s: %w",
 				c.onHost(fmt.Sprintf("`ao session history %s --limit 1`", session)), readErr)
 		} else if len(history.Turns) > 0 {

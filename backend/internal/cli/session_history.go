@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -50,10 +51,31 @@ func newSessionHistoryCommand(ctx *commandContext) *cobra.Command {
 	return cmd
 }
 
+func historyBusy(err error) bool {
+	var response apiResponseError
+	return errors.As(err, &response) && response.StatusCode == http.StatusTooManyRequests && response.ErrorBody.Code == "SESSION_HISTORY_BUSY"
+}
+
+func (c *commandContext) getHistoryPage(ctx context.Context, path string, page *sessionHistoryResponse) error {
+	err := c.getJSON(ctx, path, page)
+	for _, delay := range []time.Duration{time.Second, 2 * time.Second} {
+		if !historyBusy(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		err = c.getJSON(ctx, path, page)
+	}
+	return err
+}
+
 func (c *commandContext) printSessionHistory(ctx context.Context, cmd *cobra.Command, id string, offset, limit int, asJSON bool) error {
 	query := url.Values{"offset": {fmt.Sprint(offset)}, "limit": {fmt.Sprint(limit)}}
 	var response sessionHistoryResponse
-	if err := c.getJSON(ctx, "sessions/"+url.PathEscape(id)+"/history?"+query.Encode(), &response); err != nil {
+	if err := c.getHistoryPage(ctx, "sessions/"+url.PathEscape(id)+"/history?"+query.Encode(), &response); err != nil {
 		return err
 	}
 	out := cmd.OutOrStdout()

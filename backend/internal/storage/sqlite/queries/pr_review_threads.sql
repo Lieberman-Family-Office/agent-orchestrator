@@ -18,6 +18,13 @@ DELETE FROM pr_review_threads WHERE pr_url = ? AND thread_id = ?;
 SELECT pr_url, thread_id, path, line, resolved, is_bot, semantic_hash, updated_at, side
 FROM pr_review_threads WHERE pr_url = ? ORDER BY updated_at, thread_id;
 
+-- name: ListObservedPRThreadsForSessions :many
+SELECT pr.url, pr.review_observed_at, t.thread_id, t.resolved, t.is_bot, t.updated_at
+FROM pr
+LEFT JOIN pr_review_threads t ON t.pr_url = pr.url
+WHERE pr.session_id IN (SELECT value FROM json_each(?))
+  AND pr.review_observed_at IS NOT NULL AND pr.review_partial = FALSE;
+
 -- name: MarkPRReviewThreadResolved :execrows
 UPDATE pr_review_threads
 SET resolved = 1

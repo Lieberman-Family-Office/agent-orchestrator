@@ -553,8 +553,8 @@ var catalog = []catalogTool{
 			"limit":     intProp("Sessions per page. Defaults to 50.", 1, 100),
 			"cursor":    stringProp("nextCursor from the previous page."),
 		}, nil,
-		routeTool{method: http.MethodGet, path: "sessions", query: []string{"projectId", "active", "kind", "limit", "cursor"},
-			rename: map[string]string{"projectId": "project"}, defaults: map[string]any{"limit": 50},
+		routeTool{method: http.MethodGet, path: "sessions", query: []string{"projectId", "active", "kind", "limit", "cursor", "summary"},
+			rename: map[string]string{"projectId": "project"}, defaults: map[string]any{"limit": 50, "summary": true},
 			pick: func(m map[string]any) any {
 				out := keep(m, "nextCursor", "total")
 				out["sessions"] = each(m["sessions"], func(session map[string]any) map[string]any {

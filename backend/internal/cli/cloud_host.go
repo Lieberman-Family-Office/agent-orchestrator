@@ -358,6 +358,10 @@ func (c *commandContext) cloudSessions(ctx context.Context, query url.Values) (s
 		return c.cloudSubagents(ctx, query)
 	}
 	out := sessionListResponse{Sessions: []sessionDTO{}}
+	summary := query.Get("summary") == "true"
+	if summary && query.Get("active") == "true" {
+		out.Archived = &sessionArchiveDTO{Orchestrators: new(int)}
+	}
 	if query.Get("parentSessionId") != "" {
 		return out, nil
 	}
@@ -372,9 +376,19 @@ func (c *commandContext) cloudSessions(ctx context.Context, query url.Values) (s
 	active := query.Get("active")
 	for _, s := range sessions {
 		if active != "" && (active == "true") == s.IsTerminated {
+			if out.Archived != nil {
+				out.Archived.Total++
+				if s.Kind == "orchestrator" {
+					(*out.Archived.Orchestrators)++
+				}
+			}
 			continue
 		}
-		out.Sessions = append(out.Sessions, s.dto(c.cloud.orgID))
+		dto := s.dto(c.cloud.orgID)
+		if summary {
+			dto.ArtifactFiles, dto.ArtifactFilesOmitted = nil, true
+		}
+		out.Sessions = append(out.Sessions, dto)
 	}
 	return out, nil
 }

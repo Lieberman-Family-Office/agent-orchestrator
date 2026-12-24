@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -280,6 +281,159 @@ func TestPersistentConversationQuestionsSeekPendingInputsOnActivePath(t *testing
 	}
 }
 
+func seedSettledTurns(t testing.TB, db *sql.DB, id string, session domain.SessionID, count int) {
+	t.Helper()
+	_, err := db.Exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<?)
+		INSERT INTO conversation_turns(id, conversation_id, handled_by_session_id, provider_turn_id, state, requested_at)
+		SELECT 'past-'||n, ?, ?, 'provider-'||n, 'completed', ? FROM seq`, count, id, session, testNow)
+	mustNoError(t, err)
+}
+
+func BenchmarkQueueLookup(b *testing.B) {
+	for _, count := range []int{53306, 106612} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			dir := b.TempDir()
+			s := sqlitetest.MustOpenAt(b, dir)
+			ctx := b.Context()
+			mustNoError(b, s.UpsertProject(ctx, domain.ProjectRecord{ID: "queue", Path: dir, RegisteredAt: testNow}))
+			session, err := s.CreateSession(ctx, sampleRecord("queue"))
+			mustNoError(b, err)
+			conv, err := s.CreateConversation(ctx, "queue", domain.ConversationScopeSession, "queue", session.ID, testNow)
+			mustNoError(b, err)
+			db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dir, "ao.db")))
+			mustNoError(b, err)
+			b.Cleanup(func() { _ = db.Close() })
+			seedSettledTurns(b, db, conv.ID, session.ID, count)
+			for b.Loop() {
+				if _, err := s.NextQueuedTurn(ctx, conv.ID); !errors.Is(err, domain.ErrNoQueuedTurn) {
+					b.Fatalf("empty queue: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestQueueReadsSeekActiveTurnsAndInterruptTargets(t *testing.T) {
+	ctx := t.Context()
+	s, session, id, path := guardedConversationFixture(t)
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
+	mustNoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	seedSettledTurns(t, db, id, session, 2000)
+	_, err = db.Exec(`INSERT INTO conversation_messages(id, conversation_id, turn_id, sequence, role, origin, text, created_at, updated_at)
+		SELECT id, conversation_id, id, rowid, 'user', 'human', 'past', requested_at, requested_at FROM conversation_turns`)
+	mustNoError(t, err)
+	_, err = db.Exec(`UPDATE conversations SET latest_sequence = (SELECT max(sequence) FROM conversation_messages) WHERE id = ?`, id)
+	mustNoError(t, err)
+	probe := &lineageProbe{db: db}
+	q := gen.New(probe)
+	checkQueue := func() {
+		t.Helper()
+		probe.requireSeek(t, "conversation_turns", "(state=? AND conversation_id=?)")
+		probe.requireSeek(t, "conversation_messages", "(turn_id=?")
+		probe.requireSeek(t, "interrupt_target", "(conversation_id=? AND provider_turn_id=?)")
+	}
+	for _, stage := range []string{"fresh", "analyzed"} {
+		if stage == "analyzed" {
+			_, err := db.Exec("ANALYZE")
+			mustNoError(t, err)
+		}
+		running, err := q.ListVisibleRunningTurnsForConversation(ctx, id)
+		mustNoError(t, err)
+		probe.requireSeek(t, "conversation_turns", "(state=? AND conversation_id=?)")
+		if len(running) != 0 {
+			t.Fatalf("%s returned settled turns as running: %v", stage, running)
+		}
+		if _, err := q.SelectNextQueuedConversationTurn(ctx, gen.SelectNextQueuedConversationTurnParams{ConversationID: id}); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("%s empty queue: %v", stage, err)
+		}
+		checkQueue()
+		rows, err := q.SelectQueuedConversationBatch(ctx, gen.SelectQueuedConversationBatchParams{ConversationID: id, BatchLimit: 1})
+		mustNoError(t, err)
+		checkQueue()
+		if len(rows) != 0 {
+			t.Fatalf("%s returned settled messages: %+v", stage, rows)
+		}
+	}
+	mustNoError(t, s.AdoptProviderTurn(ctx, id, session, "gen-1", "live", "provider-live", testNow))
+	for _, key := range []string{"one", "two", "three"} {
+		_, err := s.AppendUserMessage(ctx, id, session, "gen-1", domain.ConversationMessage{
+			ID: "message-" + key, ClientMessageID: key, Text: key, Origin: domain.MessageOriginHuman,
+		}, key, testNow)
+		mustNoError(t, err)
+	}
+	running, err := q.ListVisibleRunningTurnsForConversation(ctx, id)
+	mustNoError(t, err)
+	probe.requireSeek(t, "conversation_turns", "(state=? AND conversation_id=?)")
+	if !slices.Equal(running, []string{"provider-live"}) {
+		t.Fatalf("running turns = %v", running)
+	}
+	next, err := q.SelectNextQueuedConversationTurn(ctx, gen.SelectNextQueuedConversationTurnParams{ConversationID: id})
+	mustNoError(t, err)
+	checkQueue()
+	rows, err := q.SelectQueuedConversationBatch(ctx, gen.SelectQueuedConversationBatchParams{ConversationID: id, BatchLimit: 1})
+	mustNoError(t, err)
+	checkQueue()
+	if next.ID != "one" || len(rows) != 1 || rows[0].ID != next.ID {
+		t.Fatalf("next turn = %s, limited batch = %+v", next.ID, rows)
+	}
+	batch, err := s.ClaimQueuedBatch(ctx, id, false, 1, testNow)
+	mustNoError(t, err)
+	if len(batch) != 1 || batch[0].TurnID != "one" {
+		t.Fatalf("limited claim = %+v", batch)
+	}
+	pending, err := s.ListQueuedBatch(ctx, id, 0)
+	mustNoError(t, err)
+	if len(pending) != 2 || pending[0].TurnID != "two" || pending[1].TurnID != "three" {
+		t.Fatalf("remaining batch = %+v", pending)
+	}
+}
+
+func (p *lineageProbe) requireSeek(t *testing.T, alias, seek string) {
+	t.Helper()
+	plan := p.plan(t)
+	for _, line := range strings.Split(plan, "\n") {
+		if strings.HasPrefix(line, "SEARCH "+alias+" ") && strings.Contains(line, seek) {
+			return
+		}
+	}
+	t.Errorf("expected %s lookup by %s:\n%s", alias, seek, plan)
+}
+
+func TestSessionHistoryQueryPlan(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s := sqlitetest.MustOpenAt(t, dir)
+	id, _ := seedForkedConversation(t, s)
+	raw, err := sql.Open("ao-sqlite", "file:"+filepath.Join(dir, "ao.db"))
+	mustNoError(t, err)
+	defer raw.Close()
+	_, err = raw.Exec(`UPDATE conversation_turns SET state = 'recovered'`)
+	mustNoError(t, err)
+	probe := &lineageProbe{db: raw}
+	q := gen.New(probe)
+	for _, analyze := range []bool{false, true} {
+		if analyze {
+			_, err = raw.Exec(`ANALYZE`)
+			mustNoError(t, err)
+		}
+		rows, err := q.SelectSessionHistoryPage(ctx, gen.SelectSessionHistoryPageParams{ConversationID: id, Whitespace: " ", PageOffset: 5, PageLimit: 1})
+		mustNoError(t, err)
+		if len(rows) != 1 || rows[0].Total != 20 || rows[0].Prompt.String != "prompt c04" {
+			t.Fatalf("nested history page: %+v", rows)
+		}
+		if plan := probe.plan(t); !strings.Contains(plan, "SEARCH m USING INDEX idx_conversation_messages_branch (branch_id=?") ||
+			!strings.Contains(plan, "(conversation_id=? AND sequence=?) LEFT-JOIN") {
+			t.Errorf("history did not seek the active branches and page payloads:\n%s", plan)
+		}
+		_, err = q.SelectSessionHistoryMarkers(ctx, id)
+		mustNoError(t, err)
+		if plan := probe.plan(t); !strings.Contains(plan, "(conversation_id=? AND kind=?)") {
+			t.Errorf("history did not seek system activities:\n%s", plan)
+		}
+	}
+}
+
 func TestConversationPageSeeksTurnsByPageOrActiveState(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -290,29 +444,19 @@ func TestConversationPageSeeksTurnsByPageOrActiveState(t *testing.T) {
 	t.Cleanup(func() { _ = raw.Close() })
 	probe := &lineageProbe{db: raw}
 	q := gen.New(probe)
-	check := func(alias, seek string) {
-		t.Helper()
-		plan := probe.plan(t)
-		for _, line := range strings.Split(plan, "\n") {
-			if strings.HasPrefix(line, "SEARCH "+alias+" ") && strings.Contains(line, seek) {
-				return
-			}
-		}
-		t.Errorf("expected %s lookup by %s:\n%s", alias, seek, plan)
-	}
 	_, err = q.SelectConversationMessagesPage(ctx, gen.SelectConversationMessagesPageParams{ConversationID: id, BeforeSequence: 111, PageLimit: 5, PageBytes: 4096})
 	mustNoError(t, err)
-	check("discarded", "(id=?)")
+	probe.requireSeek(t, "discarded", "(id=?)")
 	_, err = q.SelectConversationActivitiesPage(ctx, gen.SelectConversationActivitiesPageParams{ConversationID: id, BeforeSequence: 111, PageLimit: 5, PageBytes: 4096})
 	mustNoError(t, err)
-	check("discarded", "(id=?)")
+	probe.requireSeek(t, "discarded", "(id=?)")
 	_, err = q.SelectConversationTurnsPage(ctx, gen.SelectConversationTurnsPageParams{ConversationID: id, OldestSequence: 101, BeforeSequence: 111})
 	mustNoError(t, err)
-	check("conversation_turns", "(id=?)")
-	check("active", "(state=? AND conversation_id=?)")
+	probe.requireSeek(t, "conversation_turns", "(id=?)")
+	probe.requireSeek(t, "active", "(state=? AND conversation_id=?)")
 	_, err = q.ListConversationBatchedTurnsInRange(ctx, gen.ListConversationBatchedTurnsInRangeParams{ConversationID: id, FromSequence: 101, BeforeSequence: 111})
 	mustNoError(t, err)
-	check("member", "(promoted_to_turn_id=?)")
+	probe.requireSeek(t, "member", "(promoted_to_turn_id=?)")
 }
 
 func TestLineageTurnQueriesAreBoundByConversation(t *testing.T) {

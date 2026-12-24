@@ -10,6 +10,7 @@ import {
 	trackOptimisticSessionKill,
 } from "./optimistic-session-kills";
 import { apiClient } from "../lib/api-client";
+import { localArtifactFilesKey, verifyLocalArtifactDeletion } from "../lib/local-artifact-files";
 import { evictArtifactFramesForSession } from "../lib/artifact-frame-cache";
 import { captureRendererEvent } from "../lib/telemetry";
 import { createRendererCloudCpClient } from "./useCloudCp";
@@ -52,6 +53,7 @@ type TerminateResult = {
  * that keeps the files keeps their links too.
  */
 async function terminateSession(queryClient: QueryClient, session: TerminateSessionRequest): Promise<TerminateResult> {
+	if (session.deleteArtifacts) await verifyLocalArtifactDeletion(session, true);
 	const baseUrl = session.deleteArtifacts ? queryClient.getQueryData<Settings>(settingsQueryKey)?.cloudControlPlaneUrl ?? "" : "";
 	const links = session.deleteArtifacts
 		? await prepareUnpublish(baseUrl, await sessionDeleteTargets(baseUrl, session), { deleting: [{ hostId: session.hostId, sessionId: session.id }] })
@@ -200,6 +202,7 @@ export function useTerminateSession(options: TerminateSessionOptions = {}) {
 				useUiStore.getState().showGlobalToast(t("archive.artifactsNotDeleted"), t("archive.artifactsNotDeletedBody"), "error");
 			}
 			warnLinksStillLive(t, linksLive);
+			if (artifactsDeleted && !session.cloud && !session.hostId) await queryClient.invalidateQueries({ queryKey: localArtifactFilesKey(session.id) });
 			// Reinforce before refresh; keep the optimistic id until this refetch finishes.
 			const queryKey = workspaceQueryKeyForHost(session.hostId);
 			queryClient.setQueryData<WorkspaceSummary[]>(queryKey, (workspaces) =>

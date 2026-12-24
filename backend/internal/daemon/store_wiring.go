@@ -21,5 +21,6 @@ func openStore(cfg config.Config, log *slog.Logger) (*sqlite.Store, error) {
 	if err != nil {
 		return nil, errors.Errorf("open store: %w", err)
 	}
+	store.SetQueueLogger(log)
 	return store, nil
 }

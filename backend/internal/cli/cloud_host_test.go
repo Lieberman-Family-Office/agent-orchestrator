@@ -382,6 +382,9 @@ func TestCloudSessionListAndGet(t *testing.T) {
 	if !slices.Equal(ids, []string{"s1", "s3", "s4"}) || list.Meta.HiddenTerminatedCount != 1 {
 		t.Fatalf("listed %v hidden %d, want s1 s3 s4 and one terminated", ids, list.Meta.HiddenTerminatedCount)
 	}
+	if n := len(f.find(http.MethodGet, "/orgs/org_team/sessions")); n != 2 {
+		t.Fatalf("fetched %d pages, want each of the two pages once", n)
+	}
 	if out, err = f.run(t, "session", "ls"); err != nil {
 		t.Fatal(err)
 	}

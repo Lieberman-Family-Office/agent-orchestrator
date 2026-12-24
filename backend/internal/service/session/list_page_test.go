@@ -160,6 +160,11 @@ func TestListPageSummarisesTheArchiveBehindAnActiveList(t *testing.T) {
 		t.Fatalf("archive summary = %+v, want %+v", page.Archived, want)
 	}
 
+	all, err := svc.ListPage(t.Context(), ListFilter{Summary: true, Active: boolPtr(true)})
+	if err != nil || all.Archived == nil || all.Archived.Total != 5 || all.Archived.Orchestrators != 1 || all.Archived.ByProject["ao"] != 3 {
+		t.Fatalf("all kinds: archive = %+v, error %v", all.Archived, err)
+	}
+
 	scoped, err := svc.ListPage(context.Background(), ListFilter{ProjectID: "web", Active: boolPtr(true), Kind: domain.KindWorker})
 	if err != nil {
 		t.Fatal(err)

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -19,6 +20,71 @@ import (
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
+
+type blockedHistoryReader struct {
+	started chan domain.SessionID
+	release chan struct{}
+}
+
+func (r blockedHistoryReader) GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	r.started <- id
+	select {
+	case <-r.release:
+		return domain.SessionRecord{}, false, nil
+	case <-ctx.Done():
+		return domain.SessionRecord{}, false, ctx.Err()
+	}
+}
+
+func TestHistoryBurstLeavesAReaderFreeAndDropsCancelledWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := blockedHistoryReader{make(chan domain.SessionID, 10), make(chan struct{})}
+		s := chatsvc.New(chatsvc.Options{Sessions: r})
+		read := func(ctx context.Context, id domain.SessionID) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := s.SessionHistory(ctx, id, 0, 1)
+				done <- err
+			}()
+			return done
+		}
+		first := read(t.Context(), "first")
+		<-r.started
+		ctx, cancel := context.WithCancel(t.Context())
+		var waiters []<-chan error
+		for range 7 {
+			waiters = append(waiters, read(ctx, "cancelled"))
+		}
+		synctest.Wait()
+		if len(r.started) != 0 {
+			t.Error("another history request reached storage before the first finished")
+		}
+		overflow := read(t.Context(), "overflow")
+		synctest.Wait()
+		select {
+		case err := <-overflow:
+			if !errors.Is(err, chatsvc.ErrHistoryBusy) {
+				t.Errorf("overflow returned %v", err)
+			}
+		default:
+			t.Error("history queue accepted excess work")
+		}
+		cancel()
+		for _, waiter := range waiters {
+			if err := <-waiter; !errors.Is(err, context.Canceled) {
+				t.Errorf("cancelled waiter returned %v", err)
+			}
+		}
+		third := read(t.Context(), "third")
+		close(r.release)
+		if !errors.Is(<-first, ports.ErrSessionNotFound) || !errors.Is(<-third, ports.ErrSessionNotFound) {
+			t.Error("history did not release capacity after a failed lookup")
+		}
+		if len(r.started) != 1 || <-r.started != "third" {
+			t.Error("a cancelled waiter reached storage or the next lookup did not run")
+		}
+	})
+}
 
 func TestProviderSwitchPublishesApproximateBranch(t *testing.T) {
 	h, _, driver := newEditHarness(t, false)

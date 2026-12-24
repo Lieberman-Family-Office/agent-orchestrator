@@ -160,6 +160,8 @@ type Service struct {
 
 	runPromptSuggestion   func(context.Context, domain.SessionID, string, string, string) (string, error)
 	promptSuggestionSlots chan struct{}
+	historyQueue          controllerGate
+	historyReader         controllerGate
 	// promptSuggestions holds each session's last promptSuggestionMemo.
 	promptSuggestions sync.Map
 
@@ -468,6 +470,8 @@ func New(opts Options) *Service {
 		wakeRuns:               make(map[domain.SessionID]*wakeRun),
 		backgroundWakes:        make(map[domain.SessionID]*backgroundWake),
 		promptSuggestionSlots:  make(chan struct{}, 2),
+		historyQueue:           make(controllerGate, 8),
+		historyReader:          make(controllerGate, 1),
 	}
 	svc.sides = newSideManager(svc, newMemorySideStore(), opts.AppRunID)
 	return svc

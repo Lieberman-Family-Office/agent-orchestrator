@@ -66,6 +66,7 @@ type Store interface {
 	HasConversationBranchTurns(ctx context.Context, conversationID, branchID string) (bool, error)
 	CommitProviderSwitch(ctx context.Context, rec domain.SessionRecord, branch domain.ConversationBranch, generation string, settings domain.ConversationSettings, activity domain.ConversationActivity, request domain.ProviderSwitchRequest) error
 	ListTerminalTurns(ctx context.Context, id domain.SessionID) ([]domain.HandoffTurn, error)
+	LoadSessionHistoryPage(ctx context.Context, id domain.SessionID, offset, limit int) (domain.SessionHistoryPage, error)
 	ConversationEditAnchor(ctx context.Context, conversationID, replacedTurnID string) (domain.ConversationEditAnchor, error)
 	RepairIncompleteConversationEdit(ctx context.Context, sessionID domain.SessionID, conversationID string, now time.Time) (domain.ConversationBranch, bool, error)
 	CreateAndActivateConversationBranch(ctx context.Context, sessionID domain.SessionID, branch domain.ConversationBranch, generation string, now time.Time) error
@@ -1965,9 +1966,22 @@ func (c *Controller) Send(ctx context.Context, msg ports.ChatUserMessage) (domai
 	if msg.InterruptAndSend {
 		return c.interruptAndSend(ctx, msg)
 	}
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
+	unlock := c.lockForSend()
+	defer unlock()
 	return c.sendLocked(ctx, msg, true, nil, nil, nil)
+}
+
+func (c *Controller) lockForSend() func() {
+	start := time.Now()
+	c.sendMu.Lock()
+	acquired := time.Now()
+	return func() {
+		finished := time.Now()
+		c.sendMu.Unlock()
+		if finished.Sub(start) >= time.Second {
+			c.log.Warn("slow chat send", "session", c.sessionID, "lock_wait", acquired.Sub(start), "lock_held", finished.Sub(acquired))
+		}
+	}
 }
 
 func (c *Controller) interruptAndSend(ctx context.Context, msg ports.ChatUserMessage) (domain.ConversationTurn, error) {
@@ -2005,7 +2019,7 @@ func (c *Controller) interruptAndSend(ctx context.Context, msg ports.ChatUserMes
 			restore()
 		}
 	}()
-	c.sendMu.Lock()
+	unlock := c.lockForSend()
 	turn, err := c.sendLocked(ctx, msg, true, nil, nil, nil)
 	if err == nil && turn.ID == "" && msg.ClientMessageID != "" {
 		stored, found, readErr := c.store.ConversationMessageByClientID(ctx, c.conversation.ID, msg.ClientMessageID)
@@ -2015,7 +2029,7 @@ func (c *Controller) interruptAndSend(ctx context.Context, msg ports.ChatUserMes
 			turn, err = c.store.TurnByID(ctx, stored.TurnID)
 		}
 	}
-	c.sendMu.Unlock()
+	unlock()
 	if err != nil {
 		if turn.ID != "" {
 			return turn, errors.Errorf("%w: %w", ErrInterruptSendUncertain, err)

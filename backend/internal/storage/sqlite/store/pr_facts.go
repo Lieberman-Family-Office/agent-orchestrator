@@ -67,6 +67,32 @@ func (s *Store) ListPRFactsForSessions(ctx context.Context, ids []domain.Session
 	return out, nil
 }
 
+// ListObservedPRThreadsForSessions omits incomplete observations and keeps empty ones as known zero counts.
+func (s *Store) ListObservedPRThreadsForSessions(ctx context.Context, ids []domain.SessionID) (map[string][]domain.PullRequestReviewThread, error) {
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.qr.ListObservedPRThreadsForSessions(ctx, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]domain.PullRequestReviewThread)
+	for _, r := range rows {
+		if r.ReviewObservedAt.Time.IsZero() {
+			continue
+		}
+		if !r.ThreadID.Valid {
+			out[r.URL] = nil
+			continue
+		}
+		out[r.URL] = append(out[r.URL], domain.PullRequestReviewThread{
+			ThreadID: r.ThreadID.String, Resolved: r.Resolved.Int64 != 0, IsBot: r.IsBot.Int64 != 0, UpdatedAt: r.UpdatedAt.Time,
+		})
+	}
+	return out, nil
+}
+
 // ListPRStateTimes maps each session owning a PR in state to when its newest
 // such PR reached it: the recorded state change, or the PR's last update for a
 // row stored before state changes were timed.

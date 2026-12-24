@@ -11107,6 +11107,18 @@ paths:
     get:
       operationId: listSessions
       parameters:
+      - description: When true, return stored output types without reading artifact
+          files or reconciling output. GET /sessions/{sessionId} returns the files
+          on demand.
+        in: query
+        name: summary
+        schema:
+          description: When true, return stored output types without reading artifact
+            files or reconciling output. GET /sessions/{sessionId} returns the files
+            on demand.
+          type:
+          - "null"
+          - boolean
       - description: Project id filter.
         in: query
         name: project
@@ -16779,6 +16791,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/APIError'
           description: Not Found
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Too Many Requests
         "500":
           content:
             application/json:
@@ -29666,6 +29684,10 @@ components:
           items:
             $ref: '#/components/schemas/SessionArtifact'
           type: array
+        artifactFilesOmitted:
+          description: True on summary rows. The artifact files were not loaded; their
+            number is unknown.
+          type: boolean
         autoInjectCI:
           type: boolean
         autoInjectReview:
@@ -37061,6 +37083,12 @@ components:
           type:
           - object
           - "null"
+        orchestrators:
+          description: Number of archived orchestrators included in total. Present
+            on summary lists.
+          type:
+          - "null"
+          - integer
         total:
           type: integer
       required:
@@ -37632,6 +37660,13 @@ components:
           - merged
           - closed
           type: string
+        unresolvedThreadCount:
+          description: Unresolved human review threads on summary rows. Absent if
+            unknown or only partially observed; zero means a complete observation
+            found none.
+          type:
+          - "null"
+          - integer
         updatedAt:
           format: date-time
           type: string

@@ -44,6 +44,8 @@ import (
 	projectsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/project"
 	sessionsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/contract"
 )
 
@@ -1337,9 +1339,113 @@ func TestSessionsAPI_ListFiltersByPRState(t *testing.T) {
 	}
 }
 
+func BenchmarkSessionListArtifacts(b *testing.B) {
+	const sessions, files, prs = 75, 42121, 316
+	dir := b.TempDir()
+	st := sqlitetest.MustOpenAt(b, dir)
+	ctx := b.Context()
+	at := time.Now().UTC()
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "board", Path: dir, RegisteredAt: at}); err != nil {
+		b.Fatal(err)
+	}
+	for i := range sessions {
+		state := domain.ActivityIdle
+		if i < 14 {
+			state = domain.ActivityActive
+		}
+		s, err := st.CreateSession(ctx, domain.SessionRecord{
+			ProjectID: "board", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeChat,
+			Activity: domain.Activity{State: state, LastActivityAt: at}, CreatedAt: at, UpdatedAt: at,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		root := sessionartifacts.Dir(dir, s.ID)
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			b.Fatal(err)
+		}
+		for n := i; n < files; n += sessions {
+			if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("report-%d.html", n)), nil, 0o600); err != nil {
+				b.Fatal(err)
+			}
+		}
+		for n := i; n < prs; n += sessions {
+			pr := domain.PullRequest{SessionID: s.ID, Number: n + 1, URL: fmt.Sprintf("https://github.com/acme/board/pull/%d", n+1), HeadSHA: "head", UpdatedAt: at, ReviewObservedAt: at}
+			threads := []domain.PullRequestReviewThread{{ThreadID: "open", UpdatedAt: at}, {ThreadID: "closed", Resolved: true, UpdatedAt: at}}
+			if err := st.WriteSCMObservation(ctx, pr, nil, nil, threads, nil, ports.ReviewWriteReplace); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if _, err := st.UpdateSessionArtifactOutput(ctx, s.ID, root, domain.SessionOutputPRAndArtifact); err != nil {
+			b.Fatal(err)
+		}
+	}
+	svc := sessionsvc.NewWithDeps(sessionsvc.Deps{Store: st, DataDir: dir})
+	router := httpd.NewRouterWithControl(config.Config{DataDir: dir}, slog.New(slog.DiscardHandler), nil,
+		httpd.APIDeps{Sessions: svc, SessionReads: st, LatestMessages: st}, httpd.ControlDeps{})
+	for _, summary := range []bool{false, true} {
+		b.Run(fmt.Sprintf("summary=%t", summary), func(b *testing.B) {
+			path := "/api/v1/sessions?summary=" + strconv.FormatBool(summary)
+			var rec *httptest.ResponseRecorder
+			for b.Loop() {
+				rec = httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+				if rec.Code != http.StatusOK {
+					b.Fatalf("session list: %d %s", rec.Code, rec.Body)
+				}
+			}
+			b.ReportMetric(float64(rec.Body.Len()), "bytes/response")
+			var list controllers.ListSessionsResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list.Sessions) != sessions {
+				b.Fatalf("sessions = %d, err = %v", len(list.Sessions), err)
+			}
+			listed, pulls := 0, 0
+			for _, s := range list.Sessions {
+				listed += len(s.ArtifactFiles)
+				pulls += len(s.PRs)
+				if s.ArtifactFilesOmitted != summary || s.OutputType != domain.SessionOutputPRAndArtifact {
+					b.Fatal("artifact output changed")
+				}
+				for _, pr := range s.PRs {
+					if summary && (pr.UnresolvedThreadCount == nil || *pr.UnresolvedThreadCount != 1) {
+						b.Fatal("summary lost unresolved thread counts")
+					}
+				}
+			}
+			if pulls != prs || (summary && listed != 0) || (!summary && listed != files) {
+				b.Fatalf("artifacts = %d, PRs = %d", listed, pulls)
+			}
+		})
+	}
+}
+
+func TestSessionsAPI_ListSummaryDefersArtifactsToDetail(t *testing.T) {
+	svc := newFakeSessionService()
+	s := svc.sessions["ao-1"]
+	s.OutputType = domain.SessionOutputArtifact
+	s.Metadata.LatestAssistantUpdate = "# Latest reply"
+	s.PRs = []domain.PRFacts{{Number: 1, UnresolvedThreadCount: intPtrForTest(0)}, {Number: 2}}
+	s.ArtifactFiles = []domain.SessionArtifactFile{{Path: "report.html", Kind: domain.SessionArtifactHTML}}
+	svc.sessions[s.ID] = s
+	srv := newSessionTestServer(t, svc)
+	for _, path := range []string{"?summary=true", "", "?summary=false", "/ao-1"} {
+		body, status, _ := doRequest(t, srv, "GET", "/api/v1/sessions"+path, "")
+		if status != http.StatusOK || !strings.Contains(string(body), `"outputType":"artifact"`) || !strings.Contains(string(body), `"latestMessage":"Latest reply"`) {
+			t.Fatalf("%s: %d %s", path, status, body)
+		}
+		summary := path == "?summary=true"
+		if summary && (!svc.lastListFilter.Summary || strings.Count(string(body), `"unresolvedThreadCount"`) != 1 || !strings.Contains(string(body), `"unresolvedThreadCount":0`)) {
+			t.Errorf("summary lost observed zero or published an unknown count: %s", body)
+		}
+		if strings.Contains(string(body), `"artifactFilesOmitted":true`) != summary || strings.Contains(string(body), `"artifactFiles":`) == summary || strings.Contains(string(body), `"rawUrl":`) == summary {
+			t.Errorf("%s: unexpected artifact projection: %s", path, body)
+		}
+	}
+}
+
 func TestSessionsAPI_ListRejectsBadPagingQuery(t *testing.T) {
 	srv := newSessionTestServer(t, newFakeSessionService())
-	for _, query := range []string{"kind=reviewer", "limit=0", "limit=201", "limit=ten", "cursor=abc", "prState=shipped"} {
+	for _, query := range []string{"kind=reviewer", "limit=0", "limit=201", "limit=ten", "cursor=abc", "prState=shipped", "summary=invalid"} {
 		body, status, _ := doRequest(t, srv, "GET", "/api/v1/sessions?"+query, "")
 		if status != http.StatusBadRequest || !strings.Contains(string(body), "INVALID_QUERY") {
 			t.Fatalf("GET sessions?%s = %d %s, want 400 INVALID_QUERY", query, status, body)

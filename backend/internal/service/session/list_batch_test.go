@@ -379,6 +379,84 @@ func TestListMatchesGetForEverySessionShape(t *testing.T) {
 	}
 }
 
+func TestSummaryThreadCountsMatchPRDetail(t *testing.T) {
+	var statements atomic.Int64
+	store, dataDir := openCountingStore(t, &statements)
+	svc := newListFixtureService(store, dataDir, nil)
+	id := addListSession(t, store, dataDir, listShape{persisted: domain.SessionOutputPR}, 1)
+	now := listFixtureTime
+	write := func(owner string, number int, observed time.Time, partial bool, threads ...domain.PullRequestReviewThread) {
+		t.Helper()
+		pr := domain.PullRequest{URL: fmt.Sprintf("https://github.com/%s/repo/pull/%d", owner, number), SessionID: id, Number: number,
+			SourceBranch: "feat", HeadSHA: "head", UpdatedAt: now, ReviewObservedAt: observed, ReviewPartial: partial}
+		if err := store.WriteSCMObservation(t.Context(), pr, nil, nil, threads, nil, ports.ReviewWriteReplace); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := domain.PullRequestReviewThread{ThreadID: "open", UpdatedAt: now}
+	closed := domain.PullRequestReviewThread{ThreadID: "closed", Resolved: true, UpdatedAt: now}
+	bot := domain.PullRequestReviewThread{ThreadID: "bot", IsBot: true, UpdatedAt: now}
+	write("a", 1, now, false, open, closed, bot)
+	write("a", 2, now, false)
+	write("a", 3, now, true, open)
+	write("a", 4, time.Time{}, false)
+	write("old", 5, now, false, open, domain.PullRequestReviewThread{ThreadID: "closed", UpdatedAt: now.Add(-time.Hour)})
+	write("new", 5, now, false, open, closed)
+	write("old", 6, now, true, open)
+	write("new", 6, now, false, open)
+	list, err := svc.List(t.Context(), ListFilter{Summary: true})
+	if err != nil || len(list) != 1 || len(list[0].PRs) != 6 {
+		t.Fatalf("summary = %+v, error %v", list, err)
+	}
+	detail, err := svc.ListPRSummaries(t.Context(), id)
+	if err != nil || len(detail) != 6 {
+		t.Fatalf("PR detail = %+v, error %v", detail, err)
+	}
+	want := map[int]*int{1: intPtrForTest(1), 2: intPtrForTest(0), 5: intPtrForTest(1)}
+	for _, pr := range detail {
+		if !reflect.DeepEqual(pr.Review.UnresolvedThreadCount, want[pr.Number]) {
+			t.Fatalf("unexpected PR detail for %d: %+v", pr.Number, pr.Review)
+		}
+	}
+	for _, pr := range list[0].PRs {
+		if !reflect.DeepEqual(pr.UnresolvedThreadCount, want[pr.Number]) {
+			t.Errorf("PR %d: summary count %v differs from detail", pr.Number, pr.UnresolvedThreadCount)
+		}
+	}
+}
+
+type noArtifactReads struct{ *sqlitestore.Store }
+
+func (noArtifactReads) ListSessionArtifactsForSessions(context.Context, []domain.SessionID) (map[domain.SessionID][]domain.SessionArtifactRecord, error) {
+	return nil, fmt.Errorf("summary read artifact rows")
+}
+
+func TestSummaryListsStoredOutputWithoutReadingOrRepairingArtifacts(t *testing.T) {
+	var statements atomic.Int64
+	store, dataDir := openCountingStore(t, &statements)
+	reconciler := &fakeOutputTypeReconciler{}
+	svc := NewWithDeps(Deps{Store: noArtifactReads{store}, DataDir: dataDir, OutputTypeReconciler: reconciler})
+	stored := map[domain.SessionID]domain.SessionOutputType{}
+	for i, shape := range append(settledShapes(), repairShapes()...) {
+		stored[addListSession(t, store, dataDir, shape, i+1)] = shape.persisted
+	}
+	list, err := svc.List(t.Context(), ListFilter{Summary: true})
+	if err != nil || len(list) != len(stored) {
+		t.Fatalf("summary returned %d sessions, error %v", len(list), err)
+	}
+	if len(reconciler.reconciled) != 0 {
+		t.Errorf("summary reconciled %v", reconciler.reconciled)
+	}
+	for _, sess := range list {
+		if sess.OutputType != stored[sess.ID] || sess.ArtifactFiles != nil {
+			t.Errorf("%s: type %q, files %v; want stored %q and no file read", sess.ID, sess.OutputType, sess.ArtifactFiles, stored[sess.ID])
+		}
+		if stored[sess.ID] == domain.SessionOutputPRAndArtifact && (len(sess.PRs) != 1 || sess.SCMStatus == "") {
+			t.Errorf("%s lost its PR facts or status", sess.ID)
+		}
+	}
+}
+
 // The number of SQL statements behind a list read does not depend on how many
 // sessions it lists. Sessions whose output type needs a one-time repair are
 // left out on purpose: each repair is its own reconcile.

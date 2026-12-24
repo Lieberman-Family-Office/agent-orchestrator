@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -322,25 +323,39 @@ func newestArtifacts(files []domain.SessionArtifactFile) []domain.SessionArtifac
 	return files
 }
 
+// ErrHistoryBusy reports that the history queue has no free slots.
+var ErrHistoryBusy = errors.New("session history is busy; retry shortly")
+
 // SessionHistory returns one page of a session's turns, newest first, with the
 // total number AO holds. It backs `ao session history`, which lets the agent
 // that took over read what the handoff note left out.
 func (s *Service) SessionHistory(ctx context.Context, id domain.SessionID, offset, limit int) ([]domain.HandoffTurn, int, error) {
+	// Keep one of the two app readers available for sends and workspace reads.
+	if !s.historyQueue.tryLock() {
+		return nil, 0, ErrHistoryBusy
+	}
+	defer s.historyQueue.unlock()
+	if err := s.historyReader.lock(ctx); err != nil {
+		return nil, 0, err
+	}
+	defer s.historyReader.unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	if _, found, err := s.sessions.GetSession(ctx, id); err != nil {
 		return nil, 0, err
 	} else if !found {
 		return nil, 0, ports.ErrSessionNotFound
 	}
-	turns, err := s.SessionTurns(ctx, id)
+	page, err := s.store.LoadSessionHistoryPage(ctx, id, offset, limit)
 	if err != nil {
 		return nil, 0, err
 	}
-	total := len(turns)
-	page := make([]domain.HandoffTurn, 0, limit)
-	for index := total - 1 - offset; index >= 0 && len(page) < limit; index-- {
-		page = append(page, turns[index])
-	}
-	return page, total, nil
+	turns := chatHandoffTurns(page.Turns, page.Messages, page.Markers)
+	turns = append(turns, page.Terminal...)
+	sort.SliceStable(turns, func(i, j int) bool { return turns[i].At.Before(turns[j].At) })
+	slices.Reverse(turns)
+	return turns, page.Total, nil
 }
 
 // handoffChangedFiles lists what the session changed in its workspace: tracked

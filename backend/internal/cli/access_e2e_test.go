@@ -499,6 +499,58 @@ func TestSendWaitRechecksATurnThatEndsWithoutAnActivityChange(t *testing.T) {
 	}
 }
 
+func TestHistoryOverloadRetriesOnlyTheRead(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		args       []string
+		want       string
+		sends      int
+	}{
+		{"wait", "SESSION_HISTORY_BUSY", []string{"session", "wait", "api-1", "api-2"}, "api-1: idle", 0},
+		{"send", "SESSION_HISTORY_BUSY", []string{"send", "--session", "api-1", "--message", "run", "--wait", "--json"}, "done", 1},
+		{"lockout", "LOCKED_OUT", []string{"session", "wait", "api-1"}, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := setConfigEnv(t)
+			t.Setenv("AO_SESSION_ID", "")
+			sends, reads := 0, 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /api/v1/sessions/api-1":
+					at := time.Unix(1800000000+int64(sends), 0).UTC()
+					_ = json.NewEncoder(w).Encode(map[string]any{"session": map[string]any{"id": "api-1", "activity": map[string]any{"state": "idle", "lastActivityAt": at}}})
+				case "GET /api/v1/sessions/api-2":
+					_, _ = io.WriteString(w, `{"session":{"id":"api-2","activity":{"state":"active"}}}`)
+				case "POST /api/v1/sessions/api-1/send":
+					sends++
+					_, _ = io.WriteString(w, `{"ok":true,"sessionId":"api-1","state":"accepted","message":""}`)
+				case "GET /api/v1/sessions/api-1/history":
+					reads++
+					if reads == 1 {
+						w.Header().Set("Retry-After", "1")
+						w.WriteHeader(http.StatusTooManyRequests)
+						_ = json.NewEncoder(w).Encode(map[string]string{"code": tc.code, "message": "busy"})
+						return
+					}
+					_, _ = io.WriteString(w, `{"total":1,"turns":[{"agentResponse":"done"}]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			writeRunFileFor(t, cfg, srv)
+			out, _, err := executeCLI(t, fakeClockDeps(), tc.args...)
+			if tc.code == "LOCKED_OUT" {
+				if err == nil || !strings.Contains(err.Error(), tc.code) || reads != 1 {
+					t.Fatalf("lockout: reads=%d err=%v", reads, err)
+				}
+			} else if err != nil || !strings.Contains(out, tc.want) || sends != tc.sends || reads != 2 {
+				t.Fatalf("sends=%d reads=%d out=%q err=%v", sends, reads, out, err)
+			}
+		})
+	}
+}
+
 func TestSendWaitIgnoresTheStateFromBeforeTheMessage(t *testing.T) {
 	cfg := setConfigEnv(t)
 	t.Setenv("AO_SESSION_ID", "")
