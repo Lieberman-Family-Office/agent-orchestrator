@@ -3493,6 +3493,80 @@ func (q *Queries) SelectAssistantMessageTextsForTurn(ctx context.Context, turnID
 	return items, nil
 }
 
+const selectAuthenticationBarrier = `-- name: SelectAuthenticationBarrier :one
+SELECT c.id, c.account_json, c.created_at, c.active_branch_id, b.provider_conversation_id,
+       CAST(COALESCE(c.current_session_id, '') AS TEXT) AS session_id,
+       CAST(COALESCE(c.current_review_id, '') AS TEXT) AS review_id,
+       CAST(COALESCE(r.controller_generation, s.controller_generation, '') AS TEXT) AS generation
+FROM conversations c
+JOIN conversation_branches b ON b.id = c.active_branch_id AND b.conversation_id = c.id
+LEFT JOIN sessions s ON s.id = c.current_session_id
+LEFT JOIN review r ON r.id = c.current_review_id
+WHERE c.id = ?
+`
+
+type SelectAuthenticationBarrierRow struct {
+	ID                     string
+	AccountJson            sql.NullString
+	CreatedAt              time.Time
+	ActiveBranchID         string
+	ProviderConversationID string
+	SessionID              string
+	ReviewID               string
+	Generation             string
+}
+
+func (q *Queries) SelectAuthenticationBarrier(ctx context.Context, id string) (SelectAuthenticationBarrierRow, error) {
+	row := q.db.QueryRowContext(ctx, selectAuthenticationBarrier, id)
+	var i SelectAuthenticationBarrierRow
+	err := row.Scan(
+		&i.ID,
+		&i.AccountJson,
+		&i.CreatedAt,
+		&i.ActiveBranchID,
+		&i.ProviderConversationID,
+		&i.SessionID,
+		&i.ReviewID,
+		&i.Generation,
+	)
+	return i, err
+}
+
+const selectAuthenticationCompletionIDs = `-- name: SelectAuthenticationCompletionIDs :many
+SELECT e.id FROM conversation_provider_events e INDEXED BY idx_conversation_provider_events_turn_completed
+WHERE e.branch_id = ?1 AND e.method = 'turn.completed' AND e.id <= ?2
+ORDER BY e.id DESC LIMIT ?3
+`
+
+type SelectAuthenticationCompletionIDsParams struct {
+	BranchID    string
+	LastEventID int64
+	PageLimit   int64
+}
+
+func (q *Queries) SelectAuthenticationCompletionIDs(ctx context.Context, arg SelectAuthenticationCompletionIDsParams) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, selectAuthenticationCompletionIDs, arg.BranchID, arg.LastEventID, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const selectAutoResumeConversationTurns = `-- name: SelectAutoResumeConversationTurns :many
 SELECT id, conversation_id, handled_by_session_id, provider_turn_id, controller_generation, state, error_message, requested_at, started_at, completed_at, diff_json, rolled_back_at, plan_json, branch_id, promotion_started_at, promoted_to_turn_id, retry_of_turn_id, handled_by_review_id, interrupt_target_provider_turn_id, interrupt_delivered, usage_limit_resets_at, usage_limit_auto_resume, usage_limit_resume_error, batched_input, provider_input_text, failure_code, batch_delivery_kind, batch_delivery_steer_id, artifacts_json, snapshot_coverage, snapshot_reason, released_after_sequence, released_rank, provider_switch_json FROM conversation_turns
 WHERE usage_limit_auto_resume = 1
@@ -6239,6 +6313,18 @@ func (q *Queries) SelectProjectConversation(ctx context.Context, projectID *doma
 	return i, err
 }
 
+const selectProjectedAuthenticationEvent = `-- name: SelectProjectedAuthenticationEvent :one
+SELECT id FROM conversation_provider_events
+WHERE id = last_insert_rowid() AND conversation_id = ? AND method = 'turn.completed'
+`
+
+func (q *Queries) SelectProjectedAuthenticationEvent(ctx context.Context, conversationID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, selectProjectedAuthenticationEvent, conversationID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
 const selectProvisioningConversationsForSession = `-- name: SelectProvisioningConversationsForSession :many
 SELECT id, latest_sequence FROM conversations
 WHERE current_session_id = ? AND scope = 'session' AND id <> ?
@@ -6780,92 +6866,73 @@ func (q *Queries) SelectTurnLeadUserMessage(ctx context.Context, arg SelectTurnL
 }
 
 const selectVerifiedAuthenticationTurn = `-- name: SelectVerifiedAuthenticationTurn :one
-WITH candidates(id) AS (
-    SELECT targeted.id FROM conversation_turns AS targeted
-    WHERE targeted.conversation_id = ?1
-      AND targeted.provider_turn_id = ?4 AND targeted.provider_turn_id <> ''
-    UNION
-    SELECT legacy.id FROM conversation_turns AS legacy
-    WHERE legacy.conversation_id = ?1 AND ?4 = ''
-)
-SELECT t.id, t.conversation_id, t.handled_by_session_id, t.provider_turn_id, t.controller_generation, t.state, t.error_message, t.requested_at, t.started_at, t.completed_at, t.diff_json, t.rolled_back_at, t.plan_json, t.branch_id, t.promotion_started_at, t.promoted_to_turn_id, t.retry_of_turn_id, t.handled_by_review_id, t.interrupt_target_provider_turn_id, t.interrupt_delivered, t.usage_limit_resets_at, t.usage_limit_auto_resume, t.usage_limit_resume_error, t.batched_input, t.provider_input_text, t.failure_code, t.batch_delivery_kind, t.batch_delivery_steer_id, t.artifacts_json, t.snapshot_coverage, t.snapshot_reason, t.released_after_sequence, t.released_rank, t.provider_switch_json FROM candidates
-CROSS JOIN conversation_turns t ON t.id = candidates.id
-JOIN conversations c ON c.id = t.conversation_id
-WHERE t.conversation_id = ?1
-  AND t.controller_generation = COALESCE(
+SELECT e.id AS event_id, t.id AS turn_id, t.provider_turn_id, t.completed_at
+FROM conversations c
+CROSS JOIN conversation_branches b ON b.id = c.active_branch_id AND b.conversation_id = c.id
+CROSS JOIN conversation_provider_events e INDEXED BY idx_conversation_provider_events_turn_completed
+    ON e.branch_id = b.id AND e.conversation_id = c.id AND e.method = 'turn.completed'
+    AND e.id >= ?1 AND e.id <= ?2
+CROSS JOIN conversation_turns t INDEXED BY idx_conversation_turns_provider
+    ON t.conversation_id = c.id AND t.provider_turn_id <> ''
+    AND t.provider_turn_id = CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.providerTurnId') END
+WHERE c.id = ?3 AND c.active_branch_id = ?4
+  AND t.branch_id = c.active_branch_id AND t.handled_by_session_id = e.session_id
+  AND t.handled_by_review_id IS c.current_review_id
+  AND t.handled_by_session_id = COALESCE(c.current_session_id, (SELECT session_id FROM review WHERE id = c.current_review_id))
+  AND t.controller_generation <> '' AND t.controller_generation = COALESCE(
     (SELECT controller_generation FROM review WHERE id = c.current_review_id),
     (SELECT controller_generation FROM sessions WHERE id = c.current_session_id))
-  AND (?2 = '' OR t.controller_generation = ?2)
-  AND t.branch_id = c.active_branch_id
-  AND t.state = 'completed' AND t.rolled_back_at IS NULL
-  AND t.provider_turn_id <> ''
-  AND t.provider_turn_id IN (
-    SELECT json_extract(e.payload_json, '$.providerTurnId') FROM conversation_provider_events e
-    JOIN conversations current ON current.id = ?1
-    JOIN conversation_branches b ON b.id = current.active_branch_id
-    WHERE e.conversation_id = current.id AND e.branch_id = current.active_branch_id
-      AND e.method = 'turn.completed'
+  AND (?5 = '' OR t.controller_generation = ?5)
+  AND (?6 = '' OR t.provider_turn_id = ?6)
+  AND t.state = 'completed' AND t.rolled_back_at IS NULL AND t.promoted_to_turn_id IS NULL
+  AND t.error_message = '' AND t.failure_code = ''
+  AND t.started_at > ?7 AND t.completed_at > ?7
+  AND e.received_at >= t.started_at
+  AND CASE WHEN json_valid(e.payload_json) THEN
+      json_type(e.payload_json, '$.providerTurnId') = 'text'
       AND json_extract(e.payload_json, '$.turnState') = 'completed'
       AND json_extract(e.payload_json, '$.error') IS NULL
+      AND COALESCE(json_extract(e.payload_json, '$.imported'), 0) = 0
+      AND COALESCE(json_type(e.payload_json, '$.providerConversationId'), 'null') IN ('text', 'null')
       AND COALESCE(json_extract(e.payload_json, '$.providerConversationId'), '') IN ('', b.provider_conversation_id)
-  )
-  AND t.started_at > ?3
-  AND t.completed_at > ?3
-ORDER BY t.completed_at DESC LIMIT 1
+  END
+ORDER BY e.id DESC LIMIT 1
 `
 
 type SelectVerifiedAuthenticationTurnParams struct {
+	FirstEventID   int64
+	LastEventID    int64
 	ConversationID string
+	BranchID       string
 	Generation     interface{}
+	ProviderTurnID interface{}
 	AfterAt        sql.NullTime
-	ProviderTurnID string
 }
 
-// A completed turn proves usable authentication only for the current controller
-// and active provider branch, after the last rejection/account change.
-func (q *Queries) SelectVerifiedAuthenticationTurn(ctx context.Context, arg SelectVerifiedAuthenticationTurnParams) (ConversationTurn, error) {
+type SelectVerifiedAuthenticationTurnRow struct {
+	EventID        int64
+	TurnID         string
+	ProviderTurnID string
+	CompletedAt    sql.NullTime
+}
+
+// The projection supplies one exact archive ID; legacy readers supply one page of IDs.
+func (q *Queries) SelectVerifiedAuthenticationTurn(ctx context.Context, arg SelectVerifiedAuthenticationTurnParams) (SelectVerifiedAuthenticationTurnRow, error) {
 	row := q.db.QueryRowContext(ctx, selectVerifiedAuthenticationTurn,
+		arg.FirstEventID,
+		arg.LastEventID,
 		arg.ConversationID,
+		arg.BranchID,
 		arg.Generation,
-		arg.AfterAt,
 		arg.ProviderTurnID,
+		arg.AfterAt,
 	)
-	var i ConversationTurn
+	var i SelectVerifiedAuthenticationTurnRow
 	err := row.Scan(
-		&i.ID,
-		&i.ConversationID,
-		&i.HandledBySessionID,
+		&i.EventID,
+		&i.TurnID,
 		&i.ProviderTurnID,
-		&i.ControllerGeneration,
-		&i.State,
-		&i.ErrorMessage,
-		&i.RequestedAt,
-		&i.StartedAt,
 		&i.CompletedAt,
-		&i.DiffJson,
-		&i.RolledBackAt,
-		&i.PlanJson,
-		&i.BranchID,
-		&i.PromotionStartedAt,
-		&i.PromotedToTurnID,
-		&i.RetryOfTurnID,
-		&i.HandledByReviewID,
-		&i.InterruptTargetProviderTurnID,
-		&i.InterruptDelivered,
-		&i.UsageLimitResetsAt,
-		&i.UsageLimitAutoResume,
-		&i.UsageLimitResumeError,
-		&i.BatchedInput,
-		&i.ProviderInputText,
-		&i.FailureCode,
-		&i.BatchDeliveryKind,
-		&i.BatchDeliverySteerID,
-		&i.ArtifactsJson,
-		&i.SnapshotCoverage,
-		&i.SnapshotReason,
-		&i.ReleasedAfterSequence,
-		&i.ReleasedRank,
-		&i.ProviderSwitchJson,
 	)
 	return i, err
 }

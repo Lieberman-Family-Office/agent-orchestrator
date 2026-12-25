@@ -85,6 +85,7 @@ type Store interface {
 	ConversationTurns(ctx context.Context, conversationID string) ([]domain.ConversationTurn, error)
 	LiveConversationTurns(ctx context.Context, conversationID string) ([]domain.ConversationTurn, error)
 	ClaimLiveChat(ctx context.Context, claim ports.LiveChatClaim, now time.Time) error
+	HasCommittedPromptResult(ctx context.Context, conversationID, branchID, eventID string) (bool, error)
 	ConversationReplayActivities(ctx context.Context, conversationID string, turnIDs, providerItemIDs []string) ([]domain.ConversationActivity, error)
 	ConversationActivities(ctx context.Context, conversationID string) ([]domain.ConversationActivity, error)
 	AppendRetryUserMessage(ctx context.Context, conversationID string, session domain.SessionID, generation string, msg domain.ConversationMessage, turnID, retryOfTurnID string, now time.Time) (bool, error)
@@ -303,6 +304,7 @@ type Controller struct {
 	onChatDelta      func(domain.ChatDeltaEvent)
 	onUrgentWrite    func()
 	pendingLiveDelta *domain.ChatDeltaEvent
+	reconnectAt      time.Time
 	bgCtx            context.Context
 	bgCancel         context.CancelFunc
 	bgClosed         bool
@@ -4712,9 +4714,21 @@ func (c *Controller) projectUnit(
 		projected, primaryTurn, err = project()
 	}
 	if err == nil && projected {
+		if !c.reconnectAt.IsZero() && event.ProviderTurnID != "" {
+			c.log.Info("first committed turn event after reconnect", "session", c.sessionID, "elapsed", time.Since(c.reconnectAt))
+			c.reconnectAt = time.Time{}
+		}
 		c.emitPendingLiveDelta()
 	} else {
 		c.pendingLiveDelta = nil
+	}
+	if err == nil && !projected && persistent && event.Kind == ports.ChatEventTurnCompleted && event.ProviderEventID != "" {
+		// A rejected stale generation and an already committed replay both report projected=false.
+		var committed bool
+		committed, err = c.store.HasCommittedPromptResult(ctx, c.conversation.ID, c.conversation.ActiveBranchID, event.ProviderEventID)
+		if err == nil && !committed {
+			err = ports.ErrChatRecoveryInconclusive
+		}
 	}
 	for _, committed := range unit {
 		if err == nil && persistent && committed.ProviderEventID != "" {
@@ -4868,6 +4882,9 @@ func (c *Controller) archive(ctx context.Context, event ports.ChatEvent, project
 		if event.Kind == ports.ChatEventRateLimits {
 			record["rateLimits"] = nil
 		}
+	}
+	if event.Kind == ports.ChatEventTurnCompleted && ctx.Value(nativeHistoryImportKey{}) == true {
+		record["imported"] = true
 	}
 	record["diff"] = event.Diff
 	dropEmptyArchiveFields(record)

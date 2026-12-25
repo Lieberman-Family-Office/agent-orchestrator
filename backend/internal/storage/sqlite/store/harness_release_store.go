@@ -102,6 +102,10 @@ func claimLiveGeneration(ctx context.Context, q *gen.Queries, id domain.SessionI
 
 // ClaimLiveChat validates the prepared attachment and settles only unresolved dispatches in the same transaction as the claim.
 func (s *Store) ClaimLiveChat(ctx context.Context, claim ports.LiveChatClaim, now time.Time) error {
+	ctx, err := s.prepareConversationAuthentication(ctx, claim.Branch.ConversationID)
+	if err != nil {
+		return err
+	}
 	started := time.Now()
 	if err := s.writeMu.LockContext(ctx); err != nil {
 		return errors.Errorf("wait for reconnect writer: %w", err)
@@ -117,6 +121,9 @@ func (s *Store) ClaimLiveChat(ctx context.Context, claim ports.LiveChatClaim, no
 		txCtx := projectionContext(ctx, q, db)
 		if err := s.checkLiveClaim(txCtx, q, claim); err != nil {
 			return err
+		}
+		if _, err := s.ReconcileConversationAuthentication(txCtx, claim.Branch.ConversationID, "", "", now); err != nil {
+			return errors.Errorf("verify authentication before claim: %w", err)
 		}
 		for _, id := range claim.UnboundTurnIDs {
 			if err := s.SettleUnboundRunningTurn(txCtx, claim.Branch.ConversationID, claim.SessionID, id, now); err != nil {
@@ -148,8 +155,9 @@ func (s *Store) checkLiveClaim(ctx context.Context, q *gen.Queries, claim ports.
 	if err != nil {
 		return err
 	}
-	if conv.ActiveBranchID != claim.Branch.ID || claim.Generation == "" || !reflect.DeepEqual(conversationToDomain(conv).Account, claim.Account) {
-		return errors.New("conversation branch or account changed during reconnect")
+	if conv.ActiveBranchID != claim.Branch.ID || claim.Generation == "" || !reflect.DeepEqual(conversationToDomain(conv).Account, claim.Account) ||
+		(claim.Expected.ProviderConversationID != "" && claim.Expected.ProviderConversationID != claim.ProviderID) {
+		return errors.New("conversation branch, account or provider changed during reconnect")
 	}
 	branch, err := q.SelectConversationBranch(ctx, gen.SelectConversationBranchParams{ConversationID: id, BranchID: claim.Branch.ID})
 	if err != nil {
@@ -169,9 +177,7 @@ func (s *Store) checkLiveClaim(ctx context.Context, q *gen.Queries, claim ports.
 		return errors.New("running turns changed during reconnect")
 	}
 	if claim.PendingResult != "" {
-		committed, err := q.HasCommittedPromptResult(ctx, gen.HasCommittedPromptResultParams{
-			ConversationID: id, BranchID: claim.Branch.ID, ProviderEventID: claim.PendingResult,
-		})
+		committed, err := s.HasCommittedPromptResult(ctx, id, claim.Branch.ID, claim.PendingResult)
 		if err != nil {
 			return err
 		}
@@ -180,6 +186,13 @@ func (s *Store) checkLiveClaim(ctx context.Context, q *gen.Queries, claim ports.
 		}
 	}
 	return nil
+}
+
+// HasCommittedPromptResult checks a terminal receipt against the branch that would acknowledge it.
+func (s *Store) HasCommittedPromptResult(ctx context.Context, conversationID, branchID, eventID string) (bool, error) {
+	return s.conversationReader(ctx).HasCommittedPromptResult(ctx, gen.HasCommittedPromptResultParams{
+		ConversationID: conversationID, BranchID: branchID, ProviderEventID: eventID,
+	})
 }
 
 func checkLiveOwner(ctx context.Context, q *gen.Queries, conv gen.Conversation, claim ports.LiveChatClaim) error {

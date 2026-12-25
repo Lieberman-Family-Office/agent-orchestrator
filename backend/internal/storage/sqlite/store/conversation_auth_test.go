@@ -2,17 +2,19 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
 func TestPersistedAuthenticationDemandReconcilesOnlyVerifiedCurrentSuccess(t *testing.T) {
-	for _, scenario := range []string{"current", "old-generation", "started-before-failure", "child-thread", "missing-authoritative-completion", "newer-failure", "account-change"} {
+	for _, scenario := range []string{"current", "old-generation", "started-before-failure", "child-thread", "missing-authoritative-completion", "newer-failure", "account-change", "turn-error", "archived-before-start", "rolled-back"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			dir := t.TempDir()
@@ -57,11 +59,22 @@ func TestPersistedAuthenticationDemandReconcilesOnlyVerifiedCurrentSuccess(t *te
 				}
 			} else {
 				payload := fmt.Sprintf(`{"providerTurnId":"provider-turn","providerConversationId":%q,"turnState":"completed"}`, nativeID)
-				if _, err := s.ProjectProviderEvent(ctx, conversation.ID, session.ID, "gen-1", "completion", "turn.completed", payload, completedAt, func(txCtx context.Context) error {
-					return s.SettleTurn(txCtx, conversation.ID, "provider-turn", domain.TurnStateCompleted, "", completedAt)
+				archivedAt, turnError := completedAt, ""
+				if scenario == "archived-before-start" {
+					archivedAt = histClock
+				}
+				if scenario == "turn-error" {
+					turnError = "login refused"
+				}
+				if _, err := s.ProjectProviderEvent(ctx, conversation.ID, session.ID, "gen-1", "completion", "turn.completed", payload, archivedAt, func(txCtx context.Context) error {
+					return s.SettleTurn(txCtx, conversation.ID, "provider-turn", domain.TurnStateCompleted, turnError, completedAt)
 				}); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if scenario == "rolled-back" {
+				_, err := s.RollbackTurns(ctx, conversation.ID, "turn", completedAt.Add(time.Second))
+				mustNoError(t, err)
 			}
 			if scenario == "old-generation" {
 				if err := s.ClaimChatControllerGeneration(ctx, session.ID, "gen-2"); err != nil {
@@ -112,6 +125,126 @@ func TestPersistedAuthenticationDemandReconcilesOnlyVerifiedCurrentSuccess(t *te
 				}
 			}
 		})
+	}
+}
+
+func TestLegacyAuthenticationDoesNotInferLoginWithoutDemand(t *testing.T) {
+	s, session, conversation := conversationFixture(t)
+	ctx := t.Context()
+	start := histClock.Add(time.Second)
+	completed := start.Add(time.Second)
+	mustNoError(t, s.AdoptProviderTurn(ctx, conversation, session, "gen-1", "turn", "provider-turn", start))
+	_, err := s.ProjectProviderEvent(ctx, conversation, session, "gen-1", "completion", "turn.completed", `{"providerTurnId":"provider-turn","turnState":"completed"}`, completed, func(txCtx context.Context) error {
+		return s.SettleTurn(txCtx, conversation, "provider-turn", domain.TurnStateCompleted, "", completed)
+	})
+	mustNoError(t, err)
+	for _, state := range []string{"unknown", "authenticated"} {
+		account := domain.ConversationAccount{AuthenticationState: state}
+		if state == "authenticated" {
+			account.AuthVerifiedAt = &histClock
+		}
+		mustNoError(t, s.RecordAccount(ctx, conversation, account, completed))
+		got, err := s.ReconcileConversationAuthentication(ctx, conversation, "", "", completed)
+		mustNoError(t, err)
+		if got.AuthenticationState != state || (state == "unknown" && got.AuthVerifiedAt != nil) ||
+			(state == "authenticated" && (got.AuthVerifiedAt == nil || !got.AuthVerifiedAt.Equal(histClock))) {
+			t.Fatalf("legacy repair rewrote %s account: %+v", state, got)
+		}
+	}
+}
+
+func TestAuthenticationUsesOnlyTheProjectingCompletion(t *testing.T) {
+	const success = `{"providerTurnId":"provider-turn","turnState":"completed"}`
+	const failed = `{"providerTurnId":"provider-turn","turnState":"completed","error":""}`
+	for _, tc := range []struct {
+		name, outer, nested string
+		clears              bool
+	}{
+		{"nested success cannot replace an error", failed, success, false},
+		{"nested error cannot hide success", success, failed, true},
+		{"imported success", `{"providerTurnId":"provider-turn","turnState":"completed","imported":true}`, failed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, session, conversation := conversationFixture(t)
+			ctx := t.Context()
+			failure := histClock.Add(time.Second)
+			start := failure.Add(time.Second)
+			completed := start.Add(time.Second)
+			mustNoError(t, s.RecordAccount(ctx, conversation, domain.ConversationAccount{ReauthRequiredAt: &failure, AuthFailureID: "failure"}, failure))
+			mustNoError(t, s.AdoptProviderTurn(ctx, conversation, session, "gen-1", "turn", "provider-turn", start))
+			_, err := s.ProjectProviderEvent(ctx, conversation, session, "gen-1", "", "turn.completed", tc.outer, completed, func(txCtx context.Context) error {
+				if err := s.SettleTurn(txCtx, conversation, "provider-turn", domain.TurnStateCompleted, "", completed); err != nil {
+					return err
+				}
+				if _, err := s.ProjectProviderEvent(txCtx, conversation, session, "gen-1", "", "turn.completed", tc.nested, completed, func(context.Context) error { return nil }); err != nil {
+					return err
+				}
+				_, err := s.ReconcileConversationAuthentication(txCtx, conversation, "gen-1", "provider-turn", completed)
+				return err
+			})
+			mustNoError(t, err)
+			got, err := s.ConversationAccount(ctx, conversation)
+			mustNoError(t, err)
+			if (got.ReauthRequiredAt == nil) != tc.clears || got.AuthFailureID != "failure" {
+				t.Fatalf("projected account: %+v", got)
+			}
+		})
+	}
+}
+
+func TestLiveClaimRepairsLegacyAuthenticationAtomicallyAcrossPages(t *testing.T) {
+	s, session, conversation, path := guardedConversationFixture(t)
+	ctx := t.Context()
+	failure := histClock.Add(time.Second)
+	start := failure.Add(time.Second)
+	completed := start.Add(time.Second)
+	mustNoError(t, s.RecordAccount(ctx, conversation, domain.ConversationAccount{ReauthRequiredAt: &failure, AuthFailureID: "failure"}, failure))
+	mustNoError(t, s.AdoptProviderTurn(ctx, conversation, session, "gen-1", "turn", "provider-turn", start))
+	_, err := s.ProjectProviderEvent(ctx, conversation, session, "gen-1", "completion", "turn.completed", `{"providerTurnId":"provider-turn","turnState":"completed"}`, completed, func(txCtx context.Context) error {
+		if err := s.SettleTurn(txCtx, conversation, "provider-turn", domain.TurnStateCompleted, "", completed); err != nil {
+			return err
+		}
+		for i := range 130 {
+			payload := `{"providerTurnId":"unrelated","turnState":"completed"}`
+			if i == 129 {
+				payload = `{`
+			}
+			if _, err := s.ProjectProviderEvent(txCtx, conversation, session, "gen-1", "", "turn.completed", payload, completed, func(context.Context) error { return nil }); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	mustNoError(t, err)
+	rec, _, err := s.GetSession(ctx, session)
+	mustNoError(t, err)
+	head, err := s.ConversationForSession(ctx, session)
+	mustNoError(t, err)
+	branch, err := s.ConversationBranch(ctx, conversation, head.ActiveBranchID)
+	mustNoError(t, err)
+	claim := ports.LiveChatClaim{Owner: domain.SessionConversationOwner(session), SessionID: session,
+		Expected: rec.ControllerOwner(), Branch: branch, Generation: "next", Account: head.Account}
+	db, err := sql.Open("sqlite", "file:"+path)
+	mustNoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER block_claim BEFORE UPDATE OF controller_generation ON sessions
+		BEGIN SELECT RAISE(ABORT, 'injected generation failure'); END`)
+	mustNoError(t, err)
+	if err := s.ClaimLiveChat(ctx, claim, completed.Add(time.Minute)); err == nil {
+		t.Fatal("generation failure did not abort claim")
+	}
+	before, err := s.ConversationAccount(ctx, conversation)
+	mustNoError(t, err)
+	if before.ReauthRequiredAt == nil || before.AuthFailureID != "failure" {
+		t.Fatalf("failed claim leaked recovery: %+v", before)
+	}
+	_, err = db.ExecContext(ctx, "DROP TRIGGER block_claim")
+	mustNoError(t, err)
+	mustNoError(t, s.ClaimLiveChat(ctx, claim, completed.Add(time.Minute)))
+	got, err := s.ConversationAccount(ctx, conversation)
+	mustNoError(t, err)
+	if got.ReauthRequiredAt != nil || got.AuthVerifiedAt == nil || !got.AuthVerifiedAt.Equal(completed) || got.AuthFailureID != "failure" {
+		t.Fatalf("legacy account: %+v", got)
 	}
 }
 

@@ -514,18 +514,16 @@ type reviewerConversationStore interface {
 
 func (s *Service) adoptLiveChat(ctx context.Context, conv ports.ChatConversation, claim ports.LiveChatClaim) (string, error) {
 	started := time.Now()
-	phase := "admission"
 	if err := s.reconnectReader.lock(ctx); err != nil {
-		return "", err
+		return "", errors.Errorf("wait for reconnect admission: %w", err)
 	}
 	defer s.reconnectReader.unlock()
 	admitted := time.Now()
+	phase := "turn ownership"
+	var read time.Duration
 	defer func() {
-		if phase != "claimed" || time.Since(started) >= time.Second {
-			s.log.Warn("chat reconnect", "session", claim.SessionID, "phase", phase, "wait", admitted.Sub(started), "elapsed", time.Since(started), "running", len(claim.Running))
-		}
+		s.log.Info("chat reconnect", "session", claim.SessionID, "phase", phase, "wait", admitted.Sub(started), "ownership_read", read, "elapsed", time.Since(started), "running", len(claim.Running))
 	}()
-	phase = "turn ownership"
 	id := claim.Branch.ConversationID
 	turns, err := s.store.LiveConversationTurns(ctx, id)
 	if err != nil {
@@ -536,6 +534,8 @@ func (s *Service) adoptLiveChat(ctx context.Context, conv ports.ChatConversation
 	if err != nil {
 		return "", err
 	}
+	read = time.Since(admitted)
+	phase = "host correlation"
 	providerTurnID := liveProviderTurnID(rows.Turns)
 	if validator, ok := conv.(ports.ChatLiveReconnectValidator); ok {
 		claim.PendingResult, err = validator.ValidateLiveReconnect(providerTurnID)
@@ -547,11 +547,6 @@ func (s *Service) adoptLiveChat(ctx context.Context, conv ports.ChatConversation
 		if turn.ProviderTurnID == "" && turn.HandledBySessionID == claim.SessionID && turn.HandledByReviewID == reviewOwnerID(claim.Owner) {
 			claim.UnboundTurnIDs = append(claim.UnboundTurnIDs, turn.ID)
 		}
-	}
-	phase = "authentication"
-	claim.Account, err = s.store.ReconcileConversationAuthentication(ctx, id, "", "", s.now())
-	if err != nil {
-		return "", errors.Errorf("reconcile conversation authentication: %w", err)
 	}
 	phase = "claim"
 	if err := s.store.ClaimLiveChat(ctx, claim, s.now()); err != nil {
@@ -1340,6 +1335,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		// the source's turns come before it.
 		unanswered := s.branchUnanswered(ctx, cfg.SessionID, conversation.ID, activeBranch)
 		freshIfMissing = freshIfMissing || unanswered
+		hostStart := time.Now()
 		conv, err = resume(ctx, ports.ChatResumeConfig{
 			AllowResumeWithoutReplay: cfg.HistoryMode == ports.ChatHistoryImport && cfg.ProviderHandoff == nil && cfg.ProviderSwitch == nil && !cfg.ForkFirstStart && !freshIfMissing && conversation.LatestSequence > 0,
 			SessionID:                hostID,
@@ -1363,6 +1359,9 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 			PromptSuggestions:        nativeSuggestions,
 			RequireHistory:           cfg.HistoryMode == ports.ChatHistoryRequired,
 		})
+		if cfg.ReconnectOnly || conversationReconnectedLive(conv) {
+			s.log.Debug("chat host attachment", "session", cfg.SessionID, "elapsed", time.Since(hostStart), "failed", err != nil)
+		}
 	} else {
 		conv, err = driver.Start(ctx, ports.ChatStartConfig{
 			ProviderIDsScoped:     providerBoundaryID != "" || activeBranch.ProviderIDsScoped,
@@ -1499,7 +1498,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		}
 		liveTurnID, err = s.adoptLiveChat(ctx, conv, ports.LiveChatClaim{
 			Owner: owner, SessionID: cfg.SessionID, Expected: expected, Branch: activeBranch,
-			ProviderID: conv.ProviderConversationID(), Generation: generation,
+			Account: conversation.Account, ProviderID: conv.ProviderConversationID(), Generation: generation,
 		})
 		if err != nil {
 			return nil, errors.Join(errors.Errorf("%w: adopt live chat: %w", ports.ErrChatRecoveryInconclusive, err), cleanupUnpublishedConversation(conv, false))
@@ -1584,6 +1583,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	controller.queuedDeliveryCheck = &s.queuedDeliveryCheck
 	var commitProviderHistory func(context.Context) error
 	if liveTurnID != "" {
+		controller.reconnectAt = time.Now()
 		controller.pendingTurnID = liveTurnID
 		controller.ackedTurnID = liveTurnID
 		controller.state = ports.ChatControllerBusy

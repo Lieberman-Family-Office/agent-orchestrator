@@ -2913,41 +2913,59 @@ WHERE conversation_id = ?
   AND client_message_id = ?
   AND state = 'reserved';
 
--- A completed turn proves usable authentication only for the current controller
--- and active provider branch, after the last rejection/account change.
+-- name: SelectProjectedAuthenticationEvent :one
+SELECT id FROM conversation_provider_events
+WHERE id = last_insert_rowid() AND conversation_id = ? AND method = 'turn.completed';
+
+-- name: SelectAuthenticationBarrier :one
+SELECT c.id, c.account_json, c.created_at, c.active_branch_id, b.provider_conversation_id,
+       CAST(COALESCE(c.current_session_id, '') AS TEXT) AS session_id,
+       CAST(COALESCE(c.current_review_id, '') AS TEXT) AS review_id,
+       CAST(COALESCE(r.controller_generation, s.controller_generation, '') AS TEXT) AS generation
+FROM conversations c
+JOIN conversation_branches b ON b.id = c.active_branch_id AND b.conversation_id = c.id
+LEFT JOIN sessions s ON s.id = c.current_session_id
+LEFT JOIN review r ON r.id = c.current_review_id
+WHERE c.id = ?;
+
+-- name: SelectAuthenticationCompletionIDs :many
+SELECT e.id FROM conversation_provider_events e INDEXED BY idx_conversation_provider_events_turn_completed
+WHERE e.branch_id = sqlc.arg(branch_id) AND e.method = 'turn.completed' AND e.id <= sqlc.arg(last_event_id)
+ORDER BY e.id DESC LIMIT sqlc.arg(page_limit);
+
+-- The projection supplies one exact archive ID; legacy readers supply one page of IDs.
 -- name: SelectVerifiedAuthenticationTurn :one
-WITH candidates(id) AS (
-    SELECT targeted.id FROM conversation_turns AS targeted
-    WHERE targeted.conversation_id = sqlc.arg(conversation_id)
-      AND targeted.provider_turn_id = sqlc.arg(provider_turn_id) AND targeted.provider_turn_id <> ''
-    UNION
-    SELECT legacy.id FROM conversation_turns AS legacy
-    WHERE legacy.conversation_id = sqlc.arg(conversation_id) AND sqlc.arg(provider_turn_id) = ''
-)
-SELECT t.* FROM candidates
-CROSS JOIN conversation_turns t ON t.id = candidates.id
-JOIN conversations c ON c.id = t.conversation_id
-WHERE t.conversation_id = sqlc.arg(conversation_id)
-  AND t.controller_generation = COALESCE(
+SELECT e.id AS event_id, t.id AS turn_id, t.provider_turn_id, t.completed_at
+FROM conversations c
+CROSS JOIN conversation_branches b ON b.id = c.active_branch_id AND b.conversation_id = c.id
+CROSS JOIN conversation_provider_events e INDEXED BY idx_conversation_provider_events_turn_completed
+    ON e.branch_id = b.id AND e.conversation_id = c.id AND e.method = 'turn.completed'
+    AND e.id >= sqlc.arg(first_event_id) AND e.id <= sqlc.arg(last_event_id)
+CROSS JOIN conversation_turns t INDEXED BY idx_conversation_turns_provider
+    ON t.conversation_id = c.id AND t.provider_turn_id <> ''
+    AND t.provider_turn_id = CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.providerTurnId') END
+WHERE c.id = sqlc.arg(conversation_id) AND c.active_branch_id = sqlc.arg(branch_id)
+  AND t.branch_id = c.active_branch_id AND t.handled_by_session_id = e.session_id
+  AND t.handled_by_review_id IS c.current_review_id
+  AND t.handled_by_session_id = COALESCE(c.current_session_id, (SELECT session_id FROM review WHERE id = c.current_review_id))
+  AND t.controller_generation <> '' AND t.controller_generation = COALESCE(
     (SELECT controller_generation FROM review WHERE id = c.current_review_id),
     (SELECT controller_generation FROM sessions WHERE id = c.current_session_id))
   AND (sqlc.arg(generation) = '' OR t.controller_generation = sqlc.arg(generation))
-  AND t.branch_id = c.active_branch_id
-  AND t.state = 'completed' AND t.rolled_back_at IS NULL
-  AND t.provider_turn_id <> ''
-  AND t.provider_turn_id IN (
-    SELECT json_extract(e.payload_json, '$.providerTurnId') FROM conversation_provider_events e
-    JOIN conversations current ON current.id = sqlc.arg(conversation_id)
-    JOIN conversation_branches b ON b.id = current.active_branch_id
-    WHERE e.conversation_id = current.id AND e.branch_id = current.active_branch_id
-      AND e.method = 'turn.completed'
+  AND (sqlc.arg(provider_turn_id) = '' OR t.provider_turn_id = sqlc.arg(provider_turn_id))
+  AND t.state = 'completed' AND t.rolled_back_at IS NULL AND t.promoted_to_turn_id IS NULL
+  AND t.error_message = '' AND t.failure_code = ''
+  AND t.started_at > sqlc.arg(after_at) AND t.completed_at > sqlc.arg(after_at)
+  AND e.received_at >= t.started_at
+  AND CASE WHEN json_valid(e.payload_json) THEN
+      json_type(e.payload_json, '$.providerTurnId') = 'text'
       AND json_extract(e.payload_json, '$.turnState') = 'completed'
       AND json_extract(e.payload_json, '$.error') IS NULL
+      AND COALESCE(json_extract(e.payload_json, '$.imported'), 0) = 0
+      AND COALESCE(json_type(e.payload_json, '$.providerConversationId'), 'null') IN ('text', 'null')
       AND COALESCE(json_extract(e.payload_json, '$.providerConversationId'), '') IN ('', b.provider_conversation_id)
-  )
-  AND t.started_at > sqlc.arg(after_at)
-  AND t.completed_at > sqlc.arg(after_at)
-ORDER BY t.completed_at DESC LIMIT 1;
+  END
+ORDER BY e.id DESC LIMIT 1;
 
 -- Session conversations still waiting for the user to sign in again, with the
 -- harness each session runs, so a confirmed login can be matched to them.

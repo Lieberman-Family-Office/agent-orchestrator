@@ -16,8 +16,6 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
-// Reconciliation holds the writer lock at startup and after completed turns.
-// Read only completion evidence, once per query rather than once per candidate.
 func TestSelectVerifiedAuthenticationTurnUsesTurnCompletedIndex(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
@@ -32,7 +30,8 @@ func TestSelectVerifiedAuthenticationTurnUsesTurnCompletedIndex(t *testing.T) {
 	// production sends, not a hand copy of the query.
 	capture := &queryCapture{DBTX: raw}
 	_, err = gen.New(capture).SelectVerifiedAuthenticationTurn(ctx, gen.SelectVerifiedAuthenticationTurnParams{
-		ConversationID: "conv", Generation: "", ProviderTurnID: "",
+		ConversationID: "conv", BranchID: "branch", Generation: "generation", ProviderTurnID: "",
+		FirstEventID: 100, LastEventID: 163,
 		AfterAt: sql.NullTime{Time: time.Unix(1700000000, 0).UTC(), Valid: true},
 	})
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -46,11 +45,12 @@ func TestSelectVerifiedAuthenticationTurnUsesTurnCompletedIndex(t *testing.T) {
 	parents := map[int]int{}
 	details := map[int]string{}
 	archiveID := 0
-	const want = "SEARCH e USING INDEX idx_conversation_provider_events_turn_completed (branch_id=?)"
+	const want = "SEARCH e USING INDEX idx_conversation_provider_events_turn_completed (branch_id=? AND id>? AND id<?)"
 	for rows.Next() {
 		var id, parent, unused int
 		var detail string
 		mustNoError(t, rows.Scan(&id, &parent, &unused, &detail))
+		detail = strings.ReplaceAll(detail, "rowid", "id")
 		plan = append(plan, detail)
 		parents[id], details[id] = parent, detail
 		if detail == want {
@@ -61,8 +61,9 @@ func TestSelectVerifiedAuthenticationTurnUsesTurnCompletedIndex(t *testing.T) {
 	if !slices.Contains(plan, want) {
 		t.Fatalf("alias e does not search the turn.completed index; want %q in plan:\n%s", want, strings.Join(plan, "\n"))
 	}
-	// The partial index alone still reparses every completion for each candidate
-	// turn during startup. Archive evidence must be read once per reconciliation.
+	if !strings.Contains(strings.Join(plan, "\n"), "idx_conversation_turns_provider (conversation_id=? AND provider_turn_id=?)") {
+		t.Fatalf("authentication does not seek the archived provider turn:\n%s", strings.Join(plan, "\n"))
+	}
 	for id := archiveID; id != 0; id = parents[id] {
 		if strings.Contains(details[id], "CORRELATED") {
 			t.Fatalf("authentication archive scan is correlated with candidate turns:\n%s", strings.Join(plan, "\n"))
@@ -227,11 +228,6 @@ func (r *planRecorder) explain(ctx context.Context, query string, args []any) []
 	return details
 }
 
-// Break caught: SelectVerifiedAuthenticationTurn runs inside the projection
-// transaction of every completed turn, and its EXISTS found the turn.completed
-// event by walking every archive row of the branch through
-// idx_conversation_provider_events_branch and reading each row to test method.
-// On a long conversation that scan held the single writer for seconds.
 func TestVerifiedAuthenticationTurnLookupSearchesOnlyTurnCompletedArchiveRows(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
@@ -271,11 +267,16 @@ func TestVerifiedAuthenticationTurnLookupSearchesOnlyTurnCompletedArchiveRows(t 
 		t.Fatalf("open raw sqlite: %v", err)
 	}
 	t.Cleanup(func() { _ = raw.Close() })
+	var eventID int64
+	mustNoError(t, raw.QueryRowContext(ctx, "SELECT id FROM conversation_provider_events WHERE provider_event_id = 'completion'").Scan(&eventID))
 	recorder := &planRecorder{DBTX: raw, t: t}
 	turn, err := gen.New(recorder).SelectVerifiedAuthenticationTurn(ctx, gen.SelectVerifiedAuthenticationTurnParams{
 		ConversationID: conversation.ID,
+		BranchID:       conversation.ActiveBranchID,
 		Generation:     "gen-1",
 		ProviderTurnID: "provider-turn",
+		FirstEventID:   eventID,
+		LastEventID:    eventID,
 		AfterAt:        sql.NullTime{Time: histClock, Valid: true},
 	})
 	if err != nil {
@@ -285,9 +286,9 @@ func TestVerifiedAuthenticationTurnLookupSearchesOnlyTurnCompletedArchiveRows(t 
 		t.Fatalf("verified turn = %+v, want provider-turn", turn)
 	}
 
-	plan := strings.Join(recorder.plans, "\n")
-	if !strings.Contains(plan, "USING INDEX idx_conversation_provider_events_turn_completed (branch_id=?)") {
-		t.Errorf("archive lookup does not search the turn.completed index:\n%s", plan)
+	plan := strings.ReplaceAll(strings.Join(recorder.plans, "\n"), "rowid", "id")
+	if !strings.Contains(plan, "USING INDEX idx_conversation_provider_events_turn_completed (branch_id=? AND id>? AND id<?)") {
+		t.Errorf("archive lookup is not bounded to the projecting completion:\n%s", plan)
 	}
 	if strings.Contains(plan, "idx_conversation_provider_events_branch") || strings.Contains(plan, "SCAN e") {
 		t.Errorf("archive lookup walks the branch's whole provider-event archive:\n%s", plan)

@@ -2741,80 +2741,6 @@ func (s *Store) ConversationAccount(ctx context.Context, conversationID string) 
 	return conversationToDomain(row).Account, nil
 }
 
-// ReconcileConversationAuthentication clears a demand only from durable provider
-// success in the owning generation and active branch. Empty providerTurnID permits
-// bounded legacy reconciliation on reconnect/read, never a liveness inference.
-// The writer transaction makes evidence selection and demand clearing atomic with
-// newer failures, generation claims, and branch/account changes.
-func (s *Store) ReconcileConversationAuthentication(ctx context.Context, conversationID, generation, providerTurnID string, now time.Time) (*domain.ConversationAccount, error) {
-	if _, ok := ctx.Value(conversationProjectionTxKey{}).(*gen.Queries); !ok {
-		if account, verifiedAt, err := authenticationEvidence(ctx, s.qr, conversationID, generation, providerTurnID); err != nil || verifiedAt == nil {
-			return account, err
-		}
-		s.writeMu.Lock()
-		defer s.writeMu.Unlock()
-		tx, err := s.writeDB.BeginTx(ctx, nil)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = tx.Rollback() }()
-		account, err := s.ReconcileConversationAuthentication(projectionContext(ctx, s.txQueries(tx), utcTimes{tx}), conversationID, generation, providerTurnID, now)
-		if err != nil {
-			return nil, err
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return account, nil
-	}
-	account, verifiedAt, err := authenticationEvidence(ctx, s.conversationReader(ctx), conversationID, generation, providerTurnID)
-	if err != nil || verifiedAt == nil {
-		return account, err
-	}
-	markAuthenticated(account, *verifiedAt)
-	if err := s.RecordAccount(ctx, conversationID, *account, now); err != nil {
-		return nil, err
-	}
-	return account, nil
-}
-
-// authenticationEvidence returns the conversation's account and, when a verified
-// turn would update it, that turn's completion time.
-func authenticationEvidence(ctx context.Context, q *gen.Queries, conversationID, generation, providerTurnID string) (*domain.ConversationAccount, *time.Time, error) {
-	row, err := q.SelectConversationByID(ctx, conversationID)
-	if err != nil {
-		return nil, nil, err
-	}
-	account := conversationToDomain(row).Account
-	if account == nil {
-		if providerTurnID == "" {
-			return nil, nil, nil
-		}
-		account = &domain.ConversationAccount{AuthenticationState: "unknown"}
-	}
-	cutoff := row.CreatedAt
-	if account.ReauthRequiredAt != nil {
-		cutoff = *account.ReauthRequiredAt
-	}
-	if account.AuthChangedAt != nil && account.AuthChangedAt.After(cutoff) {
-		cutoff = *account.AuthChangedAt
-	}
-	turn, err := q.SelectVerifiedAuthenticationTurn(ctx, gen.SelectVerifiedAuthenticationTurnParams{
-		ConversationID: conversationID, Generation: generation, ProviderTurnID: providerTurnID,
-		AfterAt: sql.NullTime{Time: cutoff, Valid: true},
-	})
-	if errors.Is(err, sql.ErrNoRows) {
-		return account, nil, nil
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	if account.AuthVerifiedAt != nil && !turn.CompletedAt.Time.After(*account.AuthVerifiedAt) && account.ReauthRequiredAt == nil {
-		return account, nil, nil
-	}
-	return account, &turn.CompletedAt.Time, nil
-}
-
 // ConversationAwaitingLogin is a session conversation whose provider asked for
 // credentials, and the harness its session runs.
 type ConversationAwaitingLogin struct {
@@ -4564,7 +4490,10 @@ func projectProviderEventTx(
 	if inserted == 0 {
 		return false, nil
 	}
-	txCtx := projectionContext(ctx, q, db)
+	txCtx, err := authenticationProjection(projectionContext(ctx, q, db), q, conversationID, method)
+	if err != nil {
+		return false, err
+	}
 	if err := project(txCtx); err != nil {
 		return false, errors.Errorf("project provider event %s: %w", method, err)
 	}

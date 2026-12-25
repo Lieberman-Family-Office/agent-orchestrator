@@ -133,6 +133,31 @@ func TestPersistentProjectionNeverAcknowledgesPastFailedOutput(t *testing.T) {
 	}
 }
 
+func TestStaleControllerCannotAcknowledgeAnUncommittedResult(t *testing.T) {
+	var acked atomic.Bool
+	conv := &receiptConversation{
+		terminatingConversation: &terminatingConversation{fakeConversation: newFakeConversation()},
+		ack:                     func(string) error { acked.Store(true); return nil },
+	}
+	h := newHarnessWithConversation(t, conv)
+	turn, err := h.ctrl.Send(t.Context(), ports.ChatUserMessage{Text: "in flight"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.st.ClaimChatControllerGeneration(t.Context(), testSession, "new-owner"); err != nil {
+		t.Fatal(err)
+	}
+	conv.emit(ports.ChatEvent{Kind: ports.ChatEventTurnCompleted, ProviderEventID: "completion", ProviderTurnID: turn.ProviderTurnID, TurnState: domain.TurnStateCompleted})
+	if err := conv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.ctrl.Wait()
+	stored, err := h.st.TurnByID(t.Context(), turn.ID)
+	if err != nil || stored.State != domain.TurnStateRunning || acked.Load() || conv.terminated.Load() {
+		t.Fatalf("stale projection: state=%s ack=%v terminated=%v err=%v", stored.State, acked.Load(), conv.terminated.Load(), err)
+	}
+}
+
 func TestPersistentCompletionIsAcknowledgedBeforeQueuedTurnDispatch(t *testing.T) {
 	for _, ackFails := range []bool{false, true} {
 		name := "acknowledged"
