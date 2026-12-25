@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -135,6 +136,27 @@ func TestSettleStrandedActivitiesMatchesTurnSettlement(t *testing.T) {
 			t.Errorf("finished row on a %s turn was rewritten: revision %d -> %d", state, shown.Revision, after[id].Revision)
 		}
 	}
+}
+
+func TestStrandedRepairDeadlineIncludesWriterWait(t *testing.T) {
+	s, _, conversation := conversationFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	release := s.HoldWriterForTest()
+	done := make(chan error, 1)
+	go func() { done <- s.SettleStrandedActivities(ctx, conversation, histClock) }()
+	select {
+	case err := <-done:
+		release()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waiting for writer: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		release()
+		<-done
+		t.Fatal("activity repair waited for the writer past its deadline")
+	}
+	mustNoError(t, s.SettleStrandedActivities(t.Context(), conversation, histClock))
 }
 
 func activitiesByID(t *testing.T, s *sqlite.Store, conversation string) map[string]domain.ConversationActivity {

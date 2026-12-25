@@ -227,6 +227,10 @@ func TestLiveClaimRepairsLegacyAuthenticationAtomicallyAcrossPages(t *testing.T)
 	db, err := sql.Open("sqlite", "file:"+path)
 	mustNoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
+	// The startup fence normalizes turn times before the archive repair catches up.
+	legacy := completed.In(time.FixedZone("EST", -5*60*60)).String()
+	_, err = db.ExecContext(ctx, `UPDATE conversation_provider_events SET received_at=? WHERE provider_event_id='completion'`, legacy)
+	mustNoError(t, err)
 	_, err = db.ExecContext(ctx, `CREATE TRIGGER block_claim BEFORE UPDATE OF controller_generation ON sessions
 		BEGIN SELECT RAISE(ABORT, 'injected generation failure'); END`)
 	mustNoError(t, err)

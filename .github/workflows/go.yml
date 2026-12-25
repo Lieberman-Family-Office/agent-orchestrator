@@ -204,9 +204,11 @@ jobs:
       - uses: ./.github/actions/setup-go-cached
         with:
           name: backend-core-0
-      - name: Verify retained turn ownership without history reads
+      - name: Verify live ownership, replay and bounded recovery under contention
         working-directory: backend
-        run: go test -count=1 -run '^TestServiceLiveReconnectKeepsDurableRunningTurnBusy$' ./internal/service/chat
+        run: >-
+          go test -count=1 -run '^(TestServiceLiveReconnectKeepsDurableRunningTurnBusy|TestCodexReconnectWaitsBeforeConsumingHostReplay|TestReconnectRetainsCompletionUntilConsumerDrains|TestStrandedRepairDeadlineIncludesWriterWait|TestLiveClaimRepairsLegacyAuthenticationAtomicallyAcrossPages)$'
+          ./internal/service/chat ./internal/adapters/chatdriver/codexappserver ./internal/storage/sqlite/store
       - name: Check session performance at two history sizes
         working-directory: backend
         shell: bash
