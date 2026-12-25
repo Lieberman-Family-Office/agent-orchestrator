@@ -112,6 +112,16 @@ func TestLiveReconnectLoad(t *testing.T) {
 			t.Setenv("AO_DATA_DIR", fixture.Dir)
 			t.Setenv("AO_RUN_FILE", filepath.Join(fixture.Dir, "running.json"))
 			fixture.prepare(t)
+			if os.Getenv("AO_RECONNECT_EVICT") == "1" {
+				// Drop only this closed synthetic database, never the runner's global page cache.
+				cmd := exec.CommandContext(t.Context(), "python3", "-c", `import os, sys
+with open(sys.argv[1], 'rb') as db:
+    os.fsync(db.fileno())
+    os.posix_fadvise(db.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)`, filepath.Join(fixture.Dir, "ao.db"))
+				if output, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("evict synthetic database pages: %v: %s", err, output)
+				}
+			}
 			data, err := json.Marshal(fixture)
 			if err != nil {
 				t.Fatal(err)

@@ -233,6 +233,7 @@ jobs:
         shell: bash
         env:
           AO_RECONNECT_LOAD: '1'
+          AO_RECONNECT_EVICT: '1'
           RESTARTS: ${{ strategy.job-total == 1 && 1 || 5 }}
         run: |
           go test -v -count="$RESTARTS" -timeout=26m -run '^TestLiveReconnectLoad$' ./internal/service/chat \
@@ -244,6 +245,34 @@ jobs:
           path: ${{ runner.temp }}/reconnect-${{ matrix.shard }}.log
           if-no-files-found: error
           retention-days: 7
+
+  packaged-reconnect:
+    if: inputs.windows && github.event_name == 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+        working-directory: packages/product-ui
+      - run: npm ci
+        working-directory: frontend
+      - name: Package unsigned desktop app without publishing
+        working-directory: frontend
+        run: npm run package
+      - name: Recover pending approval and original chat after packaged daemon restart
+        working-directory: backend
+        env:
+          AO_E2E_PACKAGED_MAC: '1'
+        run: go test -v -count=1 -timeout=6m -run '^(TestPendingACPApprovalSurvivesDaemonSIGKILL|TestOrchestratorSendsOnlyTypedTextAndKeepsReportsManual)$' ./e2e
 
   reconnect-budget:
     needs: reconnect-load
