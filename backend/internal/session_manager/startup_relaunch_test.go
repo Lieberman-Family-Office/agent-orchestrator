@@ -68,7 +68,7 @@ func TestStartupDoesNotReplaceAnIncompatibleHost(t *testing.T) {
 			m.chat = launcher
 			st.sessions["mer-orch"] = domain.SessionRecord{
 				ID: "mer-orch", ProjectID: "mer", Kind: tc.kind, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeChat,
-				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/orch", Branch: "ao/orch/root", ProviderConversationID: "thread-1"},
+				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/orch", Branch: "ao/orch/root", ProviderConversationID: "thread-1", ControllerGeneration: "before-restart"},
 				Activity: domain.Activity{State: domain.ActivityIdle},
 			}
 			if err := m.Reconcile(context.Background()); err != nil {

@@ -672,9 +672,8 @@ func (l *fakeLCM) ApplyActivitySignal(_ context.Context, id domain.SessionID, si
 	if signal.LaunchID != "" && signal.LaunchID != rec.Metadata.RuntimeLaunchID {
 		return nil
 	}
-	if signal.ControllerGeneration != "" &&
-		(domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeChat ||
-			signal.ControllerGeneration != rec.Metadata.ControllerGeneration) {
+	chat := domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat
+	if chat != (signal.ControllerGeneration != "") || (chat && signal.ControllerGeneration != rec.Metadata.ControllerGeneration) {
 		return nil
 	}
 	rec.Activity = domain.Activity{State: signal.State, LastActivityAt: time.Now()}

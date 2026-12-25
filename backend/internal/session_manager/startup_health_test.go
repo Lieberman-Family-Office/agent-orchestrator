@@ -32,11 +32,7 @@ func TestStartupHealthNeverLaunchesStoppedSessions(t *testing.T) {
 	m, st, rt, ws := newLifecycleManager()
 	launcher := &healthCheckLauncher{err: ports.ErrChatHostNotRunning}
 	m.chat = launcher
-	st.sessions["mer-chat"] = domain.SessionRecord{
-		ID: "mer-chat", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
-		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/chat", Branch: "ao/chat/root", ProviderConversationID: "thread-1"},
-		Activity: domain.Activity{State: domain.ActivityIdle},
-	}
+	st.sessions["mer-chat"] = startupChatRecord()
 	st.sessions["mer-tui"] = domain.SessionRecord{
 		ID: "mer-tui", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
 		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/tui", Branch: "ao/tui/root", RuntimeHandleID: "dead"},
@@ -101,10 +97,12 @@ func TestStartupHealthChecksOpenChatFirst(t *testing.T) {
 
 type lateViewLauncher struct {
 	healthCheckLauncher
-	mu      sync.Mutex
-	viewed  domain.SessionID
-	started chan struct{}
-	release chan struct{}
+	store     *fakeStore
+	published map[domain.SessionID]string
+	mu        sync.Mutex
+	viewed    domain.SessionID
+	started   chan struct{}
+	release   chan struct{}
 }
 
 func (l *lateViewLauncher) OpenChats() []domain.SessionID {
@@ -118,7 +116,28 @@ func (l *lateViewLauncher) StartChat(ctx context.Context, cfg ChatStart) (ChatSt
 		close(l.started)
 		<-l.release
 	}
-	return l.healthCheckLauncher.StartChat(ctx, cfg)
+	if _, err := l.healthCheckLauncher.StartChat(ctx, cfg); err != nil {
+		return ChatStarted{}, err
+	}
+	rec := l.store.sessions[cfg.SessionID]
+	if rec.ControllerOwner() != cfg.ExpectedControllerOwner || cfg.ControllerGeneration == "" || !cfg.ReconnectOnly {
+		return ChatStarted{}, errors.New("invalid recovery owner")
+	}
+	rec.Metadata.ControllerGeneration = cfg.ControllerGeneration
+	l.store.sessions[rec.ID] = rec
+	started := ChatStarted{LiveReconnect: true, ProviderConversationID: cfg.ProviderConversationID, ControllerGeneration: cfg.ControllerGeneration}
+	if _, err := cfg.ControllerReady(started); err != nil {
+		return ChatStarted{}, err
+	}
+	l.published[rec.ID] = started.ControllerGeneration
+	return started, nil
+}
+
+func (l *lateViewLauncher) HasLiveChatController(id domain.SessionID) bool {
+	return l.published[id] != ""
+}
+func (l *lateViewLauncher) HasLiveChatGeneration(id domain.SessionID, generation string) bool {
+	return generation != "" && l.published[id] == generation
 }
 
 func TestStartupHealthChecksAChatOpenedMidPassNext(t *testing.T) {
@@ -268,7 +287,7 @@ func (l *flakyStartupLauncher) setAttached() {
 func startupChatRecord() domain.SessionRecord {
 	return domain.SessionRecord{
 		ID: "mer-chat", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
-		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/chat", Branch: "ao/chat/root", ProviderConversationID: "thread-1"},
+		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/chat", Branch: "ao/chat/root", ProviderConversationID: "thread-1", ControllerGeneration: "before-restart"},
 		Activity: domain.Activity{State: domain.ActivityIdle},
 	}
 }
@@ -363,11 +382,12 @@ func TestRecoveryResumePromotesAndJoinsWithoutRelaunch(t *testing.T) {
 			rec.ID = id
 			st.sessions[id] = rec
 		}
-		launcher := &lateViewLauncher{started: make(chan struct{}), release: make(chan struct{})}
+		launcher := &lateViewLauncher{store: st, published: make(map[domain.SessionID]string), started: make(chan struct{}), release: make(chan struct{})}
 		m.chat = launcher
 		done := make(chan error, 1)
 		go func() { done <- m.ReconcileBackground(t.Context()) }()
 		<-launcher.started
+		time.Sleep(4 * time.Second) // The other pending worker already has four seconds of age.
 		ctx, cancel := context.WithCancel(t.Context())
 		abandoned := make(chan error, 1)
 		go func() { _, err := m.ResumeAgentWithMode(ctx, "c"); abandoned <- err }()
@@ -389,7 +409,7 @@ func TestRecoveryResumePromotesAndJoinsWithoutRelaunch(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-		if got := <-joined; !got.LiveReconnect || got.Session.ID != "c" || got.Mode != RestoreModeNative {
+		if got := <-joined; !got.LiveReconnect || got.Session.ID != "c" || got.Mode != RestoreModeNative || !launcher.HasLiveChatGeneration("c", got.Session.Metadata.ControllerGeneration) {
 			t.Fatalf("wrong reconnect result: %+v", got)
 		}
 		if len(launcher.checks) != 3 || launcher.checks[1].SessionID != "c" || !launcher.checks[1].ReconnectOnly || len(ws.restoreConfigs) != 0 {
@@ -459,6 +479,64 @@ func TestUnavailableChatResumeGetsFreshReconnectOnlyWindow(t *testing.T) {
 	})
 }
 
+func TestRecoveryManualResumesJoinBeforeInputDrains(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _, ws := newLifecycleManager()
+		rec := startupChatRecord()
+		st.sessions[rec.ID] = rec
+		m.recordRecoveryResult(rec, context.DeadlineExceeded)
+		launcher := &lateViewLauncher{store: st, published: make(map[domain.SessionID]string), started: make(chan struct{}), release: make(chan struct{})}
+		m.chat = launcher
+		release, ok := m.AcquireSessionInput(rec.ID)
+		if !ok {
+			t.Fatal("could not seed an admitted input")
+		}
+		close(launcher.release)
+		results := make(chan RestoreResult, 2)
+		for range 2 {
+			go func() {
+				result, err := m.ResumeAgentWithMode(t.Context(), rec.ID)
+				if err != nil {
+					t.Errorf("manual Resume: %v", err)
+				}
+				results <- result
+			}()
+			synctest.Wait()
+		}
+		if len(results) != 0 || len(launcher.checks) != 0 {
+			t.Error("Resume returned or started before the input lease drained")
+		}
+		release()
+		first, second := <-results, <-results
+		generation := first.Session.Metadata.ControllerGeneration
+		if !first.LiveReconnect || !second.LiveReconnect || second.Session.Metadata.ControllerGeneration != generation ||
+			!launcher.HasLiveChatGeneration(rec.ID, generation) || len(launcher.checks) != 1 || len(ws.restoreConfigs) != 0 {
+			t.Fatalf("manual callers did not share one exact adoption: checks=%d", len(launcher.checks))
+		}
+	})
+}
+
+func TestRecoveryMissingHostResumeReportsAgentExited(t *testing.T) {
+	m, st, _, ws := newLifecycleManager()
+	rec := startupChatRecord()
+	st.sessions[rec.ID] = rec
+	m.recordRecoveryResult(rec, context.DeadlineExceeded)
+	launcher := &claimedRecoveryLauncher{}
+	var attempts int
+	launcher.start = func(_ context.Context, cfg ChatStart) error {
+		attempts++
+		if !cfg.ReconnectOnly {
+			t.Error("Resume launched a replacement")
+		}
+		return ports.ErrChatHostNotRunning
+	}
+	m.chat = launcher
+	_, err := m.ResumeAgentWithMode(t.Context(), rec.ID)
+	if !errors.Is(err, ErrAgentExited) || attempts != 1 || st.sessions[rec.ID].Activity.State != domain.ActivityExited || len(ws.restoreConfigs) != 0 {
+		t.Fatalf("missing host: attempts=%d activity=%s err=%v", attempts, st.sessions[rec.ID].Activity.State, err)
+	}
+}
+
 func TestQueuedRecoveryYieldsToStopAndRejectsOwnerChanges(t *testing.T) {
 	for _, change := range []string{"stop", "generation", "branch", "permissions"} {
 		t.Run(change, func(t *testing.T) {
@@ -513,7 +591,7 @@ func (l *claimedRecoveryLauncher) HasLiveChatController(domain.SessionID) bool {
 }
 
 func TestRecoveryChecksExactPublicationAfterUncertainClaim(t *testing.T) {
-	for _, outcome := range []string{"published", "claimed", "superseded"} {
+	for _, outcome := range []string{"published", "claimed", "superseded", "verification-failed"} {
 		t.Run(outcome, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				m, st, _, _ := newLifecycleManager()
@@ -530,7 +608,11 @@ func TestRecoveryChecksExactPublicationAfterUncertainClaim(t *testing.T) {
 					}
 					rec.Metadata.ControllerGeneration = cfg.ControllerGeneration
 					st.sessions[rec.ID] = rec
-					if outcome == "published" || len(checks) == 2 {
+					if outcome == "verification-failed" {
+						if len(checks) == 3 {
+							st.getSessionErr = errors.New("verification read failed after claim")
+						}
+					} else if outcome == "published" || len(checks) == 2 {
 						launcher.liveGeneration = cfg.ControllerGeneration
 					} else if outcome == "superseded" {
 						launcher.liveGeneration = "another-generation"
@@ -548,9 +630,22 @@ func TestRecoveryChecksExactPublicationAfterUncertainClaim(t *testing.T) {
 					want = 2
 				case "superseded":
 					readiness = "unavailable"
+				case "verification-failed":
+					want, readiness = 3, "unavailable"
+					st.getSessionErr = nil
 				}
 				if len(checks) != want || m.SessionStatusReadiness(rec) != readiness {
 					t.Fatalf("attempts=%d readiness=%s", len(checks), m.SessionStatusReadiness(rec))
+				}
+				if outcome == "verification-failed" {
+					launcher.liveGeneration = "wrong-generation"
+					if m.SessionStatusReadiness(rec) != "unavailable" {
+						t.Fatal("another generation cleared an uncertain claim")
+					}
+					launcher.liveGeneration = rec.Metadata.ControllerGeneration
+					if m.SessionStatusReadiness(rec) != "ready" {
+						t.Fatal("exact publication did not clear uncertainty")
+					}
 				}
 			})
 		})
