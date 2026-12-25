@@ -317,6 +317,20 @@ func TestReconnectRetainsCompletionUntilConsumerDrains(t *testing.T) {
 		if got := <-c.Events(); got.Kind != ports.ChatEventTurnCompleted || got.ProviderTurnID != "live" {
 			t.Fatalf("replay completion: %+v", got)
 		}
+		// Failed adoption can detach before there is a consumer at all.
+		for range eventBuffer {
+			c.emit(ports.ChatEvent{Kind: ports.ChatEventActivityStarted})
+		}
+		detached := make(chan struct{})
+		go func() {
+			c.emit(ports.ChatEvent{Kind: ports.ChatEventTurnCompleted, ProviderTurnID: "detaching"})
+			close(detached)
+		}()
+		synctest.Wait()
+		if err := opened.Close(); err != nil {
+			t.Fatal(err)
+		}
+		<-detached
 	})
 }
 

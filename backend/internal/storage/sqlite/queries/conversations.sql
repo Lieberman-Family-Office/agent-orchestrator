@@ -2956,7 +2956,9 @@ WHERE c.id = sqlc.arg(conversation_id) AND c.active_branch_id = sqlc.arg(branch_
   AND t.state = 'completed' AND t.rolled_back_at IS NULL AND t.promoted_to_turn_id IS NULL
   AND t.error_message = '' AND t.failure_code = ''
   AND t.started_at > sqlc.arg(after_at) AND t.completed_at > sqlc.arg(after_at)
-  AND e.received_at >= t.started_at
+  -- Turn times are normalized at startup; the event archive is repaired later.
+  AND CASE WHEN e.received_at GLOB '* +0000 UTC' THEN e.received_at
+           ELSE ao_history_time(e.received_at) END >= t.started_at
   AND CASE WHEN json_valid(e.payload_json) THEN
       json_type(e.payload_json, '$.providerTurnId') = 'text'
       AND json_extract(e.payload_json, '$.turnState') = 'completed'

@@ -513,16 +513,11 @@ type reviewerConversationStore interface {
 }
 
 func (s *Service) adoptLiveChat(ctx context.Context, conv ports.ChatConversation, claim ports.LiveChatClaim) (string, error) {
-	started := time.Now()
-	if err := s.reconnectReader.lock(ctx); err != nil {
-		return "", errors.Errorf("wait for reconnect admission: %w", err)
-	}
-	defer s.reconnectReader.unlock()
 	admitted := time.Now()
 	phase := "turn ownership"
 	var read time.Duration
 	defer func() {
-		s.log.Info("chat reconnect", "session", claim.SessionID, "phase", phase, "wait", admitted.Sub(started), "ownership_read", read, "elapsed", time.Since(started), "running", len(claim.Running))
+		s.log.Info("chat reconnect", "session", claim.SessionID, "phase", phase, "ownership_read", read, "elapsed", time.Since(admitted), "running", len(claim.Running))
 	}()
 	id := claim.Branch.ConversationID
 	turns, err := s.store.LiveConversationTurns(ctx, id)
@@ -1326,6 +1321,25 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 			expected = domain.SessionControllerOwner{ProviderConversationID: review.ProviderConversationID, ControllerGeneration: review.ControllerGeneration}
 		}
 	}
+	// Codex starts consuming one-shot replay inside Resume. Other providers
+	// can wait for database admission after the handshake, with replay gated.
+	var admitted bool
+	admit := func() error {
+		start := time.Now()
+		if err := s.reconnectReader.lock(ctx); err != nil {
+			return errors.Errorf("wait for reconnect admission: %w", err)
+		}
+		admitted = true
+		s.log.Debug("chat reconnect admission", "session", cfg.SessionID, "wait", time.Since(start))
+		return ctx.Err()
+	}
+	release := func() {
+		if admitted {
+			s.reconnectReader.unlock()
+			admitted = false
+		}
+	}
+	defer release()
 	var conv ports.ChatConversation
 	hostID := providerHostID(cfg)
 	freshIfMissing := cfg.FreshIfProviderConversationMissing
@@ -1335,6 +1349,11 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		// the source's turns come before it.
 		unanswered := s.branchUnanswered(ctx, cfg.SessionID, conversation.ID, activeBranch)
 		freshIfMissing = freshIfMissing || unanswered
+		if cfg.Harness == domain.HarnessCodex {
+			if err := admit(); err != nil {
+				return nil, err
+			}
+		}
 		hostStart := time.Now()
 		conv, err = resume(ctx, ports.ChatResumeConfig{
 			AllowResumeWithoutReplay: cfg.HistoryMode == ports.ChatHistoryImport && cfg.ProviderHandoff == nil && cfg.ProviderSwitch == nil && !cfg.ForkFirstStart && !freshIfMissing && conversation.LatestSequence > 0,
@@ -1385,9 +1404,9 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	if err != nil {
 		return nil, err
 	}
-	liveReconnect := false
-	if reconnected, ok := conv.(ports.ChatLiveReconnector); ok {
-		liveReconnect = reconnected.ReconnectedLive()
+	liveReconnect := conversationReconnectedLive(conv)
+	if !liveReconnect {
+		release()
 	}
 	freshReplacement := false
 	if cfg.ProviderConversationID != "" &&
@@ -1496,10 +1515,16 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 			_ = cleanupUnpublishedConversation(conv, false)
 			return nil, errors.Errorf("%w: live provider cannot change branches", ports.ErrChatRecoveryInconclusive)
 		}
+		if !admitted {
+			if err := admit(); err != nil {
+				return nil, errors.Join(ports.ErrChatRecoveryInconclusive, err, cleanupUnpublishedConversation(conv, false))
+			}
+		}
 		liveTurnID, err = s.adoptLiveChat(ctx, conv, ports.LiveChatClaim{
 			Owner: owner, SessionID: cfg.SessionID, Expected: expected, Branch: activeBranch,
 			Account: conversation.Account, ProviderID: conv.ProviderConversationID(), Generation: generation,
 		})
+		release()
 		if err != nil {
 			return nil, errors.Join(errors.Errorf("%w: adopt live chat: %w", ports.ErrChatRecoveryInconclusive, err), cleanupUnpublishedConversation(conv, false))
 		}
