@@ -49,6 +49,7 @@ type scriptedServer struct {
 	responses         map[string]string
 	responseSequences map[string][]string
 	failures          map[string]string
+	failOnce          map[string]bool
 	seen              []frame
 	seenCh            chan frame
 }
@@ -59,6 +60,14 @@ func (s *scriptedServer) replyError(method string, code int, message string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failures[method] = `{"code":` + strconv.Itoa(code) + `,"message":` + strconv.Quote(message) + `}`
+}
+
+// replyErrorOnce scripts a JSON-RPC error for only the next call of a method.
+func (s *scriptedServer) replyErrorOnce(method string, code int, message string) {
+	s.replyError(method, code, message)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failOnce[method] = true
 }
 
 func (s *scriptedServer) respondTo(method, resultJSON string) {
@@ -146,6 +155,7 @@ func newTestDriver(t *testing.T) (*Driver, *scriptedServer) {
 		},
 		responseSequences: map[string][]string{},
 		failures:          map[string]string{},
+		failOnce:          map[string]bool{},
 		seenCh:            make(chan frame, 64),
 	}
 
@@ -172,6 +182,10 @@ func newTestDriver(t *testing.T) (*Driver, *scriptedServer) {
 				srv.responseSequences[f.Method] = sequence[1:]
 			}
 			failure, refused := srv.failures[f.Method]
+			if refused && srv.failOnce[f.Method] {
+				delete(srv.failures, f.Method)
+				delete(srv.failOnce, f.Method)
+			}
 			srv.mu.Unlock()
 
 			select {

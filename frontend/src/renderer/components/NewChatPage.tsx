@@ -47,7 +47,7 @@ import { useUiStore } from "../stores/ui-store";
 import { AgentSetupReminder } from "./AgentSetupReminder";
 import { BareTopbarDragStrip } from "./BareTopbarDragStrip";
 import { CloudMark } from "./CloudMark";
-import { HomeRecents } from "./HomeRecents";
+import { HomeRecents, useOpenOrchestratorShortcut } from "./HomeRecents";
 import { ProjectIcon } from "./ProjectIcon";
 import { SessionTabsTopbar } from "./PageTopbar";
 import { useTaskLaunch, type LaunchReplay } from "./TaskComposer";
@@ -102,6 +102,7 @@ export function NewChatPage({ projectId, hostId, report, home = false }: { proje
 	// The session's own composer shortcuts, before the session exists.
 	useSessionShortcut("model-picker", () => { openComposerModelPicker(); });
 	useSessionShortcut("dictate", toggleComposerDictation);
+	useOpenOrchestratorShortcut(projectId, hostId);
 	const mounted = useRef(true);
 	useEffect(() => {
 		mounted.current = true;
@@ -639,6 +640,7 @@ export function NewChatPage({ projectId, hostId, report, home = false }: { proje
 					className="min-w-0 max-w-40 rounded border border-current bg-background px-2 py-1 text-foreground"
 				/> : null}
 				<Button size="sm" variant="ghost" disabled={Boolean(task.errorAction.input && !task.errorAction.input.value.trim())} onClick={task.errorAction.onClick}>{task.errorAction.label}</Button>
+				{task.fallbackAction ? <Button size="sm" variant="secondary" disabled={attachmentsPreparing} onClick={() => void sendFallback()}>{task.fallbackLabel}</Button> : null}
 			</div> : null}
 		</div>
 	) : task.status ? (

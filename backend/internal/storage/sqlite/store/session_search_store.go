@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1226,22 +1227,21 @@ ORDER BY c.created_at, c.id`)
 	return conversations, nil
 }
 
-// SessionSearchTimeline reads visible messages and activities once and derives the touched paths from them.
-func (s *Store) SessionSearchTimeline(ctx context.Context, conversationID string) ([]domain.SessionSearchMessage, []domain.SessionSearchActivity, []string, error) {
+// SessionSearchVisibleMessages returns the messages a reader can actually see:
+// the active branch path, minus discarded turns. It reuses
+// SelectConversationMessages rather than reading conversation_messages raw, so a
+// rolled-back or cancelled turn can never become searchable.
+func (s *Store) SessionSearchVisibleMessages(ctx context.Context, conversationID string) ([]domain.SessionSearchMessage, error) {
 	messages, err := s.ConversationMessages(ctx, conversationID)
 	if err != nil {
-		return nil, nil, nil, errors.Errorf("list session search messages: %w", err)
+		return nil, err
 	}
-	activities, err := s.ConversationActivities(ctx, conversationID)
-	if err != nil {
-		return nil, nil, nil, errors.Errorf("list session search activities: %w", err)
-	}
+	return sessionSearchMessages(messages), nil
+}
+
+func sessionSearchMessages(messages []domain.ConversationMessage) []domain.SessionSearchMessage {
 	visible := make([]domain.SessionSearchMessage, 0, len(messages))
-	byTurn := make(map[string][]int)
-	for i, message := range messages {
-		if message.TurnID != "" {
-			byTurn[message.TurnID] = append(byTurn[message.TurnID], i)
-		}
+	for _, message := range messages {
 		visible = append(visible, domain.SessionSearchMessage{
 			ID:        message.ID,
 			Sequence:  message.Sequence,
@@ -1250,12 +1250,51 @@ func (s *Store) SessionSearchTimeline(ctx context.Context, conversationID string
 			CreatedAt: message.CreatedAt,
 		})
 	}
+	return visible
+}
+
+// SessionSearchActivities returns the searchable slice of a conversation's
+// non-prose timeline: commands with their output, tool calls, file changes,
+// plans, and reasoning summaries. This is the text every competitor skips.
+func (s *Store) SessionSearchActivities(ctx context.Context, conversationID string) ([]domain.SessionSearchActivity, error) {
+	activities, messages, err := s.sessionSearchVisibleTimeline(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	sortBySequence(messages)
+	return sessionSearchActivities(activities, messages), nil
+}
+
+// SessionSearchChatContent is SessionSearchVisibleMessages, SessionSearchActivities
+// and SessionSearchTouchedPaths from one read of the conversation's activities
+// and messages. A chat pass needs all three, and reading each on its own read
+// both tables twice.
+func (s *Store) SessionSearchChatContent(ctx context.Context, conversationID string) ([]domain.SessionSearchMessage, []domain.SessionSearchActivity, []string, error) {
+	activities, messages, err := s.sessionSearchVisibleTimeline(ctx, conversationID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	sorted := slices.Clone(messages)
+	sortBySequence(sorted)
+	return sessionSearchMessages(messages), sessionSearchActivities(activities, sorted), sessionSearchTouchedPaths(activities), nil
+}
+
+// sessionSearchActivities anchors each activity at its turn's message: the last
+// one at or before it, else the turn's first. Only visible messages count, so a
+// result never points at a message the transcript cannot display.
+func sessionSearchActivities(activities []domain.ConversationActivity, messages []domain.ConversationMessage) []domain.SessionSearchActivity {
+	byTurn := map[string][]domain.ConversationMessage{}
+	for _, message := range messages {
+		if message.TurnID != "" {
+			byTurn[message.TurnID] = append(byTurn[message.TurnID], message)
+		}
+	}
 	out := make([]domain.SessionSearchActivity, 0, len(activities))
 	for _, activity := range activities {
 		anchor := ""
 		if turn := byTurn[activity.TurnID]; len(turn) > 0 {
-			next := sort.Search(len(turn), func(i int) bool { return visible[turn[i]].Sequence > activity.Sequence })
-			anchor = visible[turn[max(0, next-1)]].ID
+			next := sort.Search(len(turn), func(i int) bool { return turn[i].Sequence > activity.Sequence })
+			anchor = turn[max(0, next-1)].ID
 		}
 		out = append(out, domain.SessionSearchActivity{
 			ID: activity.ID, Sequence: activity.Sequence, Kind: activity.Kind, Status: activity.Status,
@@ -1263,17 +1302,57 @@ func (s *Store) SessionSearchTimeline(ctx context.Context, conversationID string
 			CreatedAt: activity.CreatedAt, UpdatedAt: activity.UpdatedAt, AnchorMessageID: anchor,
 		})
 	}
-	return visible, out, sessionSearchTouchedPaths(out), nil
+	return out
 }
 
-func sessionSearchTouchedPaths(activities []domain.SessionSearchActivity) []string {
+// sessionSearchVisibleTimeline reads a conversation's activities and messages
+// through the conversation's own readers, so search indexes exactly what the
+// transcript shows: the active branch's path, without rolled-back or cancelled
+// turns. Reading the raw tables instead kept discarded command output, undone
+// file changes and other branches searchable after a full reindex.
+func (s *Store) sessionSearchVisibleTimeline(ctx context.Context, conversationID string) ([]domain.ConversationActivity, []domain.ConversationMessage, error) {
+	activityRows, err := s.qr.SelectConversationActivities(ctx, conversationID)
+	if err != nil {
+		return nil, nil, errors.Errorf("list session search activities: %w", err)
+	}
+	activities := make([]domain.ConversationActivity, 0, len(activityRows))
+	for _, row := range activityRows {
+		activities = append(activities, activityToDomain(row))
+	}
+	messages, err := s.ConversationMessages(ctx, conversationID)
+	if err != nil {
+		return nil, nil, errors.Errorf("list session search messages: %w", err)
+	}
+	return activities, messages, nil
+}
+
+func sortBySequence(messages []domain.ConversationMessage) {
+	sort.SliceStable(messages, func(i, j int) bool { return messages[i].Sequence < messages[j].Sequence })
+}
+
+// SessionSearchTouchedPaths returns the file paths a conversation's visible
+// turns touched: an undone edit is not a path the session changed. detail_json
+// holds {"files":[{"path":…}]} for a file_change activity.
+func (s *Store) SessionSearchTouchedPaths(ctx context.Context, conversationID string) ([]string, error) {
+	activityRows, err := s.qr.SelectConversationActivities(ctx, conversationID)
+	if err != nil {
+		return nil, errors.Errorf("list session search touched paths: %w", err)
+	}
+	activities := make([]domain.ConversationActivity, 0, len(activityRows))
+	for _, row := range activityRows {
+		activities = append(activities, activityToDomain(row))
+	}
+	return sessionSearchTouchedPaths(activities), nil
+}
+
+func sessionSearchTouchedPaths(activities []domain.ConversationActivity) []string {
 	seen := map[string]struct{}{}
 	var paths []string
 	for _, activity := range activities {
 		if activity.Kind != domain.ActivityKindFileChange {
 			continue
 		}
-		for _, path := range pathsFromFileChangeDetail(activity.Detail) {
+		for _, path := range pathsFromFileChangeDetail(string(activity.Detail)) {
 			if _, ok := seen[path]; ok {
 				continue
 			}

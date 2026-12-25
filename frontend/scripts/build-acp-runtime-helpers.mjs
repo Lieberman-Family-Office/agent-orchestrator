@@ -573,7 +573,7 @@ export function patchClaudeQueuedStop(sdkPath) {
 // ponytail: This pinned bridge patch must be replaced with upstream support when available.
 export function patchClaudeWorkerSteering(adapterPath) {
 	const source = readFileSync(adapterPath, "utf8");
-	if (source.includes("// AO: worker safe-boundary steering v8.")) return false;
+	if (source.includes("// AO: worker safe-boundary steering v9.")) return false;
 	if (source.includes("// AO: worker safe-boundary steering")) {
 		throw new Error("claude-agent-acp has obsolete worker steering; rebuild from the pinned package");
 	}
@@ -600,11 +600,11 @@ export function patchClaudeWorkerSteering(adapterPath) {
 	const sendInterrupt = "        this.dropQueuedMessages(params.sessionId, session.query, abandoned);\n        const interrupt = session.query.interrupt();";
 	const activate = "            session.activeTurn = turn;";
 	const markers = [priority, capability, questionRequest, lifecycle, injected, questionMethod, questionCall, initLifecycle, stop, interrupt, orphanSeed, activate];
-	if (split) markers.push(sendInterrupt);
+	if (split) markers.push(sendInterrupt, "const turnInFlight = (session.turnQueue ?? []).find((turn) => !turn.settled);", "function blocksForeground(session, agentID)");
 	if (markers.some(marker => source.split(marker).length !== 2) || parser.split(validation).length !== 2 || form.split(questionResponse).length !== 2) {
 		throw new Error("claude-agent-acp no longer matches AO's worker steering patch");
 	}
-	const validateWorker = `    // AO: worker safe-boundary steering v8.
+	const validateWorker = `    // AO: worker safe-boundary steering v9.
     if (steering?.priority !== undefined && steering.priority !== "next") {
         throw RequestError.invalidParams(undefined, "invalid worker steering priority");
     }
@@ -618,7 +618,12 @@ export function patchClaudeWorkerSteering(adapterPath) {
 	const delivery = `if (!session.aoInterruptCancelQueued || session.cancelled) {
             throw RequestError.internalError(undefined, "safe guidance requires confirmed atomic Stop support and a running turn");
         }
-        userMessage.priority = "next";
+        // A message the user sent may stop plain generation, never a running tool or an open question.
+        const aoInterruptGeneration = params._meta?.["orchestrator.inc/interrupt"] === true &&
+            workerSteering?.senderSessionId === undefined && !session.openUserInputs?.size &&
+            !Array.from(turnInFlight.foregroundToolCallIds ?? []).some(id => session.emittedToolCalls.has(id)) &&
+            !Array.from(session.liveBackgroundTasks).some(([id, task]) => !task.endedPerLevel && blocksForeground(session, id));
+        userMessage.priority = aoInterruptGeneration ? "now" : "next";
         if (workerSteering?.senderSessionId !== undefined) {
             userMessage.origin = { kind: "peer", from: workerSteering.senderSessionId };
             const firstText = userMessage.message.content.find(block => block.type === "text");
@@ -653,7 +658,7 @@ export function patchClaudeWorkerSteering(adapterPath) {
 	if (split) {
 		// Keep upstream's interrupting /goal commands and fire-and-forget teardown.
 		patched = patched
-			.replace(priority, `// AO: worker safe-boundary steering v8.
+			.replace(priority, `// AO: worker safe-boundary steering v9.
         ${workerMeta}
         if (options.interrupt) {
             ${priority}

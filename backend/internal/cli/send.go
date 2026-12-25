@@ -37,8 +37,11 @@ type sendResult struct {
 	URL             string                  `json:"url,omitempty"`
 	ClientMessageID string                  `json:"clientMessageId,omitempty"`
 	Delivery        *steerOrSendAPIResponse `json:"delivery,omitempty"`
-	Wait            *sessionWaitResult      `json:"wait,omitempty"`
-	Reply           string                  `json:"reply,omitempty"`
+	// DeliveryState is the daemon's delivery state for a plain send:
+	// seen_active, dispatched, queued or accepted. Empty from an older daemon.
+	DeliveryState string             `json:"deliveryState,omitempty"`
+	Wait          *sessionWaitResult `json:"wait,omitempty"`
+	Reply         string             `json:"reply,omitempty"`
 }
 
 // sendAPIRequest mirrors the daemon's SendSessionMessageRequest body for
@@ -75,9 +78,17 @@ func newSendCommand(ctx *commandContext) *cobra.Command {
 	opts := sendOptions{plainReceipt: true}
 	var asJSON bool
 	cmd := &cobra.Command{
-		Use:   "send",
+		Use:   "send [session] [message]",
 		Short: "Send a message to a running agent session",
 		Long: "Send a message to a running agent session.\n\n" +
+			"Name the session and message as arguments (`ao send <session> \"<message>\"`)\n" +
+			"or with --session and --message. Quote the message as one argument: in an\n" +
+			"unquoted message, words that look like flags, such as --wait, are read as\n" +
+			"flags, and more than two arguments is refused. Put -- before a message that\n" +
+			"starts with a dash: ao send <session> -- \"--steer is broken\".\n\n" +
+			"A plain send prints what the daemon knew when it answered: the agent was\n" +
+			"seen taking the message up, a Chat turn was started with it, it was queued,\n" +
+			"or it was only accepted. None of these means the agent acted on it.\n\n" +
 			"This messages agents, not shell terminals. To type a command into one of\n" +
 			"this session's terminal tabs, use `ao pane run <tab> <command>` or\n" +
 			"`ao pane send <tab> <text>`; `ao pane` lists the terminal tab keys.\n\n" +
@@ -85,8 +96,10 @@ func newSendCommand(ctx *commandContext) *cobra.Command {
 			"answer, with the exit codes of `ao session wait`. A state the session was\n" +
 			"already in before the message does not count. With --json as well, the\n" +
 			"result includes the agent's reply.",
-		Args: noArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := opts.applyArgs(cmd, args); err != nil {
+				return err
+			}
 			if asJSON {
 				opts.result = &sendResult{}
 			}
@@ -96,17 +109,22 @@ func newSendCommand(ctx *commandContext) *cobra.Command {
 			if cmd.Flags().Changed("timeout") {
 				return usageError{errors.New("usage: --timeout needs --wait")}
 			}
-			if err := ctx.sendMessage(cmd.Context(), opts); err != nil || opts.result == nil {
+			delivery, err := ctx.sendMessage(cmd.Context(), opts)
+			if err != nil {
 				return err
 			}
-			if opts.result.URL == "" {
-				opts.result.URL = ctx.sessionURL(cmd.Context(), opts.result.SessionID)
+			if opts.result != nil {
+				if opts.result.URL == "" {
+					opts.result.URL = ctx.sessionURL(cmd.Context(), opts.result.SessionID)
+				}
+				return writeJSON(cmd.OutOrStdout(), opts.result)
 			}
-			return writeJSON(cmd.OutOrStdout(), opts.result)
+			ctx.printSendDelivery(opts, delivery)
+			return nil
 		},
 	}
-	cmd.Flags().StringVar(&opts.session, "session", "", "Session id (required)")
-	cmd.Flags().StringVar(&opts.message, "message", "", "Message body (required unless --recover-only)")
+	cmd.Flags().StringVar(&opts.session, "session", "", "Session id (required unless given as the first argument)")
+	cmd.Flags().StringVar(&opts.message, "message", "", "Message body (required unless given as an argument, or with --recover-only)")
 	cmd.Flags().BoolVar(&opts.steer, "steer", false, "Steer an active Chat turn, or start the next turn when idle")
 	cmd.Flags().StringVar(&opts.clientMessageID, "client-message-id", "", "Stable steering delivery handle")
 	cmd.Flags().BoolVar(&opts.recoverOnly, "recover-only", false, "Recover a steering result without contacting the provider")
@@ -138,9 +156,11 @@ func (c *commandContext) sendAndWait(cmd *cobra.Command, opts sendOptions) error
 		return fmt.Errorf("%[1]s is in the middle of a turn, so --wait would return when that turn ends, before this message is answered; "+
 			"run `ao session wait %[1]s` first, or add --steer. The message was not sent", session)
 	}
-	if err := c.sendMessage(cmd.Context(), opts); err != nil {
+	delivery, err := c.sendMessage(cmd.Context(), opts)
+	if err != nil {
 		return err
 	}
+	c.printSendDelivery(opts, delivery)
 	var wait sessionWaitResult
 	waitOpts := sessionWaitOptions{
 		timeout: opts.timeout, interval: 2 * time.Second,
@@ -149,7 +169,7 @@ func (c *commandContext) sendAndWait(cmd *cobra.Command, opts sendOptions) error
 	if opts.result != nil {
 		waitOpts.result = &wait
 	}
-	err := c.waitForSessions(cmd, []string{session}, waitOpts)
+	err = c.waitForSessions(cmd, []string{session}, waitOpts)
 	var outcome exitError
 	if err != nil && !errors.As(err, &outcome) {
 		err = fmt.Errorf("the message was sent, but waiting for the session failed; do not send it again: %w", err)
@@ -178,6 +198,65 @@ func (c *commandContext) sendAndWait(cmd *cobra.Command, opts sendOptions) error
 	return err
 }
 
+// applyArgs fills the session and message from `ao send <session> [message]`.
+// The message must be one argument: flags stay interspersed so a trailing
+// --wait or --steer works, which means an unquoted `--steer` inside the
+// message would be taken as a flag and dropped from the text. More than two
+// arguments is that mistake, so it is refused instead of joined. With
+// --session, the one argument is the message. A positional value and its flag
+// together are refused rather than one silently winning.
+func (opts *sendOptions) applyArgs(cmd *cobra.Command, args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	message := args[len(args)-1]
+	if cmd.Flags().Changed("session") {
+		// `ao send --session <id> "<message>"`: the one argument is the message.
+		if len(args) > 1 {
+			return usageError{fmt.Errorf("usage: with --session, ao send takes one message, got %d arguments; "+
+				"give the session either as an argument or with --session, and quote the message: "+
+				"ao send --session %s \"<message>\"", len(args), opts.session)}
+		}
+	} else {
+		if len(args) > 2 {
+			return usageError{fmt.Errorf("usage: ao send takes the session and one message, got %d arguments; "+
+				"quote the message: ao send %s \"<message>\"", len(args), args[0])}
+		}
+		opts.session = args[0]
+		if len(args) == 1 {
+			return nil
+		}
+	}
+	if cmd.Flags().Changed("message") {
+		return usageError{errors.New("usage: give the message either as an argument or with --message, not both")}
+	}
+	opts.message = message
+	return nil
+}
+
+// printSendDelivery reports a plain send's success with only the fact the
+// daemon reported. No state claims the agent acted on the message, and an
+// older daemon that reports none is treated as accepted. Steering prints its
+// own receipt, and --json prints only the JSON result.
+func (c *commandContext) printSendDelivery(opts sendOptions, delivery string) {
+	if opts.steer || opts.result != nil {
+		return
+	}
+	session := strings.TrimSpace(opts.session)
+	var line string
+	switch delivery {
+	case "seen_active":
+		line = "Orchestrator delivered the message to %s, and the agent was seen taking it up."
+	case "dispatched":
+		line = "Orchestrator started a new turn in %s with the message; the agent has not been seen taking it up yet."
+	case "queued":
+		line = "Orchestrator queued the message for %s; delivery to the agent is not confirmed."
+	default:
+		line = "Orchestrator accepted the message for %s; delivery to the agent is not confirmed."
+	}
+	_, _ = fmt.Fprintf(c.deps.Out, line+"\n", session)
+}
+
 func (opts sendOptions) usage() error {
 	if opts.recoverOnly && !opts.steer {
 		return usageError{errors.New("usage: --recover-only requires --steer")}
@@ -194,13 +273,16 @@ func (opts sendOptions) usage() error {
 	return nil
 }
 
-func (c *commandContext) sendMessage(ctx context.Context, opts sendOptions) error {
+// sendMessage sends the message and, for a plain send, returns the daemon's
+// delivery state (empty from a daemon that does not report one). Steering
+// reports its own receipt and returns no state.
+func (c *commandContext) sendMessage(ctx context.Context, opts sendOptions) (string, error) {
 	if err := opts.usage(); err != nil {
-		return err
+		return "", err
 	}
 	session := strings.TrimSpace(opts.session)
 	if session == "" {
-		return usageError{errors.New("usage: --session is required")}
+		return "", usageError{errors.New("usage: --session is required")}
 	}
 	if opts.result != nil {
 		opts.result.SessionID = session
@@ -224,11 +306,11 @@ func (c *commandContext) sendMessage(ctx context.Context, opts sendOptions) erro
 	if !opts.steer {
 		req := sendAPIRequest{Message: message, SenderSessionID: sender, SenderName: name, UserAuthored: sender == "", ReceiptOnly: opts.plainReceipt}
 		if !opts.plainReceipt { // Session switch owns its follow-up send and retry policy.
-			return c.postJSON(ctx, path+"/send", req, nil)
+			return "", c.postJSON(ctx, path+"/send", req, nil)
 		}
 		return c.plainSend(ctx, path+"/send", session, req, opts.result)
 	}
-	return c.steerMessage(ctx, path, message, sender, name, strings.TrimSpace(opts.clientMessageID), opts.recoverOnly, opts.result)
+	return "", c.steerMessage(ctx, path, message, sender, name, strings.TrimSpace(opts.clientMessageID), opts.recoverOnly, opts.result)
 }
 
 func (c *commandContext) sender(ctx context.Context) (name, session string) {
@@ -272,6 +354,8 @@ func (c *commandContext) machineName(ctx context.Context) string {
 }
 
 type plainSendConfirmation struct {
+	// Delivery is what the daemon knew when it answered. Older daemons omit it.
+	Delivery  string          `json:"delivery"`
 	URL       string          `json:"url"`
 	OK        bool            `json:"ok"`
 	SessionID string          `json:"sessionId"`
@@ -298,14 +382,24 @@ func (ack plainSendConfirmation) confirms(session, submitted string) bool {
 	return *echo == submitted || (state == "accepted" && *echo == "")
 }
 
-func (c *commandContext) plainSend(ctx context.Context, path, session string, req sendAPIRequest, result *sendResult) error {
+func (c *commandContext) plainSend(ctx context.Context, path, session string, req sendAPIRequest, result *sendResult) (string, error) {
 	var ack plainSendConfirmation
 	err := c.postJSON(ctx, path, req, &ack)
 	var responseErr apiResponseError
-	state, detail := "unknown", "acceptance could not be confirmed; not resent"
 	if err == nil && ack.confirms(session, req.Message) {
-		state, detail = "accepted", "by daemon; agent action is not confirmed"
-	} else if errors.Is(err, errDaemonNotRunning) {
+		switch ack.Delivery {
+		case "", "seen_active", "dispatched", "queued":
+		default:
+			// A state this CLI does not know only says the daemon accepted it.
+			ack.Delivery = "accepted"
+		}
+		if result != nil {
+			result.State, result.URL, result.DeliveryState = "accepted", ack.URL, ack.Delivery
+		}
+		return ack.Delivery, nil
+	}
+	state, detail := "unknown", "acceptance could not be confirmed; not resent"
+	if errors.Is(err, errDaemonNotRunning) {
 		state, detail = "refused", "daemon is not running; not submitted"
 	} else if errors.As(err, &responseErr) {
 		// Some 409s follow a successful pane write. Treat only known pre-write rejections as refusals.
@@ -331,27 +425,16 @@ func (c *commandContext) plainSend(ctx context.Context, path, session string, re
 	}
 	var dry dryRunResult
 	if errors.As(err, &dry) {
-		return err
+		return "", err
 	}
 	if result != nil {
 		result.State = state
-		if state == "accepted" {
-			result.URL = ack.URL
+		if writeErr := writeJSON(c.deps.Out, result); writeErr != nil {
+			return "", writeErr
 		}
 	}
 	line := fmt.Sprintf("Plain send to %s: %s (%s).", session, state, detail)
-	if state != "accepted" {
-		if result != nil {
-			if writeErr := writeJSON(c.deps.Out, result); writeErr != nil {
-				return writeErr
-			}
-		}
-		return errors.New(line)
-	}
-	if result == nil {
-		_, err = fmt.Fprintln(c.deps.Out, line)
-	}
-	return err
+	return "", errors.New(line)
 }
 
 func (c *commandContext) steerMessage(

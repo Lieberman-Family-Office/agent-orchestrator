@@ -22,7 +22,13 @@ func fishSingleQuote(value string) string {
 	return "'" + strings.NewReplacer("\\", "\\\\", "'", "\\'").Replace(value) + "'"
 }
 
+// prepareCueCommand prints a Cue's command before running it: the terminal
+// otherwise shows only the typed dispatcher.
 func prepareCueCommand(dataDir string, argv []string, command string) (cueCommandDelivery, error) {
+	return prepareShellCommand(dataDir, argv, command, true)
+}
+
+func prepareShellCommand(dataDir string, argv []string, command string, echo bool) (cueCommandDelivery, error) {
 	result := cueCommandDelivery{input: command, cleanup: func() {}}
 	if len(argv) == 0 {
 		return result, nil
@@ -60,6 +66,11 @@ func prepareCueCommand(dataDir string, argv []string, command string) (cueComman
 		file = fishSingleQuote(filepath.ToSlash(result.file))
 		quoted = fishSingleQuote(command)
 		evaluation = "eval " + fishSingleQuote("set -e AO_CUE_COMMAND; "+command) + "\n"
+		// Full job control for this command gives it its own process group, as if typed, so its tab can name it.
+		evaluation = "if status is-interactive-job-control\n" +
+			"function _ao_cue_job_control --on-event fish_prompt\n" +
+			"status job-control interactive\nfunctions --erase _ao_cue_job_control\nend\n" +
+			"status job-control full\nend\n" + evaluation
 		result.input = "source " + file
 		script = "set -e AO_CUE_COMMAND\ncommand rm -- " + file + "; or return\n"
 	case "pwsh.exe", "powershell.exe":
@@ -72,7 +83,7 @@ func prepareCueCommand(dataDir string, argv []string, command string) (cueComman
 			"Add-History -InputObject ([pscustomobject]@{CommandLine=" + quoted + ";ExecutionStatus='Completed';StartExecutionTime=[datetime]::Now;EndExecutionTime=[datetime]::Now})\n" +
 			"if (Get-Module PSReadLine) { [Microsoft.PowerShell.PSConsoleReadLine]::AddToHistory(" + quoted + ") }\n"
 	}
-	if name != "pwsh.exe" && name != "powershell.exe" {
+	if echo && name != "pwsh.exe" && name != "powershell.exe" {
 		script += "printf '%s\\n' " + quoted + "\n"
 	}
 	if err := os.WriteFile(result.file, []byte(script+evaluation), 0o600); err != nil {

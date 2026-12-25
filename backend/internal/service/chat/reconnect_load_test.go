@@ -445,7 +445,7 @@ type reconnectLauncher struct {
 }
 
 func (l *reconnectLauncher) Agent(domain.AgentHarness) (ports.Agent, bool) { return nil, false }
-func (l *reconnectLauncher) QueueChatPrompt(context.Context, domain.SessionID, string, domain.SessionID) (string, error) {
+func (l *reconnectLauncher) QueueChatPrompt(context.Context, domain.SessionID, string, ports.PromptSender) (string, error) {
 	return "", errors.New("unexpected opening prompt during recovery")
 }
 func (l *reconnectLauncher) DrainChatQueue(ctx context.Context, id domain.SessionID) error {

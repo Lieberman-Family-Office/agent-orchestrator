@@ -161,7 +161,9 @@ test("queued image edits preserve attachments and the ordinary draft @T0", async
 	expect(edits[2].attachments).toBeUndefined();
 	expect(message.content).toHaveLength(1);
 	await page.getByRole("button", { name: "Edit queued message" }).click();
-	await page.getByLabel("Remove attachment-queue.png").click();
+	// Replacing the text deleted the inline chip, and its attachment went with it.
+	await expect(page.getByLabel("Remove Image 1", { exact: true })).toBeVisible();
+	await expect(page.getByLabel("Remove attachment-queue.png")).toHaveCount(0);
 	await page.getByLabel("Remove Image 1", { exact: true }).click();
 	await page.getByRole("button", { name: "Send message", exact: true }).click();
 	await expect.poll(() => edits.length).toBe(4);

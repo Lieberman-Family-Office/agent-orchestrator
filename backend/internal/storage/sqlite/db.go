@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,12 +45,15 @@ var migrationsFS embed.FS
 // foreign_keys enforces the cascades and the CDC triggers' lookups;
 // journal_size_limit (32 MiB, per connection) makes the writer cut the -wal file
 // back to that size when it resets the log, instead of leaving it at its
-// high-water mark until the last connection closes.
-const pragmas = "?_pragma=journal_mode(WAL)" +
+// high-water mark until the last connection closes;
+// wal_autocheckpoint keeps the writer from running checkpoints itself until the
+// log outgrows Store.StartCheckpoints.
+var pragmas = "?_pragma=journal_mode(WAL)" +
 	"&_pragma=busy_timeout(5000)" +
 	"&_pragma=foreign_keys(ON)" +
 	"&_pragma=synchronous(NORMAL)" +
-	"&_pragma=journal_size_limit(33554432)"
+	"&_pragma=journal_size_limit(33554432)" +
+	"&_pragma=wal_autocheckpoint(" + strconv.Itoa(sqlitestore.WriterCheckpointPages) + ")"
 
 const readOnlyPragmas = "?mode=ro" +
 	"&_pragma=busy_timeout(5000)" +
@@ -136,7 +140,8 @@ type timestampOpenOptions struct {
 }
 
 // Open opens (creating if absent) the SQLite database under dataDir and returns
-// a Store. It uses TWO pools against the same file:
+// a Store. Beside the checkpoint connection (Store.StartCheckpoints) it uses TWO
+// pools against the same file:
 //
 //   - a single WRITER connection (writeDB, MaxOpenConns=1): every write goes
 //     here, so a write and the CDC triggers' subqueries it fires always see the
@@ -186,6 +191,10 @@ func openWithTimestampOptions(dataDir string, opts timestampOpenOptions) (*Store
 			return nil, err
 		}
 	}
+	if err := copyBeforeArtifactVersionsMove(context.Background(), writeDB, dataDir); err != nil {
+		_ = writeDB.Close()
+		return nil, err
+	}
 	if err := migrate(writeDB); err != nil {
 		_ = writeDB.Close()
 		return nil, err
@@ -212,12 +221,21 @@ func openWithTimestampOptions(dataDir string, opts timestampOpenOptions) (*Store
 		}
 		slog.Info("timestamp startup fence completed", "duration", time.Since(started), "repaired", result.Repaired, "skipped", result.Skipped, "deleted", result.Deleted)
 	}
+	checkpointDB, err := sql.Open(opts.driver, dsn)
+	if err != nil {
+		_ = readDB.Close()
+		_ = writeDB.Close()
+		return nil, errors.Errorf("open sqlite checkpointer: %w", err)
+	}
+	checkpointDB.SetMaxOpenConns(1)
 	store, err := withSearchIndexPools(dataDir, dsn, writeDB, readDB)
 	if err != nil {
+		_ = checkpointDB.Close()
 		_ = readDB.Close()
 		_ = writeDB.Close()
 		return nil, err
 	}
+	store.StartCheckpoints(checkpointDB)
 	store.StartTimestampRepair(func(ctx context.Context) error {
 		if opts.repairDone != nil {
 			defer close(opts.repairDone)
@@ -594,6 +612,7 @@ WHERE kind = 'system' AND json_valid(detail_json)
 const (
 	providerCompletionIndexBridgeVersion   int64 = 20261022144835404
 	providerCompletionIndexUpstreamVersion int64 = 20261022144835405
+	artifactVersionsByIDVersion            int64 = 20261225053208824
 )
 
 // repairCustom0134MigrationHistory moves custom 190/191 and fork 195–197 to
@@ -611,7 +630,7 @@ func repairCustom0134MigrationHistory(db *sql.DB) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	applied := make(map[int64]int)
-	for _, version := range []int64{190, 191, 195, 196, 197, 198, 199, 200, 204, providerCompletionIndexBridgeVersion, providerCompletionIndexUpstreamVersion} {
+	for _, version := range []int64{190, 191, 195, 196, 197, 198, 199, 200, 204, providerCompletionIndexBridgeVersion, providerCompletionIndexUpstreamVersion, artifactVersionsByIDVersion} {
 		var state int
 		if err := tx.QueryRow(`SELECT COALESCE((SELECT is_applied FROM goose_db_version WHERE version_id=? ORDER BY id DESC LIMIT 1),0)`, version).Scan(&state); err != nil {
 			return err
@@ -639,11 +658,21 @@ func repairCustom0134MigrationHistory(db *sql.DB) error {
 			return errors.New("upstream migration 196 schema or identity is incomplete")
 		}
 		for kind, name := range map[string]string{"table": "session_artifact_versions", "index": "idx_session_artifact_versions_sha"} {
+			file := "0196_session_artifact_versions.sql"
 			var updates []string
 			if kind == "table" && applied[204] == 1 {
 				updates = append(updates, "0204_session_artifact_version_source.sql")
 			}
-			if err := validateMigrationObject(tx, "0196_session_artifact_versions.sql", kind, name, updates...); err != nil {
+			if applied[artifactVersionsByIDVersion] == 1 {
+				// This migration rebuilds the table from the older two and creates the index anew.
+				const rebuilt = "20261225053208824_artifact_versions_by_artifact_id.sql"
+				if kind == "table" {
+					updates = append(updates, "20261109094334974_session_artifacts.sql", rebuilt)
+				} else {
+					file = rebuilt
+				}
+			}
+			if err := validateMigrationObject(tx, file, kind, name, updates...); err != nil {
 				return err
 			}
 		}
@@ -2765,8 +2794,9 @@ func reconcileHarnessConstraint(db *sql.DB) error {
 	needsTau := !strings.Contains(schema, "'tau'")
 	needsMastraCode := !strings.Contains(schema, "'mastra-code'")
 	needsAnthropicNative := !strings.Contains(schema, "'anthropic-native'")
+	needsFreebuff := !strings.Contains(schema, "'freebuff'")
 	needsPerplexity := !strings.Contains(schema, "'perplexity'")
-	if !needsPerplexity && !needsAnthropicNative && !needsMastraCode && !needsNativeAssistant && !needsMemcode && !needsStakpak && !needsMuse && !needsKimchi && !needsPrimeAgent && !needsOMP && !needsGemini && !needsUnreal && !needsCodewhale && !needsMiMo && !needsDeepSeek && !needsOpenHands && !needsCommandCode && !needsDockerAgent && !needsFX && !needsOpenCodeV2 && !needsMiniMaxCode && !needsOpenInterpreter && !needsTau {
+	if !needsFreebuff && !needsPerplexity && !needsAnthropicNative && !needsMastraCode && !needsNativeAssistant && !needsMemcode && !needsStakpak && !needsMuse && !needsKimchi && !needsPrimeAgent && !needsOMP && !needsGemini && !needsUnreal && !needsCodewhale && !needsMiMo && !needsDeepSeek && !needsOpenHands && !needsCommandCode && !needsDockerAgent && !needsFX && !needsOpenCodeV2 && !needsMiniMaxCode && !needsOpenInterpreter && !needsTau {
 		return nil
 	}
 	if _, err := db.Exec(`PRAGMA writable_schema = ON`); err != nil {
@@ -2838,6 +2868,13 @@ func reconcileHarnessConstraint(db *sql.DB) error {
 		if _, err := db.Exec(`UPDATE sqlite_master SET sql = replace(sql, '''anthropic-native'', ', '') WHERE type = 'table' AND name = 'sessions'`); err != nil {
 			return errors.Errorf("schema repair: normalize Anthropic Native constraint: %w", err)
 		}
+	}
+	if !needsFreebuff {
+		// Freebuff's migration runs after Perplexity's, so it is last before 'fake' on a fresh database.
+		if _, err := db.Exec(`UPDATE sqlite_master SET sql = replace(sql, '''freebuff'', ', '') WHERE type = 'table' AND name = 'sessions'`); err != nil {
+			return errors.Errorf("schema repair: normalize Freebuff constraint: %w", err)
+		}
+		needsFreebuff = true
 	}
 	if !needsPerplexity {
 		if _, err := db.Exec(`UPDATE sqlite_master SET sql = replace(sql, '''perplexity'', ', '') WHERE type = 'table' AND name = 'sessions'`); err != nil {
@@ -2994,6 +3031,10 @@ func reconcileHarnessConstraint(db *sql.DB) error {
 	if needsPerplexity {
 		repairs = append(repairs, replacement{"'fake'))", "'perplexity', 'fake'))"})
 	}
+	// Freebuff's migration runs after Perplexity's, so it follows it.
+	if needsFreebuff {
+		repairs = append(repairs, replacement{"'fake'))", "'freebuff', 'fake'))"})
+	}
 	for _, r := range repairs {
 		if _, err := db.Exec(
 			`UPDATE sqlite_master
@@ -3032,7 +3073,7 @@ WHERE type = 'table' AND name = 'sessions'`,
 		return errors.Errorf("schema repair: sessions harness constraint is missing Unreal Agent and did not match known pre-Unreal-Agent schema")
 	}
 	if !strings.Contains(schema, "'mimo-code'") {
-		return errors.Errorf("schema repair: sessions harness constraint is missing MiMo Code and did not match known pre-MiMo-Code schema")
+		return errors.Errorf("schema repair: sessions harness constraint is missing MiMo Code and did not match known pre-MiMo-Code schema: %s", schema)
 	}
 	if !strings.Contains(schema, "'deepseek-harness'") {
 		return errors.Errorf("schema repair: sessions harness constraint is missing DeepSeek Harness and did not match known pre-DeepSeek schema")
@@ -3075,6 +3116,9 @@ WHERE type = 'table' AND name = 'sessions'`,
 	}
 	if !strings.Contains(schema, "'perplexity'") {
 		return errors.Errorf("schema repair: sessions harness constraint is missing Perplexity")
+	}
+	if !strings.Contains(schema, "'freebuff'") {
+		return errors.Errorf("schema repair: sessions harness constraint is missing Freebuff")
 	}
 	return nil
 }

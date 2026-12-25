@@ -16,7 +16,7 @@ function Board() {
 	const { t } = useTranslation();
 	useWorkspacePolling();
 	const { data } = useQuery(workspaceQueryOptions);
-	return <SessionsBoardGridView columns={boardKanbanColumnOrder.map(c => getKanbanColumnView(c, t))} labels={sessionsBoardLabels(t)} sessions={data?.find(p => p.id === "burst")?.sessions ?? []} renderSessionCard={session => <BoardSessionCardAdapter session={session} onOpen={() => {}} />} />;
+	return <SessionsBoardGridView columns={boardKanbanColumnOrder.map(c => getKanbanColumnView(c, t))} labels={sessionsBoardLabels(t, false)} sessions={data?.find(p => p.id === "burst")?.sessions ?? []} renderSessionCard={session => <BoardSessionCardAdapter session={session} onOpen={() => {}} />} />;
 }
 export function mount(url: string) {
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
