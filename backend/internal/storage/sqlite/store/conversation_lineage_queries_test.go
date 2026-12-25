@@ -196,6 +196,34 @@ func seedForkedConversation(t *testing.T, s *sqlite.Store) (conversationID strin
 	return conversation.ID, visibleTurns
 }
 
+func TestReconnectKeepsOnlyLiveIdentitiesOnTheVisibleLineage(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s := sqlitetest.MustOpenAt(t, dir)
+	id, _ := seedForkedConversation(t, s)
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ao.db"))
+	mustNoError(t, err)
+	defer db.Close()
+	_, err = db.Exec(`UPDATE conversation_turns SET state='completed';
+		UPDATE conversation_turns SET state='running', provider_input_text='never load this'
+		WHERE id IN ('turn-r00','turn-r24','turn-c04','turn-c05','turn-n01','turn-n02','turn-n03');
+		UPDATE conversation_turns SET rolled_back_at=requested_at WHERE id='turn-n02';
+		UPDATE conversation_turns SET provider_turn_id='' WHERE id='turn-n03'`)
+	mustNoError(t, err)
+	turns, err := s.LiveConversationTurns(ctx, id)
+	mustNoError(t, err)
+	var got []string
+	for _, turn := range turns {
+		got = append(got, turn.ID)
+		if turn.ProviderInputText != "" || turn.State != domain.TurnStateRunning {
+			t.Fatalf("unexpected reconnect payload: %+v", turn)
+		}
+	}
+	if !slices.Equal(got, []string{"turn-r00", "turn-c04", "turn-n01", "turn-n03"}) || turns[3].ProviderTurnID != "" {
+		t.Fatalf("live turns: %+v", turns)
+	}
+}
+
 func TestReplayActivitiesKeepLineageAndSeekCandidateIdentities(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -344,6 +372,13 @@ func TestQueueReadsSeekActiveTurnsAndInterruptTargets(t *testing.T) {
 		if len(running) != 0 {
 			t.Fatalf("%s returned settled turns as running: %v", stage, running)
 		}
+		_, err = q.ListPendingConversationInterruptTurns(ctx, id)
+		mustNoError(t, err)
+		probe.requireSeek(t, "conversation_turns", "(state=? AND conversation_id=?)")
+		mustNoError(t, q.FailReservedQueuedConversationTurns(ctx, gen.FailReservedQueuedConversationTurnsParams{
+			ConversationID: id, CompletedAt: sql.NullTime{Time: testNow, Valid: true},
+		}))
+		probe.requireSeek(t, "reserved", "(state=? AND conversation_id=?)")
 		if _, err := q.SelectNextQueuedConversationTurn(ctx, gen.SelectNextQueuedConversationTurnParams{ConversationID: id}); !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("%s empty queue: %v", stage, err)
 		}
@@ -365,7 +400,7 @@ func TestQueueReadsSeekActiveTurnsAndInterruptTargets(t *testing.T) {
 	running, err := q.ListVisibleRunningTurnsForConversation(ctx, id)
 	mustNoError(t, err)
 	probe.requireSeek(t, "conversation_turns", "(state=? AND conversation_id=?)")
-	if !slices.Equal(running, []string{"provider-live"}) {
+	if len(running) != 1 || running[0].ID != "live" || running[0].ProviderTurnID != "provider-live" {
 		t.Fatalf("running turns = %v", running)
 	}
 	next, err := q.SelectNextQueuedConversationTurn(ctx, gen.SelectNextQueuedConversationTurnParams{ConversationID: id})

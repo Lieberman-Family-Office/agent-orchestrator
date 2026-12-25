@@ -83,6 +83,8 @@ type Store interface {
 	ConversationMessageByClientID(ctx context.Context, conversationID, clientMessageID string) (domain.ConversationMessage, bool, error)
 	ConversationMessages(ctx context.Context, conversationID string) ([]domain.ConversationMessage, error)
 	ConversationTurns(ctx context.Context, conversationID string) ([]domain.ConversationTurn, error)
+	LiveConversationTurns(ctx context.Context, conversationID string) ([]domain.ConversationTurn, error)
+	ClaimLiveChat(ctx context.Context, claim ports.LiveChatClaim, now time.Time) error
 	ConversationReplayActivities(ctx context.Context, conversationID string, turnIDs, providerItemIDs []string) ([]domain.ConversationActivity, error)
 	ConversationActivities(ctx context.Context, conversationID string) ([]domain.ConversationActivity, error)
 	AppendRetryUserMessage(ctx context.Context, conversationID string, session domain.SessionID, generation string, msg domain.ConversationMessage, turnID, retryOfTurnID string, now time.Time) (bool, error)
@@ -698,11 +700,8 @@ func (c *Controller) owner() domain.ConversationOwner {
 	return domain.SessionConversationOwner(c.sessionID)
 }
 
-// restoreLiveTurnOwnership rebuilds the volatile busy gate from durable facts
-// before a replacement daemon publishes a reconnected controller. The provider
-// kept running while AO was detached, so forgetting this turn would let a new
-// Send start a second root turn on the same native conversation.
-func (c *Controller) restoreLiveTurnOwnership(turns []domain.ConversationTurn) string {
+// liveProviderTurnID preserves the first row on requested-time ties, as in the ordered snapshot.
+func liveProviderTurnID(turns []domain.ConversationTurn) string {
 	var latest *domain.ConversationTurn
 	for i := range turns {
 		turn := &turns[i]
@@ -716,9 +715,6 @@ func (c *Controller) restoreLiveTurnOwnership(turns []domain.ConversationTurn) s
 	if latest == nil {
 		return ""
 	}
-	c.pendingTurnID = latest.ProviderTurnID
-	c.ackedTurnID = latest.ProviderTurnID
-	c.state = ports.ChatControllerBusy
 	return latest.ProviderTurnID
 }
 

@@ -1068,10 +1068,13 @@ const failReservedQueuedConversationTurns = `-- name: FailReservedQueuedConversa
 UPDATE conversation_turns
 SET state = 'failed',
     error_message = 'queued delivery outcome is uncertain after controller reconnect',
-    completed_at = ?
-WHERE conversation_id = ?
-  AND state = 'queued'
-  AND promotion_started_at IS NOT NULL
+    completed_at = ?1
+WHERE rowid IN (
+    SELECT reserved.rowid FROM conversation_turns AS reserved INDEXED BY idx_conversation_turns_active_state
+    WHERE reserved.conversation_id = ?2
+      AND reserved.state IN ('queued', 'running') AND reserved.state = 'queued'
+      AND reserved.promotion_started_at IS NOT NULL
+)
 `
 
 type FailReservedQueuedConversationTurnsParams struct {
@@ -1188,6 +1191,27 @@ func (q *Queries) HasAcceptedConversationInterrupt(ctx context.Context, arg HasA
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
+}
+
+const hasCommittedPromptResult = `-- name: HasCommittedPromptResult :one
+SELECT EXISTS (
+    SELECT 1 FROM conversation_provider_events
+    WHERE conversation_id = ? AND branch_id = ? AND method = 'turn.completed'
+      AND provider_event_id = ? AND provider_event_id <> ''
+) AS committed
+`
+
+type HasCommittedPromptResultParams struct {
+	ConversationID  string
+	BranchID        string
+	ProviderEventID string
+}
+
+func (q *Queries) HasCommittedPromptResult(ctx context.Context, arg HasCommittedPromptResultParams) (bool, error) {
+	row := q.db.QueryRowContext(ctx, hasCommittedPromptResult, arg.ConversationID, arg.BranchID, arg.ProviderEventID)
+	var committed bool
+	err := row.Scan(&committed)
+	return committed, err
 }
 
 const hasConversationBranchTurns = `-- name: HasConversationBranchTurns :one
@@ -2193,8 +2217,8 @@ func (q *Queries) ListInterruptedSessions(ctx context.Context, jsonEach interfac
 }
 
 const listPendingConversationInterruptTurns = `-- name: ListPendingConversationInterruptTurns :many
-SELECT id, conversation_id, handled_by_session_id, provider_turn_id, controller_generation, state, error_message, requested_at, started_at, completed_at, diff_json, rolled_back_at, plan_json, branch_id, promotion_started_at, promoted_to_turn_id, retry_of_turn_id, handled_by_review_id, interrupt_target_provider_turn_id, interrupt_delivered, usage_limit_resets_at, usage_limit_auto_resume, usage_limit_resume_error, batched_input, provider_input_text, failure_code, batch_delivery_kind, batch_delivery_steer_id, artifacts_json, snapshot_coverage, snapshot_reason, released_after_sequence, released_rank, provider_switch_json FROM conversation_turns
-WHERE conversation_id = ? AND state = 'queued'
+SELECT id, conversation_id, handled_by_session_id, provider_turn_id, controller_generation, state, error_message, requested_at, started_at, completed_at, diff_json, rolled_back_at, plan_json, branch_id, promotion_started_at, promoted_to_turn_id, retry_of_turn_id, handled_by_review_id, interrupt_target_provider_turn_id, interrupt_delivered, usage_limit_resets_at, usage_limit_auto_resume, usage_limit_resume_error, batched_input, provider_input_text, failure_code, batch_delivery_kind, batch_delivery_steer_id, artifacts_json, snapshot_coverage, snapshot_reason, released_after_sequence, released_rank, provider_switch_json FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
+WHERE conversation_id = ? AND state IN ('queued', 'running') AND state = 'queued'
   AND promotion_started_at IS NULL AND rolled_back_at IS NULL
   AND interrupt_target_provider_turn_id <> ''
 ORDER BY requested_at, rowid
@@ -2438,7 +2462,10 @@ WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     JOIN conversation_branches AS branch ON branch.id = path.branch_id
     WHERE branch.parent_branch_id IS NOT NULL
 )
-SELECT conversation_turns.provider_turn_id FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
+SELECT conversation_turns.id, conversation_turns.provider_turn_id, conversation_turns.branch_id,
+       conversation_turns.handled_by_session_id, conversation_turns.handled_by_review_id,
+       conversation_turns.requested_at, conversation_turns.rolled_back_at
+FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
 JOIN active_path AS path ON path.branch_id = conversation_turns.branch_id
 WHERE conversation_turns.conversation_id = ?1
   AND conversation_turns.state IN ('queued', 'running')
@@ -2458,23 +2485,41 @@ WHERE conversation_turns.conversation_id = ?1
 ORDER BY conversation_turns.requested_at, conversation_turns.rowid
 `
 
+type ListVisibleRunningTurnsForConversationRow struct {
+	ID                 string
+	ProviderTurnID     string
+	BranchID           string
+	HandledBySessionID domain.SessionID
+	HandledByReviewID  sql.NullString
+	RequestedAt        time.Time
+	RolledBackAt       sql.NullTime
+}
+
 // The running turns visible on the active branch, in the same order as the
 // snapshot. Interrupt uses this exact projection when in-memory turn tracking
 // has lost what the UI is showing; nested provider turns mean more than one row
 // can legitimately be running at once, and Stop must not leave one behind.
-func (q *Queries) ListVisibleRunningTurnsForConversation(ctx context.Context, conversationID string) ([]string, error) {
+func (q *Queries) ListVisibleRunningTurnsForConversation(ctx context.Context, conversationID string) ([]ListVisibleRunningTurnsForConversationRow, error) {
 	rows, err := q.db.QueryContext(ctx, listVisibleRunningTurnsForConversation, conversationID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []string{}
+	items := []ListVisibleRunningTurnsForConversationRow{}
 	for rows.Next() {
-		var provider_turn_id string
-		if err := rows.Scan(&provider_turn_id); err != nil {
+		var i ListVisibleRunningTurnsForConversationRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ProviderTurnID,
+			&i.BranchID,
+			&i.HandledBySessionID,
+			&i.HandledByReviewID,
+			&i.RequestedAt,
+			&i.RolledBackAt,
+		); err != nil {
 			return nil, err
 		}
-		items = append(items, provider_turn_id)
+		items = append(items, i)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err

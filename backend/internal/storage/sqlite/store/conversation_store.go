@@ -95,7 +95,9 @@ func (s *Store) OpenNativeConversation(ctx context.Context, id string, scope dom
 // Reviewer identity, rather than the parent worker session, is the conversation
 // owner; a worker can therefore retain its own Chat narrative at the same time.
 func (s *Store) CreateReviewConversation(ctx context.Context, id, reviewID string, project domain.ProjectID, session domain.SessionID, now time.Time) (domain.ConversationRecord, error) {
-	s.writeMu.Lock()
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return domain.ConversationRecord{}, err
+	}
 	defer s.writeMu.Unlock()
 
 	var conversation domain.ConversationRecord
@@ -191,7 +193,9 @@ func (s *Store) createConversation(
 	ctx context.Context,
 	options conversationCreateOptions,
 ) (domain.ConversationRecord, error) {
-	s.writeMu.Lock()
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return domain.ConversationRecord{}, err
+	}
 	defer s.writeMu.Unlock()
 
 	scope := options.scope
@@ -998,7 +1002,9 @@ func (s *Store) RepairIncompleteConversationEdit(
 	conversationID string,
 	now time.Time,
 ) (repaired domain.ConversationBranch, restoredProviderOwner bool, err error) {
-	s.writeMu.Lock()
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return domain.ConversationBranch{}, false, err
+	}
 	defer s.writeMu.Unlock()
 
 	err = s.inTx(ctx, "repair incomplete conversation edit", func(q *gen.Queries) error {
@@ -2477,6 +2483,26 @@ func cleanupOwnedReviewControllerWork(
 	return true, nil
 }
 
+// LiveConversationTurns returns only the fields required for live provider adoption.
+func (s *Store) LiveConversationTurns(ctx context.Context, conversationID string) ([]domain.ConversationTurn, error) {
+	rows, err := s.conversationReader(ctx).ListVisibleRunningTurnsForConversation(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	turns := make([]domain.ConversationTurn, 0, len(rows))
+	for _, row := range rows {
+		if row.RolledBackAt.Valid {
+			continue
+		}
+		turns = append(turns, domain.ConversationTurn{
+			ID: row.ID, ConversationID: conversationID, BranchID: row.BranchID,
+			ProviderTurnID: row.ProviderTurnID, RequestedAt: row.RequestedAt, State: domain.TurnStateRunning,
+			HandledBySessionID: row.HandledBySessionID, HandledByReviewID: row.HandledByReviewID.String,
+		})
+	}
+	return turns, nil
+}
+
 // ListVisibleRunningTurnProviderIDs returns the same active-branch running turns,
 // in the same order, that a conversation snapshot exposes to clients. Interrupt
 // uses the full set because a root and nested provider turn may overlap; settling
@@ -2485,11 +2511,15 @@ func (s *Store) ListVisibleRunningTurnProviderIDs(
 	ctx context.Context,
 	conversationID string,
 ) ([]string, error) {
-	providerTurnIDs, err := s.qr.ListVisibleRunningTurnsForConversation(ctx, conversationID)
+	rows, err := s.qr.ListVisibleRunningTurnsForConversation(ctx, conversationID)
 	if err != nil {
 		return nil, errors.Errorf("list visible running turns for %s: %w", conversationID, err)
 	}
-	return providerTurnIDs, nil
+	ids := make([]string, len(rows))
+	for i, row := range rows {
+		ids[i] = row.ProviderTurnID
+	}
+	return ids, nil
 }
 
 // FixConversationApprovalMode saves a mode the user did not choose and keeps

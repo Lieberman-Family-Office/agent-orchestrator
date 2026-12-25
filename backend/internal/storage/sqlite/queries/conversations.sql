@@ -1036,7 +1036,10 @@ WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     JOIN conversation_branches AS branch ON branch.id = path.branch_id
     WHERE branch.parent_branch_id IS NOT NULL
 )
-SELECT conversation_turns.provider_turn_id FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
+SELECT conversation_turns.id, conversation_turns.provider_turn_id, conversation_turns.branch_id,
+       conversation_turns.handled_by_session_id, conversation_turns.handled_by_review_id,
+       conversation_turns.requested_at, conversation_turns.rolled_back_at
+FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
 JOIN active_path AS path ON path.branch_id = conversation_turns.branch_id
 WHERE conversation_turns.conversation_id = sqlc.arg(conversation_id)
   AND conversation_turns.state IN ('queued', 'running')
@@ -1495,8 +1498,8 @@ LIMIT 1;
 
 -- Reconnect recovers every accepted interrupt intent, not just the queue head.
 -- name: ListPendingConversationInterruptTurns :many
-SELECT * FROM conversation_turns
-WHERE conversation_id = ? AND state = 'queued'
+SELECT * FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
+WHERE conversation_id = ? AND state IN ('queued', 'running') AND state = 'queued'
   AND promotion_started_at IS NULL AND rolled_back_at IS NULL
   AND interrupt_target_provider_turn_id <> ''
 ORDER BY requested_at, rowid;
@@ -1753,10 +1756,13 @@ WHERE conversation_id = sqlc.arg(conversation_id)
 UPDATE conversation_turns
 SET state = 'failed',
     error_message = 'queued delivery outcome is uncertain after controller reconnect',
-    completed_at = ?
-WHERE conversation_id = ?
-  AND state = 'queued'
-  AND promotion_started_at IS NOT NULL;
+    completed_at = sqlc.arg(completed_at)
+WHERE rowid IN (
+    SELECT reserved.rowid FROM conversation_turns AS reserved INDEXED BY idx_conversation_turns_active_state
+    WHERE reserved.conversation_id = sqlc.arg(conversation_id)
+      AND reserved.state IN ('queued', 'running') AND reserved.state = 'queued'
+      AND reserved.promotion_started_at IS NOT NULL
+);
 
 -- The provider has accepted the guidance. Link the durable source to the AO turn
 -- that absorbed it and take it out of the queue in the same transaction that
@@ -2616,6 +2622,13 @@ INSERT OR IGNORE INTO conversation_provider_events (
     sqlc.arg(payload_json), sqlc.arg(received_at),
     COALESCE((SELECT active_branch_id FROM conversations WHERE id = sqlc.arg(conversation_id)), '')
 );
+
+-- name: HasCommittedPromptResult :one
+SELECT EXISTS (
+    SELECT 1 FROM conversation_provider_events
+    WHERE conversation_id = ? AND branch_id = ? AND method = 'turn.completed'
+      AND provider_event_id = ? AND provider_event_id <> ''
+) AS committed;
 
 -- name: SelectConversationProviderEvents :many
 WITH RECURSIVE active_path(branch_id, max_sequence) AS (

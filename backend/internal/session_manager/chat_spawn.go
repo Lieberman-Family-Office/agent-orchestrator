@@ -904,6 +904,10 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 				// Rebuilds continue the adopted import; its replay boundary is fixed.
 				rec.Metadata.ImportSource = metadata.ImportSource
 			}
+			if commitErr != nil && started.LiveReconnect {
+				// A spawn rollback would terminate the retained host after Chat detached it.
+				return ChatControllerCommit{}, errors.Errorf("%w: verify live chat owner: %w", ports.ErrChatRecoveryInconclusive, commitErr)
+			}
 			completionErr = commitErr
 			return ChatControllerCommit{
 				Conversation: committedConversation,

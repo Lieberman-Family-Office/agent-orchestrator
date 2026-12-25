@@ -430,6 +430,19 @@ func (l *generationClaimFailureLauncher) StartChat(ctx context.Context, cfg Chat
 	return ChatStarted{}, l.err
 }
 
+func TestLiveReconnectPublicationFailureNeverStopsRetainedProvider(t *testing.T) {
+	launcher := &recordingLauncher{liveReconnect: true, providerBoundary: &domain.ConversationBranch{ID: "unexpected"}}
+	m, st, _ := newChatManager(t, launcher)
+	rec := domain.SessionRecord{ID: "mer-1", ProjectID: chatTestProject, Kind: domain.KindWorker,
+		Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
+		Metadata: domain.SessionMetadata{Branch: "ao/mer-1/root", WorkspacePath: "/ws/mer-1", ProviderConversationID: "thread-1"}}
+	st.sessions[rec.ID] = rec
+	err := m.checkSessionHealth(t.Context(), rec)
+	if !errors.Is(err, ports.ErrChatRecoveryInconclusive) || len(launcher.stopped) != 0 || len(launcher.started) != 1 {
+		t.Fatalf("failed adoption: started=%d stopped=%v err=%v", len(launcher.started), launcher.stopped, err)
+	}
+}
+
 func TestReconcileLive_ChatReconnectPreservesActivity(t *testing.T) {
 	launcher := &recordingLauncher{liveReconnect: true}
 	m, st, _ := newChatManager(t, launcher)
