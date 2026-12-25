@@ -207,8 +207,8 @@ jobs:
       - name: Verify live ownership, replay and bounded recovery under contention
         working-directory: backend
         run: >-
-          go test -count=1 -run '^(TestServiceLiveReconnectKeepsDurableRunningTurnBusy|TestCodexReconnectWaitsBeforeConsumingHostReplay|TestReconnectRetainsCompletionUntilConsumerDrains|TestStrandedRepairDeadlineIncludesWriterWait|TestLiveClaimRepairsLegacyAuthenticationAtomicallyAcrossPages)$'
-          ./internal/service/chat ./internal/adapters/chatdriver/codexappserver ./internal/storage/sqlite/store
+          go test -count=1 -run '^(TestServiceLiveReconnectKeepsDurableRunningTurnBusy|TestCodexReconnectWaitsBeforeConsumingHostReplay|TestReconnectRetainsCompletionUntilConsumerDrains|TestStrandedRepair.*|TestLiveClaimRepairsLegacyAuthenticationAtomicallyAcrossPages|TestRecovery.*|TestUnavailableChatResumeGetsFreshReconnectOnlyWindow|TestQueuedRecovery.*|TestOnlyTheUsersResumeGreets)$'
+          ./internal/service/chat ./internal/adapters/chatdriver/codexappserver ./internal/storage/sqlite/store ./internal/session_manager ./internal/service/session
       - name: Check session performance at two history sizes
         working-directory: backend
         shell: bash

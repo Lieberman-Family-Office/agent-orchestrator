@@ -2,14 +2,42 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
+
+func TestStrandedRepairSeeksRunningRows(t *testing.T) {
+	_, session, id, path := guardedConversationFixture(t)
+	db, err := sql.Open("sqlite", "file:"+path)
+	mustNoError(t, err)
+	defer db.Close()
+	seedSettledTurns(t, db, id, session, 2000)
+	_, err = db.Exec(`INSERT INTO conversation_activities(id,conversation_id,turn_id,sequence,kind,status,created_at,updated_at)
+		SELECT id,conversation_id,id,rowid,'command','completed',requested_at,requested_at FROM conversation_turns`)
+	mustNoError(t, err)
+	probe := &lineageProbe{db: db}
+	q := gen.New(probe)
+	for _, analyzed := range []bool{false, true} {
+		if analyzed {
+			_, err = db.Exec("ANALYZE")
+			mustNoError(t, err)
+		}
+		mustNoError(t, q.SettleStrandedConversationActivities(t.Context(), gen.SettleStrandedConversationActivitiesParams{ConversationID: id, UpdatedAt: histClock}))
+		plan := probe.plan(t)
+		if !strings.Contains(plan, "idx_conversation_activities_pending (conversation_id=? AND kind=? AND status=?") ||
+			strings.Contains(plan, "SCAN owner") || strings.Contains(plan, "SEARCH owner USING INDEX idx_conversation_turns_order") {
+			t.Fatalf("repair must seek running activities and their owners:\n%s", plan)
+		}
+	}
+}
 
 // Older daemons stored a replayed provider notice ("You've hit your 5-hour
 // limit…") as a running row on a turn that had already settled, so every client

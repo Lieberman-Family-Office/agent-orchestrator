@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -280,6 +281,275 @@ func waitFor(t *testing.T, what string, done func() bool) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+type recoveryLauncher struct {
+	recordingLauncher
+	start func(context.Context, ChatStart) error
+}
+
+func (l *recoveryLauncher) StartChat(ctx context.Context, cfg ChatStart) (ChatStarted, error) {
+	return ChatStarted{}, l.start(ctx, cfg)
+}
+
+func TestRecoveryRetriesBeforeUnrelatedChecksFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, rt, _ := newLifecycleManager()
+		m.reconcileWorkers = 2
+		rec := startupChatRecord()
+		st.sessions[rec.ID] = rec
+		st.sessions["tui"] = domain.SessionRecord{ID: "tui", ProjectID: "mer", Metadata: domain.SessionMetadata{
+			RuntimeHandleID: "tui", Branch: "main", WorkspacePath: "/ws/tui",
+		}}
+		blocked := &stubbornAliveRuntime{fakeRuntime: rt, entered: make(chan domain.SessionID, 1), release: make(chan struct{})}
+		defer close(blocked.release)
+		m.runtime = blocked
+		launcher := &flakyStartupLauncher{failures: 1, err: ports.ErrChatRecoveryInconclusive}
+		m.chat = launcher
+		go func() { _ = m.ReconcileBackground(t.Context()) }()
+		<-blocked.entered
+		synctest.Wait()
+		if _, ok := m.AcquireSessionInput(rec.ID); ok || !m.SessionMutationInProgress(rec.ID) {
+			t.Fatal("retry backoff opened the session to input or the reaper")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if launcher.attemptCount() != 2 || m.SessionStatusReadiness(rec) != "ready" {
+			t.Fatal("a blocked runtime delayed an unrelated chat retry")
+		}
+	})
+}
+
+func TestRecoveryDoesNotBlockOnAnotherSessionsInput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _, _ := newLifecycleManager()
+		launcher := &healthCheckLauncher{}
+		m.chat = launcher
+		for _, id := range []domain.SessionID{"a", "b", "c"} {
+			rec := startupChatRecord()
+			rec.ID = id
+			if id == "c" {
+				rec.Kind, rec.Activity.State = domain.KindOrchestrator, domain.ActivityActive
+			}
+			st.sessions[id] = rec
+		}
+		release, ok := m.AcquireSessionInput("a")
+		if !ok {
+			t.Fatal("initial input refused")
+		}
+		defer release()
+		go func() { _ = m.ReconcileBackground(t.Context()) }()
+		synctest.Wait()
+		if len(launcher.checks) != 2 || launcher.checks[0].SessionID != "c" || launcher.checks[1].SessionID != "b" {
+			t.Fatalf("checks while a is draining: %+v", launcher.checks)
+		}
+		if !m.SessionMutationInProgress("a") {
+			t.Fatal("draining session lost its fence")
+		}
+		release()
+		synctest.Wait()
+		if len(launcher.checks) != 3 || launcher.checks[2].SessionID != "a" {
+			t.Fatal("drained session did not resume")
+		}
+	})
+}
+
+func TestRecoveryResumePromotesAndJoinsWithoutRelaunch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _, ws := newLifecycleManager()
+		for _, id := range []domain.SessionID{"a", "b", "c"} {
+			rec := startupChatRecord()
+			rec.ID = id
+			st.sessions[id] = rec
+		}
+		launcher := &lateViewLauncher{started: make(chan struct{}), release: make(chan struct{})}
+		m.chat = launcher
+		done := make(chan error, 1)
+		go func() { done <- m.ReconcileBackground(t.Context()) }()
+		<-launcher.started
+		ctx, cancel := context.WithCancel(t.Context())
+		abandoned := make(chan error, 1)
+		go func() { _, err := m.ResumeAgentWithMode(ctx, "c"); abandoned <- err }()
+		joined := make(chan RestoreResult, 1)
+		go func() {
+			result, err := m.ResumeAgentWithMode(t.Context(), "c")
+			if err != nil {
+				t.Errorf("join: %v", err)
+			}
+			joined <- result
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		close(launcher.release)
+		if err := <-abandoned; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled waiter: %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if got := <-joined; !got.LiveReconnect || got.Session.ID != "c" || got.Mode != RestoreModeNative {
+			t.Fatalf("wrong reconnect result: %+v", got)
+		}
+		if len(launcher.checks) != 3 || launcher.checks[1].SessionID != "c" || !launcher.checks[1].ReconnectOnly || len(ws.restoreConfigs) != 0 {
+			t.Fatalf("Resume did not advance exactly one live check: %+v", launcher.checks)
+		}
+	})
+}
+
+func TestRecoveryBudgetIncludesQueueAndNeverOverlapsLateAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _, _ := newLifecycleManager()
+		first, queued := startupChatRecord(), startupChatRecord()
+		first.ID, queued.ID = "first", "queued"
+		st.sessions[first.ID], st.sessions[queued.ID] = first, queued
+		var attempts []ChatStart
+		release := make(chan struct{})
+		m.chat = &recoveryLauncher{start: func(ctx context.Context, cfg ChatStart) error {
+			attempts = append(attempts, cfg)
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 8*time.Second {
+				t.Errorf("attempt deadline: %v", deadline)
+			}
+			<-ctx.Done()
+			<-release
+			return ctx.Err()
+		}}
+		done := make(chan error, 1)
+		go func() { done <- m.ReconcileBackground(t.Context()) }()
+		synctest.Wait()
+		time.Sleep(31 * time.Second)
+		synctest.Wait()
+		if m.SessionStatusReadiness(queued) != "unavailable" || m.SessionMutationInProgress(queued.ID) {
+			t.Error("queued check received a new deadline instead of expiring")
+		}
+		if m.SessionStatusReadiness(first) != "checking" || !m.SessionMutationInProgress(first.ID) {
+			t.Error("canceled but unreleased attempt lost its fence")
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(attempts) != 1 || m.SessionStatusReadiness(first) != "unavailable" {
+			t.Fatalf("attempts = %d, readiness = %s", len(attempts), m.SessionStatusReadiness(first))
+		}
+	})
+}
+
+func TestUnavailableChatResumeGetsFreshReconnectOnlyWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _, ws := newLifecycleManager()
+		rec := startupChatRecord()
+		st.sessions[rec.ID] = rec
+		launcher := &flakyStartupLauncher{failures: 3, err: context.DeadlineExceeded}
+		m.chat = launcher
+		if err := m.ReconcileBackground(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(31 * time.Second)
+		synctest.Wait()
+		if launcher.attemptCount() != 3 || m.SessionStatusReadiness(rec) != "unavailable" {
+			t.Fatal("automatic recovery did not stop after three attempts")
+		}
+		result, err := m.ResumeAgentWithMode(t.Context(), rec.ID)
+		if err != nil || !result.LiveReconnect || launcher.attemptCount() != 4 || !launcher.attempts[3].ReconnectOnly || len(ws.restoreConfigs) != 0 || len(launcher.turns) != 0 {
+			t.Fatalf("Resume must only adopt the retained chat: err=%v checks=%d", err, launcher.attemptCount())
+		}
+	})
+}
+
+func TestQueuedRecoveryYieldsToStopAndRejectsOwnerChanges(t *testing.T) {
+	for _, change := range []string{"stop", "generation", "branch", "permissions"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, st, _, _ := newLifecycleManager()
+				rec := startupChatRecord()
+				st.sessions[rec.ID] = rec
+				launcher := &flakyStartupLauncher{failures: 1, err: context.DeadlineExceeded}
+				m.chat = launcher
+				if err := m.ReconcileBackground(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				switch change {
+				case "stop":
+					if _, err := m.ExitAgent(t.Context(), rec.ID); err != nil {
+						t.Fatal(err)
+					}
+				case "generation":
+					rec.Metadata.ControllerGeneration = "replacement"
+				case "branch":
+					rec.Metadata.Branch = "other"
+				case "permissions":
+					rec.Metadata.Permissions = ports.PermissionModeAuto
+				}
+				if change != "stop" {
+					st.sessions[rec.ID] = rec
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if launcher.attemptCount() != 1 || m.SessionMutationInProgress(rec.ID) {
+					t.Fatal("retry retained ownership after a conflicting change")
+				}
+			})
+		})
+	}
+}
+
+type claimedRecoveryLauncher struct {
+	recoveryLauncher
+	liveGeneration string
+}
+
+func (l *claimedRecoveryLauncher) HasLiveChatGeneration(_ domain.SessionID, generation string) bool {
+	return generation != "" && l.liveGeneration == generation
+}
+
+func (l *claimedRecoveryLauncher) HasLiveChatController(domain.SessionID) bool {
+	return l.liveGeneration != ""
+}
+
+func TestRecoveryChecksExactPublicationAfterUncertainClaim(t *testing.T) {
+	for _, outcome := range []string{"published", "claimed", "superseded"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, st, _, _ := newLifecycleManager()
+				rec := startupChatRecord()
+				rec.Metadata.ControllerGeneration = "old"
+				st.sessions[rec.ID] = rec
+				launcher := &claimedRecoveryLauncher{}
+				m.chat = launcher
+				var checks []ChatStart
+				launcher.start = func(_ context.Context, cfg ChatStart) error {
+					checks = append(checks, cfg)
+					if !cfg.ReconnectOnly || cfg.ControllerGeneration == "" || cfg.ExpectedControllerOwner != rec.ControllerOwner() {
+						t.Error("attempt did not fence the observed owner and reserve its own generation")
+					}
+					rec.Metadata.ControllerGeneration = cfg.ControllerGeneration
+					st.sessions[rec.ID] = rec
+					if outcome == "published" || len(checks) == 2 {
+						launcher.liveGeneration = cfg.ControllerGeneration
+					} else if outcome == "superseded" {
+						launcher.liveGeneration = "another-generation"
+					}
+					return context.DeadlineExceeded
+				}
+				if err := m.ReconcileBackground(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				want, readiness := 1, "ready"
+				if outcome == "claimed" {
+					want = 2
+				} else if outcome == "superseded" {
+					readiness = "unavailable"
+				}
+				if len(checks) != want || m.SessionStatusReadiness(rec) != readiness {
+					t.Fatalf("attempts=%d readiness=%s", len(checks), m.SessionStatusReadiness(rec))
+				}
+			})
+		})
 	}
 }
 

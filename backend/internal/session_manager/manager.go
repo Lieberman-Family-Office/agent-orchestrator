@@ -384,8 +384,9 @@ const (
 
 // RestoreResult is the command result for a restored session.
 type RestoreResult struct {
-	Session domain.SessionRecord
-	Mode    RestoreMode
+	Session       domain.SessionRecord
+	Mode          RestoreMode
+	LiveReconnect bool // An adopted controller must not receive a new greeting.
 }
 
 // Store is the persistence surface needed by the internal session Manager.
