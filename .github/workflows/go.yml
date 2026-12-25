@@ -196,14 +196,17 @@ jobs:
           ../.github/scripts/go-test-parallel.sh 4 "${storage_pkgs[@]}"
 
   session-benchmarks:
-    if: inputs.windows && github.event_name == 'pull_request'
+    if: inputs.windows || contains(inputs.storage_packages, './internal/service/chat')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-go-cached
         with:
           name: backend-core-0
+      - name: Verify retained turn ownership without history reads
+        working-directory: backend
+        run: go test -count=1 -run '^TestServiceLiveReconnectKeepsDurableRunningTurnBusy$' ./internal/service/chat
       - name: Check session performance at two history sizes
         working-directory: backend
         shell: bash

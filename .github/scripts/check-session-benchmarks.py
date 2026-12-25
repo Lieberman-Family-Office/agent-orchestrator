@@ -19,13 +19,15 @@ def metric(case, unit):
     return value
 
 
-for count in (53306, 106612):
-    metric(f"BenchmarkQueueLookup/{count}", "allocs/op")
+def check_growth(benchmark, unit, ratio):
+    small = metric(f"{benchmark}/53306", unit)
+    large = metric(f"{benchmark}/106612", unit)
+    if large > small * ratio:
+        sys.exit(f"{benchmark} grew from {small} to {large} {unit}")
 
-small = metric("BenchmarkSessionHistoryLatestPage/53306", "B/op")
-large = metric("BenchmarkSessionHistoryLatestPage/106612", "B/op")
-if large > small * 1.5:
-    sys.exit(f"History allocations grew from {small} to {large} B/op for one exchange")
+
+check_growth("BenchmarkQueueLookup", "allocs/op", 1.2)
+check_growth("BenchmarkSessionHistoryLatestPage", "B/op", 1.5)
 
 full = metric("BenchmarkSessionListArtifacts/summary=false", "bytes/response")
 summary = metric("BenchmarkSessionListArtifacts/summary=true", "bytes/response")

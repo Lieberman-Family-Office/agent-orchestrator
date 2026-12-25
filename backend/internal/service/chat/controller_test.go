@@ -6835,6 +6835,12 @@ func TestServiceLiveReconnectSkipsSettledHistoryBarrier(t *testing.T) {
 	}
 }
 
+type liveOnlyStore struct{ *sqlite.Store }
+
+func (liveOnlyStore) ConversationTurns(context.Context, string) ([]domain.ConversationTurn, error) {
+	return nil, errors.New("live reconnect read settled turn history")
+}
+
 func TestServiceLiveReconnectKeepsDurableRunningTurnBusy(t *testing.T) {
 	st := openStore(t)
 	reader := fullSnapshotReader(st)
@@ -6886,7 +6892,7 @@ func TestServiceLiveReconnectKeepsDurableRunningTurnBusy(t *testing.T) {
 		fakeConversation: newFakeConversation(),
 	}}
 	second := chatsvc.New(chatsvc.Options{
-		Store: st, Sessions: st,
+		Store: liveOnlyStore{st}, Sessions: st,
 		Reader: chatsvc.SnapshotReaderFunc(func(context.Context, string) (chatsvc.ConversationRows, error) {
 			return chatsvc.ConversationRows{}, errors.New("full history is unavailable during reconnect")
 		}),
