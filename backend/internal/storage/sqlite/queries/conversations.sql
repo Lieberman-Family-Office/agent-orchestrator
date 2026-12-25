@@ -852,37 +852,49 @@ WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
   AND turn_id = sqlc.arg(turn_id)
   AND kind = 'plan';
 
--- Settle rows on finished turns and idle compactions with no restored outcome.
--- name: SettleStrandedConversationActivities :exec
+-- Capture only unresolved display rows, never commands or transcript payloads.
+-- AO actions have their own completion clock. Pending questions stay open.
+-- name: SelectStrandedActivities :many
+SELECT a.id, a.revision, a.sequence, a.branch_id, a.turn_id,
+       CAST(COALESCE(owner.state, '') AS TEXT) AS owner_state,
+       CAST(COALESCE(CASE WHEN a.turn_id IS NULL AND json_valid(a.detail_json)
+            THEN json_extract(a.detail_json, '$.parentProviderItemId') END, '') AS TEXT) AS parent_item
+FROM conversation_activities AS a INDEXED BY idx_conversation_activities_pending
+LEFT JOIN conversation_turns AS owner ON owner.id = a.turn_id AND owner.conversation_id = a.conversation_id
+WHERE a.conversation_id = sqlc.arg(conversation_id) AND a.status = 'running'
+  AND a.kind IN ('command','file_change','plan','reasoning','approval','usage','error','system','mcp_tool','auto_review','user_input')
+  AND a.sequence <= sqlc.arg(cutoff)
+  AND (owner.state IN ('completed','recovered','interrupted','failed','cancelled') OR
+       (a.turn_id IS NULL AND CASE WHEN json_valid(a.detail_json) THEN
+          (a.kind = 'system' AND sqlc.arg(allow_compaction) = 1 AND json_extract(a.detail_json, '$.event') = 'compaction')
+          OR (COALESCE(json_extract(a.detail_json, '$.parentProviderItemId'), '') <> '' AND EXISTS (
+              SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
+              WHERE run.conversation_id = a.conversation_id AND run.sequence <= sqlc.arg(cutoff)
+                AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
+                AND json_extract(run.detail_json, '$.parentProviderItemId') = json_extract(a.detail_json, '$.parentProviderItemId')
+          )) END))
+LIMIT sqlc.arg(batch_limit);
+
+-- Recheck the original row and evidence, including a child's launch, under the writer.
+-- name: SettleStrandedConversationActivity :exec
 UPDATE conversation_activities
-SET status = CASE WHEN turn_id IS NULL THEN 'failed'
-    ELSE CASE (SELECT settled.state FROM conversation_turns AS settled WHERE settled.id = conversation_activities.turn_id)
-        WHEN 'completed' THEN 'completed'
-        WHEN 'recovered' THEN 'recovered'
-        WHEN 'interrupted' THEN 'cancelled'
-        ELSE 'failed'
-    END END,
-    detail_json = CASE WHEN turn_id IS NULL
-        THEN json_set(detail_json, '$.error', 'No result reported')
-        ELSE detail_json END,
-    revision = revision + 1,
-    updated_at = sqlc.arg(updated_at)
-WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
-  AND status = 'running'
-  -- An AO action runs on the daemon's clock, not the turn's: one recorded after
-  -- its turn settled is still in flight, and its terminal update skips a row that
-  -- is no longer running, so settling it here would lose the real outcome.
-  AND kind <> 'ao_action'
-  AND (turn_id IN (
-      -- Every settled turn in the conversation, including turns an earlier
-      -- session handled before a handoff kept them in this timeline.
-      SELECT owner.id FROM conversation_turns AS owner
-      WHERE owner.conversation_id = sqlc.arg(conversation_id)
-        AND owner.state IN ('completed', 'recovered', 'interrupted', 'failed', 'cancelled')
-  ) OR (
-      turn_id IS NULL AND kind = 'system'
-      AND json_extract(detail_json, '$.event') = 'compaction'
-  ));
+SET status = sqlc.arg(status), revision = revision + 1, updated_at = sqlc.arg(updated_at),
+    detail_json = CASE WHEN turn_id IS NULL AND kind = 'system' AND json_valid(detail_json)
+        AND json_extract(detail_json, '$.event') = 'compaction'
+        THEN json_set(detail_json, '$.error', 'No result reported') ELSE detail_json END
+WHERE conversation_activities.id = sqlc.arg(id) AND conversation_activities.conversation_id = sqlc.arg(conversation_id)
+  AND conversation_activities.branch_id = sqlc.arg(branch_id) AND conversation_activities.sequence = sqlc.arg(sequence)
+  AND conversation_activities.revision = sqlc.arg(revision) AND conversation_activities.status = 'running'
+  AND conversation_activities.kind <> 'ao_action' AND conversation_activities.turn_id IS sqlc.narg(turn_id)
+  AND (EXISTS (SELECT 1 FROM conversation_turns AS owner WHERE owner.id = conversation_activities.turn_id
+       AND owner.conversation_id = sqlc.arg(conversation_id) AND owner.state = sqlc.arg(owner_state))
+    OR (turn_id IS NULL AND sqlc.arg(parent_item) = '' AND kind = 'system')
+    OR (turn_id IS NULL AND sqlc.arg(parent_item) <> '' AND EXISTS (
+        SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
+        WHERE run.conversation_id = sqlc.arg(conversation_id) AND run.sequence <= sqlc.arg(cutoff)
+          AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
+          AND json_extract(run.detail_json, '$.parentProviderItemId') = sqlc.arg(parent_item)
+    )));
 
 -- A background child's run (a SubagentRun row under its launch) carries no
 -- turn, and so can its steps, since the child runs on its own clock: none of
@@ -903,10 +915,9 @@ WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
   AND json_valid(detail_json)
   AND COALESCE(json_extract(detail_json, '$.parentProviderItemId'), '') <> ''
   AND EXISTS (
-      SELECT 1 FROM conversation_activities AS run
+      SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
       WHERE run.conversation_id = conversation_activities.conversation_id
-        AND json_valid(run.detail_json)
-        AND json_extract(run.detail_json, '$.providerToolName') = 'SubagentRun'
+        AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
         AND json_extract(run.detail_json, '$.parentProviderItemId') =
             json_extract(conversation_activities.detail_json, '$.parentProviderItemId')
   );

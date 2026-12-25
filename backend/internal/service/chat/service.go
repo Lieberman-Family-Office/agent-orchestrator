@@ -1237,6 +1237,9 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 			modeChanged = true
 		}
 		if modeChanged {
+			if cfg.ReconnectOnly {
+				return nil, ports.ErrChatLaunchChanged
+			}
 			// A provider still running from before was launched in the old mode,
 			// and some agents (Cursor, Grok) refuse to be adopted in another one.
 			// Stop it so this resume launches a fresh one in the new mode.
@@ -1253,12 +1256,6 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 			}
 			if err != nil {
 				return nil, errors.Errorf("record orchestrator permissions: %w", err)
-			}
-			if cfg.ReconnectOnly {
-				// The provider it would reconnect to is gone; the next start launches
-				// one. Close what the stopped provider left open first.
-				s.settleOrphanedWork(ctx, cfg.SessionID, conversation.ID, resumingActiveBranch)
-				return nil, errors.Errorf("%w: %w", ports.ErrChatHostNotRunning, ports.ErrChatLaunchChanged)
 			}
 		}
 	}
@@ -1577,11 +1574,16 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		// reports them as failed, so they must not stay open.
 		s.failOrphanedRequests(ctx, cfg.SessionID, conversation.ID, s.now())
 	}
+	var finishRepair func(context.Context) error
 	if liveReconnect {
-		// Display-only cleanup must not consume the deadline for replay activation.
+		// Only rows proven stale before replay may be finished in the background.
 		repairCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-		s.settleStrandedActivities(repairCtx, cfg.SessionID, conversation.ID)
+		var repairErr error
+		finishRepair, repairErr = s.store.RepairLiveActivities(repairCtx, owner, conversation, generation, liveTurnID == "", s.now())
 		cancel()
+		if repairErr != nil {
+			s.log.Warn("chat activity repair incomplete", "session", cfg.SessionID, "deferred", finishRepair != nil, "error", repairErr)
+		}
 	} else {
 		s.settleStrandedActivities(ctx, cfg.SessionID, conversation.ID)
 	}
@@ -1866,8 +1868,21 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	// conversation now; a restart must not put them back over a later change.
 	cfg.FastMode, cfg.AutoCompactWindow = false, ""
 	s.startConfigs[owner] = cloneStartConfig(cfg)
+	if finishRepair != nil {
+		controller.bgWG.Add(1)
+	}
 	controller.start()
 	s.mu.Unlock()
+	if finishRepair != nil {
+		go func() {
+			defer controller.bgWG.Done()
+			ctx, cancel := context.WithTimeout(controller.bgCtx, 5*time.Second)
+			defer cancel()
+			if err := finishRepair(ctx); err != nil && ctx.Err() == nil {
+				s.log.Warn("deferred chat activity repair stopped", "session", cfg.SessionID, "error", err)
+			}
+		}()
+	}
 	if owner.Kind == domain.ConversationOwnerSession {
 		// A live reconnect can bring back tasks that kept running.
 		s.publishBackgroundTasksChanged(cfg.SessionID)

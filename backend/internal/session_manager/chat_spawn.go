@@ -781,7 +781,7 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 	if !reconnectOnly {
 		routeTracker.update(ctx, rec.Harness, env)
 	}
-	_, err = m.chat.StartChat(ctx, ChatStart{
+	started, err := m.chat.StartChat(ctx, ChatStart{
 		ReconnectOnly:           reconnectOnly,
 		SessionID:               rec.ID,
 		ProjectID:               rec.ProjectID,
@@ -946,7 +946,7 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 	}
 	// Native continuity: the provider still holds the conversation, so the agent
 	// resumes with its own history rather than a replayed prompt.
-	return RestoreResult{Session: restored, Mode: RestoreModeNative}, nil
+	return RestoreResult{Session: restored, Mode: RestoreModeNative, LiveReconnect: started.LiveReconnect}, nil
 }
 
 func (m *Manager) requireChatLogin(ctx context.Context, id domain.SessionID, err error) {

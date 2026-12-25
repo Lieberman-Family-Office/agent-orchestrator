@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -30,11 +31,20 @@ func TestStrandedRepairSeeksRunningRows(t *testing.T) {
 			_, err = db.Exec("ANALYZE")
 			mustNoError(t, err)
 		}
-		mustNoError(t, q.SettleStrandedConversationActivities(t.Context(), gen.SettleStrandedConversationActivitiesParams{ConversationID: id, UpdatedAt: histClock}))
-		plan := probe.plan(t)
-		if !strings.Contains(plan, "idx_conversation_activities_pending (conversation_id=? AND kind=? AND status=?") ||
-			strings.Contains(plan, "SCAN owner") || strings.Contains(plan, "SEARCH owner USING INDEX idx_conversation_turns_order") {
-			t.Fatalf("repair must seek running activities and their owners:\n%s", plan)
+		rows, err := q.SelectStrandedActivities(t.Context(), gen.SelectStrandedActivitiesParams{ConversationID: id, Cutoff: 2000, AllowCompaction: true, BatchLimit: 64})
+		mustNoError(t, err)
+		if len(rows) != 0 {
+			t.Fatalf("read %d settled rows", len(rows))
+		}
+		probe.requireSeek(t, "a", "idx_conversation_activities_pending (conversation_id=? AND kind=? AND status=?")
+		probe.requireSeek(t, "owner", "(id=?)")
+		probe.requireSeek(t, "run", "idx_conversation_activities_child_run (conversation_id=? AND <expr>=?)")
+		var schema string
+		mustNoError(t, db.QueryRow(`SELECT sql FROM sqlite_master WHERE name='conversation_activities'`).Scan(&schema))
+		_, kinds, ok := strings.Cut(schema, "kind IN (")
+		kinds, _, closed := strings.Cut(kinds, ")")
+		if !ok || !closed || !strings.Contains(probe.query, "a.kind IN ("+strings.ReplaceAll(strings.ReplaceAll(kinds, " ", ""), ",'ao_action'", "")+")") {
+			t.Fatalf("repair kinds differ from schema: %s", kinds)
 		}
 	}
 }
@@ -163,6 +173,61 @@ func TestSettleStrandedActivitiesMatchesTurnSettlement(t *testing.T) {
 		if shown, ok := before[id]; ok && after[id].Revision != shown.Revision {
 			t.Errorf("finished row on a %s turn was rewritten: revision %d -> %d", state, shown.Revision, after[id].Revision)
 		}
+	}
+}
+
+func TestStrandedRepairRechecksRevisionAndOwner(t *testing.T) {
+	ctx := t.Context()
+	s, session, id := conversationFixture(t)
+	owner := domain.SessionConversationOwner(session)
+	put := func(item string, detail string) {
+		t.Helper()
+		mustNoError(t, s.UpsertActivity(ctx, id, "", domain.ConversationActivity{
+			ID: item, ProviderItemID: item, Kind: domain.ActivityKindSystem, Status: domain.ActivityStatusRunning, Detail: []byte(detail),
+		}, histClock))
+	}
+	const compaction = `{"event":"compaction"}`
+	for i := range 67 {
+		put(fmt.Sprint(i), compaction)
+	}
+	conv, err := s.ConversationForSession(ctx, session)
+	mustNoError(t, err)
+	repair := func(idle bool) func(context.Context) error {
+		t.Helper()
+		finish, err := s.RepairLiveActivities(ctx, owner, conv, "gen-1", idle, histClock)
+		mustNoError(t, err)
+		return finish
+	}
+	if repair(false) != nil {
+		t.Fatal("active compaction scheduled for repair")
+	}
+	finish := repair(true)
+	if finish == nil {
+		t.Fatal("large backlog did not yield after a bounded batch")
+	}
+	var waiting []string
+	for item, a := range activitiesByID(t, s, id) {
+		if a.Status == domain.ActivityStatusRunning {
+			waiting = append(waiting, item)
+		}
+	}
+	if len(waiting) != 3 {
+		t.Fatalf("pending after one batch: %d", len(waiting))
+	}
+	put(waiting[0], `{"event":"compaction","tokensBefore":12}`)
+	put("after-replay", compaction)
+	mustNoError(t, finish(ctx))
+	after := activitiesByID(t, s, id)
+	if after[waiting[0]].Status != domain.ActivityStatusRunning || after[waiting[1]].Status != domain.ActivityStatusFailed || after["after-replay"].Status != domain.ActivityStatusRunning {
+		t.Fatal("deferred repair did not respect pre-replay revisions and cutoff")
+	}
+	for i := range 67 {
+		put(fmt.Sprint(i), compaction)
+	}
+	finish = repair(true)
+	mustNoError(t, s.ClaimChatControllerGeneration(ctx, session, "new-owner"))
+	if finish == nil || finish(ctx) == nil {
+		t.Fatal("superseded owner continued activity repair")
 	}
 }
 

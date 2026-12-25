@@ -22,9 +22,11 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/acp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/persistenthost"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
 	sessionsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
+	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
 
@@ -247,6 +249,7 @@ func (f *reconnectFixture) prepare(t *testing.T) {
 		if _, err := st.CreateSession(ctx, domain.SessionRecord{
 			ID: id, ProjectID: testProject, Kind: kind, Harness: domain.HarnessOpenCode,
 			Mode: domain.SessionModeChat, CreatedAt: now, UpdatedAt: now,
+			Metadata: domain.SessionMetadata{WorkspacePath: f.Workspace, Branch: "main"},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -356,6 +359,8 @@ func (f *reconnectFixture) seedHistory(ctx context.Context, t *testing.T) {
 	}
 	h := f.Hosts[0]
 	at := time.Now().UTC()
+	exec(75-reconnectProviders, `UPDATE sessions SET hibernated_at=? WHERE provider_conversation_id=''`, at)
+	exec(1, `UPDATE sessions SET activity_state='active' WHERE id=?`, h.Session)
 	turns, messages := settledTurns*f.Scale, settledMessages*f.Scale
 	activities, completions := settledActivities*f.Scale, 40184*f.Scale
 	var parent any
@@ -429,6 +434,33 @@ func (sample reconnectSample) emit(t *testing.T) {
 	fmt.Printf("AO_RECONNECT_SAMPLE %s\n", data)
 }
 
+// Run the real manager, including admission and generation verification. The
+// fixture provides the same narrow launcher bridge as the desktop daemon.
+type reconnectLauncher struct {
+	*chatsvc.Service
+	started   time.Time
+	positions map[domain.SessionID]int
+	queue     []float64
+	attempts  atomic.Int32
+}
+
+func (l *reconnectLauncher) Agent(domain.AgentHarness) (ports.Agent, bool) { return nil, false }
+func (l *reconnectLauncher) QueueChatPrompt(context.Context, domain.SessionID, string, domain.SessionID) (string, error) {
+	return "", errors.New("unexpected opening prompt during recovery")
+}
+func (l *reconnectLauncher) DrainChatQueue(ctx context.Context, id domain.SessionID) error {
+	return l.DrainQueued(ctx, id)
+}
+func (l *reconnectLauncher) StartChat(ctx context.Context, cfg sessionmanager.ChatStart) (sessionmanager.ChatStarted, error) {
+	i, ok := l.positions[cfg.SessionID]
+	if !ok || !cfg.ReconnectOnly || cfg.ControllerGeneration == "" {
+		return sessionmanager.ChatStarted{}, errors.New("unexpected startup launch")
+	}
+	l.attempts.Add(1)
+	l.queue[i] = reconnectMS(l.started)
+	return l.Service.StartChat(ctx, cfg)
+}
+
 func (f *reconnectFixture) restart(t *testing.T) {
 	sample := reconnectSample{Scale: f.Scale, Queue: make([]float64, reconnectProviders)}
 	defer func() { sample.emit(t) }()
@@ -437,37 +469,27 @@ func (f *reconnectFixture) restart(t *testing.T) {
 	summaries := sessionsvc.NewWithDeps(sessionsvc.Deps{Store: st, DataDir: f.Dir})
 	deltas, unsubscribe := svc.SubscribeChatDeltas()
 	defer unsubscribe()
-	type result struct {
-		index         int
-		queue, attach float64
-		controller    *chatsvc.Controller
-		err           error
+	launcher := &reconnectLauncher{Service: svc, positions: make(map[domain.SessionID]int), queue: sample.Queue}
+	pending := make(map[domain.SessionID]domain.SessionRecord)
+	for i, host := range f.Hosts {
+		launcher.positions[host.Session] = i
+		rec, found, err := st.GetSession(t.Context(), host.Session)
+		if err != nil || !found {
+			t.Fatalf("load session %s: %v", host.Session, err)
+		}
+		pending[host.Session] = rec
 	}
-	jobs := make(chan int, reconnectProviders)
-	jobs <- 0
-	for i := reconnectRunning; i < reconnectProviders; i++ {
-		jobs <- i
-	}
-	for i := 1; i < reconnectRunning; i++ {
-		jobs <- i
-	}
-	close(jobs)
-	results := make(chan result, reconnectProviders)
+	manager := sessionmanager.New(sessionmanager.Deps{Store: st, Agents: launcher, Chat: launcher, DataDir: f.Dir,
+		Lifecycle: lifecycle.New(st, nil), ReconcileWorkers: 4, BackgroundContext: t.Context()})
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	started := time.Now()
 	ctx, cancel := context.WithDeadline(t.Context(), started.Add(30*time.Second))
 	defer cancel()
-	for range 4 {
-		go func() {
-			for i := range jobs {
-				queue := reconnectMS(started)
-				c, err := svc.Start(ctx, f.config(i))
-				results <- result{i, queue, reconnectMS(started), c, err}
-			}
-		}()
-	}
+	launcher.started = started
+	pass := make(chan error, 1)
+	go func() { pass <- manager.ReconcileBackground(ctx) }()
 	var traffic sync.WaitGroup
 	var trafficFailures atomic.Int32
 	traffic.Go(func() {
@@ -511,37 +533,50 @@ func (f *reconnectFixture) restart(t *testing.T) {
 			}
 		}
 	})
-	for range f.Hosts {
-		r := <-results
-		i, c := r.index, r.controller
-		h := &f.Hosts[i]
-		sample.Queue[i] = r.queue
-		if r.err != nil || r.attach > 30000 || c == nil || c.Generation() == h.Generation || !svc.HasLiveChatGeneration(h.Session, c.Generation()) ||
-			c.ProviderConversationID() != h.Provider || c.ConversationID() != h.Conversation ||
-			(i < reconnectRunning && c.State() != ports.ChatControllerBusy) || (i >= reconnectRunning && c.State() != ports.ChatControllerReady) {
-			t.Errorf("attach %s at %.2f ms: %v", h.Session, r.attach, r.err)
-			sample.Failures++
-			continue
+	for len(pending) != 0 && ctx.Err() == nil {
+		for id, rec := range pending {
+			if manager.SessionStatusReadiness(rec) == "checking" || manager.SessionMutationInProgress(id) {
+				continue
+			}
+			delete(pending, id)
+			i := launcher.positions[id]
+			h := &f.Hosts[i]
+			c, err := svc.Controller(id)
+			attach := reconnectMS(started)
+			if err != nil || attach > 30000 || c == nil || c.Generation() == h.Generation || !svc.HasLiveChatGeneration(h.Session, c.Generation()) ||
+				c.ProviderConversationID() != h.Provider || c.ConversationID() != h.Conversation ||
+				(i < reconnectRunning && c.State() != ports.ChatControllerBusy) || (i >= reconnectRunning && c.State() != ports.ChatControllerReady) {
+				t.Errorf("attach %s at %.2f ms: %v", h.Session, attach, err)
+				sample.Failures++
+				continue
+			}
+			sample.Ready++
+			sample.AllReady = max(sample.AllReady, attach)
+			if i == 0 {
+				sample.Selected = attach
+			}
+			if i >= reconnectRunning {
+				traffic.Go(func() {
+					begin := time.Now()
+					turn, err := svc.Send(ctx, h.Session, reconnectMessage(i, 0))
+					sample.Send[i-reconnectRunning] = reconnectMS(begin)
+					if err != nil || turn.ID == "" || turn.ProviderTurnID == "" {
+						t.Errorf("interactive send %s: %v", h.Session, err)
+						trafficFailures.Add(1)
+						return
+					}
+					h.Turns = []string{turn.ID}
+					h.BoundTurn = turn.ProviderTurnID
+				})
+			}
 		}
-		sample.Ready++
-		sample.AllReady = max(sample.AllReady, r.attach)
-		if i == 0 {
-			sample.Selected = r.attach
+		if len(pending) != 0 {
+			time.Sleep(time.Millisecond)
 		}
-		if i >= reconnectRunning {
-			traffic.Go(func() {
-				begin := time.Now()
-				turn, err := svc.Send(ctx, h.Session, reconnectMessage(i, 0))
-				sample.Send[i-reconnectRunning] = reconnectMS(begin)
-				if err != nil || turn.ID == "" || turn.ProviderTurnID == "" {
-					t.Errorf("interactive send %s: %v", h.Session, err)
-					trafficFailures.Add(1)
-					return
-				}
-				h.Turns = []string{turn.ID}
-				h.BoundTurn = turn.ProviderTurnID
-			})
-		}
+	}
+	if err := <-pass; err != nil || len(pending) != 0 || launcher.attempts.Load() != reconnectProviders {
+		t.Errorf("startup pass: pending=%d attempts=%d err=%v", len(pending), launcher.attempts.Load(), err)
+		sample.Failures++
 	}
 	runtime.ReadMemStats(&after)
 	sample.AllocBytes = after.TotalAlloc - before.TotalAlloc

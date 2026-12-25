@@ -2250,8 +2250,8 @@ func heldQueueForSettlement(ctx context.Context, q *gen.Queries, conversationID 
 	return conversationID, nil
 }
 
-// SettleStrandedActivities settles rows on finished turns and child runs or idle
-// compactions whose controller state cannot be restored, including live reconnects.
+// SettleStrandedActivities is the cold-start path. The live path captures
+// revisions before replay and yields between short, generation-fenced writes.
 func (s *Store) SettleStrandedActivities(ctx context.Context, conversationID string, now time.Time) error {
 	q, _ := ctx.Value(conversationProjectionTxKey{}).(*gen.Queries)
 	if q == nil {
@@ -2261,19 +2261,77 @@ func (s *Store) SettleStrandedActivities(ctx context.Context, conversationID str
 		defer s.writeMu.Unlock()
 		q = s.qw
 	}
-	if err := q.SettleStrandedConversationActivities(ctx,
-		gen.SettleStrandedConversationActivitiesParams{
-			UpdatedAt:      now,
-			ConversationID: conversationID,
-		}); err != nil {
-		return errors.Errorf("settle stranded activities in %s: %w", conversationID, err)
+	conv, err := q.SelectConversationByID(ctx, conversationID)
+	if err != nil {
+		return err
 	}
-	if err := q.FailDetachedSubagentActivities(ctx,
-		gen.FailDetachedSubagentActivitiesParams{
-			UpdatedAt:      now,
-			ConversationID: conversationID,
+	rows, err := q.SelectStrandedActivities(ctx, gen.SelectStrandedActivitiesParams{
+		ConversationID: conversationID, Cutoff: conv.LatestSequence, AllowCompaction: true, BatchLimit: -1,
+	})
+	if err != nil {
+		return err
+	}
+	return repairActivities(ctx, q, conversationID, conv.LatestSequence, rows, now)
+}
+
+// RepairLiveActivities returns a continuation only for rows observed before
+// replay. A later revision, branch move or controller replacement wins.
+func (s *Store) RepairLiveActivities(ctx context.Context, owner domain.ConversationOwner, conv domain.ConversationRecord, generation string, idle bool, now time.Time) (func(context.Context) error, error) {
+	// ponytail: cap the pre-replay snapshot at 4096 identities. A later startup
+	// rediscovers excess rows; use a durable repair queue if this ever fills.
+	rows, err := s.qr.SelectStrandedActivities(ctx, gen.SelectStrandedActivitiesParams{
+		ConversationID: conv.ID, Cutoff: conv.LatestSequence, AllowCompaction: idle, BatchLimit: 4096,
+	})
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	batch := func(ctx context.Context) error {
+		if err := s.writeMu.LockContext(ctx); err != nil {
+			return err
+		}
+		defer s.writeMu.Unlock()
+		n := min(64, len(rows))
+		err := s.inTx(ctx, "repair retained chat activities", func(q *gen.Queries) error {
+			head, err := q.SelectAuthenticationBarrier(ctx, conv.ID)
+			if err != nil {
+				return err
+			}
+			if head.Generation != generation || head.ActiveBranchID != conv.ActiveBranchID ||
+				(owner.Kind == domain.ConversationOwnerSession && head.SessionID != owner.ID) ||
+				(owner.Kind == domain.ConversationOwnerReview && head.ReviewID != owner.ID) {
+				return ports.ErrChatRecoveryInconclusive
+			}
+			return repairActivities(ctx, q, conv.ID, conv.LatestSequence, rows[:n], now)
+		})
+		if err == nil {
+			rows = rows[n:]
+		}
+		return err
+	}
+	err = batch(ctx)
+	if len(rows) == 0 || err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
+	}
+	return func(ctx context.Context) error {
+		for len(rows) > 0 {
+			if err := batch(ctx); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, err
+}
+
+func repairActivities(ctx context.Context, q *gen.Queries, id string, cutoff int64, rows []gen.SelectStrandedActivitiesRow, now time.Time) error {
+	for _, row := range rows {
+		state := domain.TurnState(row.OwnerState)
+		if err := q.SettleStrandedConversationActivity(ctx, gen.SettleStrandedConversationActivityParams{
+			ID: row.ID, ConversationID: id, BranchID: row.BranchID, Revision: row.Revision, Sequence: row.Sequence,
+			Status: terminalActivityStatus(state), UpdatedAt: now, TurnID: row.TurnID, OwnerState: state,
+			ParentItem: row.ParentItem, Cutoff: cutoff,
 		}); err != nil {
-		return errors.Errorf("settle detached subagent activities in %s: %w", conversationID, err)
+			return err
+		}
 	}
 	return nil
 }

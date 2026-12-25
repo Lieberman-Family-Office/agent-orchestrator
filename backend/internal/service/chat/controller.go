@@ -84,6 +84,7 @@ type Store interface {
 	ConversationMessages(ctx context.Context, conversationID string) ([]domain.ConversationMessage, error)
 	ConversationTurns(ctx context.Context, conversationID string) ([]domain.ConversationTurn, error)
 	LiveConversationTurns(ctx context.Context, conversationID string) ([]domain.ConversationTurn, error)
+	RepairLiveActivities(ctx context.Context, owner domain.ConversationOwner, conv domain.ConversationRecord, generation string, idle bool, now time.Time) (func(context.Context) error, error)
 	ClaimLiveChat(ctx context.Context, claim ports.LiveChatClaim, now time.Time) error
 	HasCommittedPromptResult(ctx context.Context, conversationID, branchID, eventID string) (bool, error)
 	ConversationReplayActivities(ctx context.Context, conversationID string, turnIDs, providerItemIDs []string) ([]domain.ConversationActivity, error)

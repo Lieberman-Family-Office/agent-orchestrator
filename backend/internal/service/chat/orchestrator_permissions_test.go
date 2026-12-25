@@ -484,10 +484,10 @@ func TestSwitchingV2BackToV1RestoresTheUsersMode(t *testing.T) {
 			changes := tc.want != ports.PermissionModeBypassPermissions
 			if changes {
 				if _, err := start("claude-thread", true); !errors.Is(err, ports.ErrChatLaunchChanged) {
-					t.Fatalf("V1 reconnect = %v, want the bypassed provider replaced", err)
+					t.Fatalf("V1 reconnect = %v, want changed permissions reported", err)
 				}
-				if stops != 1 {
-					t.Fatalf("stopped providers = %d, want 1", stops)
+				if stops != 0 {
+					t.Fatalf("reconnect-only stopped %d providers", stops)
 				}
 			}
 			if got, err := start("claude-thread", false); err != nil || got != tc.want {

@@ -394,6 +394,27 @@ var shippedMigrations = map[int64]string{
 	20261222090000782: "20261222090000782_bot_mentions.sql",
 	20261223095155257: "20261223095155257_allow_perplexity_harness.sql",
 	20261223150657288: "20261223150657288_session_search_stamp_indexes.sql",
+	20261225044714047: "20261225044714047_detached_child_run_lookup.sql",
+}
+
+func TestDetachedChildRunIndexRollbackPreservesActivities(t *testing.T) {
+	const previous, current = 20261223150657288, 20261225044714047
+	db := openMigratedDatabaseCopyNoForeignKeys(t, previous)
+	mustExec(t, db, `INSERT INTO conversation_activities
+		(id,conversation_id,branch_id,sequence,kind,status,detail_json,created_at,updated_at)
+		VALUES ('legacy','c','b',1,'system','running','{',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+		('run','c','b',2,'mcp_tool','completed','{"providerToolName":"SubagentRun","parentProviderItemId":"p"}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`)
+	upTo(t, db, current)
+	mustExec(t, db, `INSERT INTO conversation_activities
+		(id,conversation_id,branch_id,sequence,kind,status,created_at,updated_at)
+		VALUES ('new','c','b',3,'command','running',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`)
+	downTo(t, db, previous)
+	var rows, indexes int
+	if err := db.QueryRow(`SELECT count(*), (SELECT count(*) FROM sqlite_master WHERE name='idx_conversation_activities_child_run')
+		FROM conversation_activities WHERE conversation_id='c'`).Scan(&rows, &indexes); err != nil || rows != 3 || indexes != 0 {
+		t.Fatalf("rollback: rows=%d indexes=%d err=%v", rows, indexes, err)
+	}
+	upTo(t, db, current)
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

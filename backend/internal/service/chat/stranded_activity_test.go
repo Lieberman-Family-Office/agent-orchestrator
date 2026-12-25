@@ -17,9 +17,9 @@ import (
 
 type blockedActivityRepair struct{ *store.Store }
 
-func (blockedActivityRepair) SettleStrandedActivities(ctx context.Context, _ string, _ time.Time) error {
+func (blockedActivityRepair) RepairLiveActivities(ctx context.Context, _ domain.ConversationOwner, _ domain.ConversationRecord, _ string, _ bool, _ time.Time) (func(context.Context) error, error) {
 	<-ctx.Done()
-	return ctx.Err()
+	return nil, ctx.Err()
 }
 
 func TestLiveReconnectDoesNotSpendItsDeadlineOnActivityRepair(t *testing.T) {

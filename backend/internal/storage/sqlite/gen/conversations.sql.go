@@ -875,10 +875,9 @@ WHERE conversation_activities.conversation_id = ?2
   AND json_valid(detail_json)
   AND COALESCE(json_extract(detail_json, '$.parentProviderItemId'), '') <> ''
   AND EXISTS (
-      SELECT 1 FROM conversation_activities AS run
+      SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
       WHERE run.conversation_id = conversation_activities.conversation_id
-        AND json_valid(run.detail_json)
-        AND json_extract(run.detail_json, '$.providerToolName') = 'SubagentRun'
+        AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
         AND json_extract(run.detail_json, '$.parentProviderItemId') =
             json_extract(conversation_activities.detail_json, '$.parentProviderItemId')
   )
@@ -6771,6 +6770,83 @@ func (q *Queries) SelectSpanningPlanCopiesOnActivePath(ctx context.Context, conv
 	return items, nil
 }
 
+const selectStrandedActivities = `-- name: SelectStrandedActivities :many
+SELECT a.id, a.revision, a.sequence, a.branch_id, a.turn_id,
+       CAST(COALESCE(owner.state, '') AS TEXT) AS owner_state,
+       CAST(COALESCE(CASE WHEN a.turn_id IS NULL AND json_valid(a.detail_json)
+            THEN json_extract(a.detail_json, '$.parentProviderItemId') END, '') AS TEXT) AS parent_item
+FROM conversation_activities AS a INDEXED BY idx_conversation_activities_pending
+LEFT JOIN conversation_turns AS owner ON owner.id = a.turn_id AND owner.conversation_id = a.conversation_id
+WHERE a.conversation_id = ?1 AND a.status = 'running'
+  AND a.kind IN ('command','file_change','plan','reasoning','approval','usage','error','system','mcp_tool','auto_review','user_input')
+  AND a.sequence <= ?2
+  AND (owner.state IN ('completed','recovered','interrupted','failed','cancelled') OR
+       (a.turn_id IS NULL AND CASE WHEN json_valid(a.detail_json) THEN
+          (a.kind = 'system' AND ?3 = 1 AND json_extract(a.detail_json, '$.event') = 'compaction')
+          OR (COALESCE(json_extract(a.detail_json, '$.parentProviderItemId'), '') <> '' AND EXISTS (
+              SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
+              WHERE run.conversation_id = a.conversation_id AND run.sequence <= ?2
+                AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
+                AND json_extract(run.detail_json, '$.parentProviderItemId') = json_extract(a.detail_json, '$.parentProviderItemId')
+          )) END))
+LIMIT ?4
+`
+
+type SelectStrandedActivitiesParams struct {
+	ConversationID  string
+	Cutoff          int64
+	AllowCompaction interface{}
+	BatchLimit      int64
+}
+
+type SelectStrandedActivitiesRow struct {
+	ID         string
+	Revision   int64
+	Sequence   int64
+	BranchID   string
+	TurnID     sql.NullString
+	OwnerState string
+	ParentItem string
+}
+
+// Capture only unresolved display rows, never commands or transcript payloads.
+// AO actions have their own completion clock. Pending questions stay open.
+func (q *Queries) SelectStrandedActivities(ctx context.Context, arg SelectStrandedActivitiesParams) ([]SelectStrandedActivitiesRow, error) {
+	rows, err := q.db.QueryContext(ctx, selectStrandedActivities,
+		arg.ConversationID,
+		arg.Cutoff,
+		arg.AllowCompaction,
+		arg.BatchLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SelectStrandedActivitiesRow{}
+	for rows.Next() {
+		var i SelectStrandedActivitiesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Revision,
+			&i.Sequence,
+			&i.BranchID,
+			&i.TurnID,
+			&i.OwnerState,
+			&i.ParentItem,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const selectSupersededArmedEventTurn = `-- name: SelectSupersededArmedEventTurn :one
 SELECT armed.id, armed.usage_limit_resets_at FROM conversation_turns AS armed
 JOIN conversation_turns AS newer ON newer.id = ?1
@@ -7383,46 +7459,56 @@ func (q *Queries) SettleStoppedControllerTurns(ctx context.Context, arg SettleSt
 	return err
 }
 
-const settleStrandedConversationActivities = `-- name: SettleStrandedConversationActivities :exec
+const settleStrandedConversationActivity = `-- name: SettleStrandedConversationActivity :exec
 UPDATE conversation_activities
-SET status = CASE WHEN turn_id IS NULL THEN 'failed'
-    ELSE CASE (SELECT settled.state FROM conversation_turns AS settled WHERE settled.id = conversation_activities.turn_id)
-        WHEN 'completed' THEN 'completed'
-        WHEN 'recovered' THEN 'recovered'
-        WHEN 'interrupted' THEN 'cancelled'
-        ELSE 'failed'
-    END END,
-    detail_json = CASE WHEN turn_id IS NULL
-        THEN json_set(detail_json, '$.error', 'No result reported')
-        ELSE detail_json END,
-    revision = revision + 1,
-    updated_at = ?1
-WHERE conversation_activities.conversation_id = ?2
-  AND status = 'running'
-  -- An AO action runs on the daemon's clock, not the turn's: one recorded after
-  -- its turn settled is still in flight, and its terminal update skips a row that
-  -- is no longer running, so settling it here would lose the real outcome.
-  AND kind <> 'ao_action'
-  AND (turn_id IN (
-      -- Every settled turn in the conversation, including turns an earlier
-      -- session handled before a handoff kept them in this timeline.
-      SELECT owner.id FROM conversation_turns AS owner
-      WHERE owner.conversation_id = ?2
-        AND owner.state IN ('completed', 'recovered', 'interrupted', 'failed', 'cancelled')
-  ) OR (
-      turn_id IS NULL AND kind = 'system'
-      AND json_extract(detail_json, '$.event') = 'compaction'
-  ))
+SET status = ?1, revision = revision + 1, updated_at = ?2,
+    detail_json = CASE WHEN turn_id IS NULL AND kind = 'system' AND json_valid(detail_json)
+        AND json_extract(detail_json, '$.event') = 'compaction'
+        THEN json_set(detail_json, '$.error', 'No result reported') ELSE detail_json END
+WHERE conversation_activities.id = ?3 AND conversation_activities.conversation_id = ?4
+  AND conversation_activities.branch_id = ?5 AND conversation_activities.sequence = ?6
+  AND conversation_activities.revision = ?7 AND conversation_activities.status = 'running'
+  AND conversation_activities.kind <> 'ao_action' AND conversation_activities.turn_id IS ?8
+  AND (EXISTS (SELECT 1 FROM conversation_turns AS owner WHERE owner.id = conversation_activities.turn_id
+       AND owner.conversation_id = ?4 AND owner.state = ?9)
+    OR (turn_id IS NULL AND ?10 = '' AND kind = 'system')
+    OR (turn_id IS NULL AND ?10 <> '' AND EXISTS (
+        SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
+        WHERE run.conversation_id = ?4 AND run.sequence <= ?11
+          AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
+          AND json_extract(run.detail_json, '$.parentProviderItemId') = ?10
+    )))
 `
 
-type SettleStrandedConversationActivitiesParams struct {
+type SettleStrandedConversationActivityParams struct {
+	Status         domain.ActivityStatus
 	UpdatedAt      time.Time
+	ID             string
 	ConversationID string
+	BranchID       string
+	Sequence       int64
+	Revision       int64
+	TurnID         sql.NullString
+	OwnerState     domain.TurnState
+	ParentItem     interface{}
+	Cutoff         int64
 }
 
-// Settle rows on finished turns and idle compactions with no restored outcome.
-func (q *Queries) SettleStrandedConversationActivities(ctx context.Context, arg SettleStrandedConversationActivitiesParams) error {
-	_, err := q.db.ExecContext(ctx, settleStrandedConversationActivities, arg.UpdatedAt, arg.ConversationID)
+// Recheck the original row and evidence, including a child's launch, under the writer.
+func (q *Queries) SettleStrandedConversationActivity(ctx context.Context, arg SettleStrandedConversationActivityParams) error {
+	_, err := q.db.ExecContext(ctx, settleStrandedConversationActivity,
+		arg.Status,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.ConversationID,
+		arg.BranchID,
+		arg.Sequence,
+		arg.Revision,
+		arg.TurnID,
+		arg.OwnerState,
+		arg.ParentItem,
+		arg.Cutoff,
+	)
 	return err
 }
 

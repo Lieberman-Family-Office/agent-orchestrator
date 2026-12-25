@@ -95,12 +95,18 @@ func (m *Manager) markFreshSessionStatusReady(id domain.SessionID) {
 }
 
 func (m *Manager) finishStatusRecovery(ctx context.Context, before domain.SessionRecord, recoveryErr error) {
-	result := statusRecovery{}
 	if recoveryErr != nil {
 		current, found, err := m.store.GetSession(ctx, before.ID)
 		if err == nil && found {
 			before = current
 		}
+	}
+	m.recordRecoveryResult(before, recoveryErr)
+}
+
+func (m *Manager) recordRecoveryResult(before domain.SessionRecord, recoveryErr error) {
+	result := statusRecovery{}
+	if recoveryErr != nil {
 		result.failed = &before
 	}
 	m.statusRecoveryMu.Lock()
