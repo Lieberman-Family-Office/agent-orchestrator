@@ -2,7 +2,7 @@ package sessionmanager
 
 import (
 	"context"
-	"math/rand/v2"
+	"crypto/rand"
 	"slices"
 	"sync"
 	"time"
@@ -308,7 +308,9 @@ func (m *Manager) runRecovery(check *recoveryCheck) {
 	attempt := check.attempts
 	if retry {
 		delay := m.startupChatRetryDelays[attempt-1]
-		check.due = time.Now().Add(delay - delay/10 + rand.N(delay/5+1))
+		var jitter [1]byte
+		_, _ = rand.Read(jitter[:])
+		check.due = time.Now().Add(delay - delay/10 + (delay/5)*time.Duration(jitter[0])/255)
 		check.queued = check.due
 		if check.first != nil {
 			check.first.Done()

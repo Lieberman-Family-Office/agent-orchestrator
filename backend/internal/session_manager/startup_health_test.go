@@ -484,7 +484,10 @@ func TestQueuedRecoveryYieldsToStopAndRejectsOwnerChanges(t *testing.T) {
 					rec.Metadata.Permissions = ports.PermissionModeAuto
 				}
 				if change != "stop" {
+					// Publish the fake store update before the scheduler admits the next attempt.
+					m.agentOpMu.Lock()
 					st.sessions[rec.ID] = rec
+					m.agentOpMu.Unlock()
 				}
 				time.Sleep(2 * time.Second)
 				synctest.Wait()
@@ -540,9 +543,10 @@ func TestRecoveryChecksExactPublicationAfterUncertainClaim(t *testing.T) {
 				time.Sleep(3 * time.Second)
 				synctest.Wait()
 				want, readiness := 1, "ready"
-				if outcome == "claimed" {
+				switch outcome {
+				case "claimed":
 					want = 2
-				} else if outcome == "superseded" {
+				case "superseded":
 					readiness = "unavailable"
 				}
 				if len(checks) != want || m.SessionStatusReadiness(rec) != readiness {
