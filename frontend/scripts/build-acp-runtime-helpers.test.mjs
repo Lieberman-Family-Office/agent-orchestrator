@@ -869,6 +869,7 @@ const bridge = {
             session.activeTurn = turn;
     },
     steer(params, userMessage, steeredUuid, options = {}) {
+        const turnInFlight = (session.turnQueue ?? []).find((turn) => !turn.settled);
         userMessage.priority = steeringPriority((session.openUserInputs?.size ?? 0) > 0, options.interrupt);
         session.activeTurn.steeredEchoes.add(steeredUuid);
         return { outcome: "injected" };
@@ -879,7 +880,8 @@ const bridge = {
                             case "init": break;
                     }
     },
-};`);
+};
+function blocksForeground(session, agentID) { return !session.liveBackgroundTasks.get(agentID).backgrounded; }`);
 		expect(patchClaudeWorkerSteering(adapter)).toBe(true);
 		expect(patchClaudeWorkerSteering(adapter)).toBe(false);
 		const turn = { steeredEchoes: new Set(), steeredSettle: "earlier" };
@@ -898,6 +900,28 @@ const bridge = {
 		const response = { action: "cancel", _meta: { aoWorkerQuestionYield: "automatic-worker-deferral" } };
 		expect(answer({ response })).toMatchObject({ behavior: "deny", interrupt: false });
 		expect(() => answer({ withdrawn: true, response })).toThrow("Tool use aborted");
+
+		// The user's own message stops plain generation, but never a tool, a question or a worker's update.
+		Object.assign(session, { emittedToolCalls: new Set(), liveBackgroundTasks: new Map(), openUserInputs: new Set() });
+		turn.foregroundToolCallIds = new Set();
+		const priorityOf = (meta) => {
+			const sent = { message: { content: [{ type: "text", text: "hi" }] } };
+			bridge.steer({ _meta: meta }, sent, "steer");
+			return sent.priority;
+		};
+		const human = { steering: { priority: "next" }, "orchestrator.inc/interrupt": true };
+		expect(priorityOf(human)).toBe("now");
+		expect(priorityOf({ steering: { priority: "next" } })).toBe("next");
+		expect(priorityOf({ ...human, steering })).toBe("next");
+		session.openUserInputs.add("question");
+		expect(priorityOf(human)).toBe("next");
+		session.openUserInputs.clear();
+		session.emittedToolCalls.add("edit");
+		turn.foregroundToolCallIds.add("edit");
+		expect(priorityOf(human)).toBe("next");
+		session.emittedToolCalls.clear();
+		session.liveBackgroundTasks.set("bash", { backgrounded: false });
+		expect(priorityOf(human)).toBe("next");
 	});
 });
 
@@ -1196,5 +1220,22 @@ describe("archiveExtraction", () => {
 			const { command } = archiveExtraction("/w/a", "/w", { platform, systemRoot: "C:\\Windows" });
 			expect(command).not.toMatch(/powershell|cmd\.exe|\bsh\b/i);
 		}
+	});
+});
+
+describe("bundled Node runtime pin", () => {
+	it("stays aligned across build-acp-runtime.mjs, bootstrap-self-hosted.sh, and frontend.yml", () => {
+		const repoRoot = join(import.meta.dirname, "..", "..");
+		const runtimeScript = readFileSync(join(import.meta.dirname, "build-acp-runtime.mjs"), "utf8");
+		const bootstrapScript = readFileSync(join(repoRoot, "scripts", "bootstrap-self-hosted.sh"), "utf8");
+		const frontendWorkflow = readFileSync(join(repoRoot, ".github", "workflows", "frontend.yml"), "utf8");
+
+		const runtimePin = runtimeScript.match(/const NODE_VERSION = "(\d+\.\d+\.\d+)";/)?.[1];
+		const bootstrapPin = bootstrapScript.match(/^\s*node_version=(\d+\.\d+\.\d+)$/m)?.[1];
+		const workflowPin = frontendWorkflow.match(/bootstrap-self-hosted\.sh\.\r?\n\s*node-version:\s*(\S+)/)?.[1];
+
+		expect(runtimePin).toMatch(/^22\.\d+\.\d+$/);
+		expect(bootstrapPin).toBe(runtimePin);
+		expect(workflowPin).toBe(runtimePin);
 	});
 });

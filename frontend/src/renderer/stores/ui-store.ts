@@ -109,8 +109,8 @@ export type SettingsModal =
 
 /** Worker detail view toggles — Changes (Git rail) is the default. */
 export type WorkbenchTab = "changes" | "files" | "terminal";
-/** A tab's id: a panel, or one pull request's own tab (`pr:<url>`), so several can be open at once. */
-export type InspectorView = "summary" | "reviews" | "browser" | "desktop" | "device" | "sideChat" | "subagents" | "files" | "artifacts" | "canvas" | "task" | "pr" | "pullRequests" | "computerUse" | `pr:${string}` | `browser:${string}`;
+/** A tab's id: a panel, one pull request's own tab (`pr:<url>`) or one worker session's chat (`session:<id>`), so several can be open at once. */
+export type InspectorView = "summary" | "reviews" | "browser" | "desktop" | "device" | "sideChat" | "subagents" | "files" | "artifacts" | "canvas" | "task" | "pr" | "pullRequests" | "computerUse" | `pr:${string}` | `browser:${string}` | `sideChat:${string}` | `session:${string}`;
 
 export function isBrowserInspectorView(view: InspectorView | undefined | null): boolean {
 	return view === "browser" || Boolean(view?.startsWith("browser:"));
@@ -319,6 +319,7 @@ export type LoginReturn = {
 
 /** What the archive modal shows. */
 export type ArchiveModalRequest = {
+	scope?: "workers" | "all";
 	/** The project it starts scoped to; unset shows every project on the host. */
 	projectId?: string;
 	cloudProject?: boolean;
@@ -376,8 +377,6 @@ export type UiState = {
 	splitPanes: boolean;
 	pointerCursor: boolean;
 	legacySidebar: boolean;
-	/** The PR view: a PR's own tab, its comments, stacks and actions. Only takes effect in Developer mode. Default off. */
-	prView: boolean;
 	/** Developer Mode preview of the reworked notifications. Off by default; see lib/notifications-revamp. */
 	notificationsRevamp: boolean;
 	/** Local Project Settings → Instructions page for editing worker and orchestrator rules. Only takes effect in Developer mode. Default off. */
@@ -410,6 +409,7 @@ export type UiState = {
 	/** The one-time notice introducing default archive-on-merge for worker sessions has been resolved. */
 	archiveOnMergeNoticeSeen: boolean;
 	prSettingsHintSeen: boolean;
+	followUpLineHintSeen: boolean;
 	/** Typeset `$…$`, `$$…$$`, `\(…\)` and `\[…\]` in markdown. Default off: a lone `$` is also currency. */
 	renderMath: boolean;
 	/** Show each project's repository owner avatar in the sidebar instead of a folder. Default on. */
@@ -513,7 +513,6 @@ export type UiState = {
 	setSplitPanes: (enabled: boolean) => void;
 	setPointerCursor: (enabled: boolean) => void;
 	setLegacySidebar: (enabled: boolean) => boolean;
-	setPRView: (enabled: boolean) => void;
 	setNotificationsRevamp: (enabled: boolean) => void;
 	setProjectInstructions: (enabled: boolean) => void;
 	setWindowTranslucency: (enabled: boolean) => void;
@@ -530,6 +529,7 @@ export type UiState = {
 	markProjectClickOrchestratorNoticeSeen: () => void;
 	markArchiveOnMergeNoticeSeen: () => void;
 	markPrSettingsHintSeen: () => void;
+	markFollowUpLineHintSeen: () => void;
 	setRenderMath: (enabled: boolean) => void;
 	setProjectAvatars: (enabled: boolean) => void;
 	/** True while the restart-to-update confirmation is open. */
@@ -663,7 +663,6 @@ const diagnosticsStorageKey = "ao.diagnostics";
 const dictationStorageKey = "ao.dictation";
 const splitPanesStorageKey = "ao.splitPanes";
 const legacySidebarStorageKey = "ao.legacySidebar";
-const prViewStorageKey = "ao.prView";
 export const notificationsRevampStorageKey = "ao.notificationsRevamp";
 const projectInstructionsStorageKey = "ao.projectInstructions";
 const terminalCopyOnSelectStorageKey = "ao.terminalCopyOnSelect";
@@ -694,6 +693,7 @@ export const openOrchestratorOnProjectClickStorageKey = "ao.openOrchestratorOnPr
 export const projectClickOrchestratorNoticeSeenStorageKey = "ao.projectClickOrchestratorNoticeSeen";
 export const archiveOnMergeNoticeSeenStorageKey = "ao.archiveOnMergeNoticeSeen";
 export const prSettingsHintSeenStorageKey = "ao.prSettingsHintSeen";
+export const followUpLineHintSeenStorageKey = "ao.followUpLineHintSeen";
 const renderMathStorageKey = "ao.renderMath";
 const projectAvatarsStorageKey = "ao.projectAvatars";
 // The retired Developer Mode opt-out from the old left sidebar. Ignored, and
@@ -825,6 +825,9 @@ export function normalizeInspectorOpenTabs(openTabs?: InspectorView[], includeVi
  */
 export function mergeVisibleInspectorTabOrder(openTabs: InspectorView[], orderedVisible: InspectorView[]): InspectorView[] {
 	const prevTabs = normalizeInspectorOpenTabs(openTabs);
+	for (const tab of orderedVisible) {
+		if (tab.startsWith("sideChat:") && !prevTabs.includes(tab)) prevTabs.push(tab);
+	}
 	const visible = orderedVisible.filter((tab, index) => prevTabs.includes(tab) && orderedVisible.indexOf(tab) === index);
 	const queue = [...visible];
 	const merged = prevTabs.map((tab) => (visible.includes(tab) ? (queue.shift() ?? tab) : tab));
@@ -832,11 +835,6 @@ export function mergeVisibleInspectorTabOrder(openTabs: InspectorView[], ordered
 		if (!merged.includes(tab)) merged.push(tab);
 	}
 	return normalizeInspectorOpenTabs(merged);
-}
-
-export function inspectorOpenTabs(sessions: Record<string, InspectorSessionState>, sessionId: string): InspectorView[] {
-	const current = sessions[sessionId];
-	return normalizeInspectorOpenTabs(current?.openTabs, current?.view);
 }
 
 /** Opening a session keeps the inspector closed until the user (or a browser
@@ -924,7 +922,6 @@ export const useUiStore = create<UiState>((set, get) => ({
 	splitPanes: getLocalStorage()?.getItem(splitPanesStorageKey) === "true",
 	pointerCursor: readStoredPointerCursor(),
 	legacySidebar: getLocalStorage()?.getItem(legacySidebarStorageKey) === "true",
-	prView: getLocalStorage()?.getItem(prViewStorageKey) === "true",
 	notificationsRevamp: getLocalStorage()?.getItem(notificationsRevampStorageKey) === "true",
 	projectInstructions: getLocalStorage()?.getItem(projectInstructionsStorageKey) === "true",
 	windowTranslucency: readStoredWindowTranslucency(),
@@ -969,6 +966,7 @@ export const useUiStore = create<UiState>((set, get) => ({
 	projectClickOrchestratorNoticeSeen: getLocalStorage()?.getItem(projectClickOrchestratorNoticeSeenStorageKey) === "true",
 	archiveOnMergeNoticeSeen: getLocalStorage()?.getItem(archiveOnMergeNoticeSeenStorageKey) === "true",
 	prSettingsHintSeen: getLocalStorage()?.getItem(prSettingsHintSeenStorageKey) === "true",
+	followUpLineHintSeen: getLocalStorage()?.getItem(followUpLineHintSeenStorageKey) === "true",
 	renderMath: getLocalStorage()?.getItem(renderMathStorageKey) === "true",
 	projectAvatars: initialProjectAvatars(),
 	restartingProjectIds: new Set<string>(),
@@ -1157,10 +1155,6 @@ export const useUiStore = create<UiState>((set, get) => ({
 			return false;
 		}
 	},
-	setPRView: (prView) => {
-		getLocalStorage()?.setItem(prViewStorageKey, String(prView));
-		set({ prView });
-	},
 	setNotificationsRevamp: (notificationsRevamp) => {
 		try {
 			getLocalStorage()?.setItem(notificationsRevampStorageKey, String(notificationsRevamp));
@@ -1213,6 +1207,14 @@ export const useUiStore = create<UiState>((set, get) => ({
 			// Storage full or blocked: still dismiss in memory so settings can open.
 		}
 		set({ prSettingsHintSeen: true });
+	},
+	markFollowUpLineHintSeen: () => {
+		try {
+			getLocalStorage()?.setItem(followUpLineHintSeenStorageKey, "true");
+		} catch {
+			// Storage full or blocked: still dismiss in memory.
+		}
+		set({ followUpLineHintSeen: true });
 	},
 	setRenderMath: (renderMath) => {
 		getLocalStorage()?.setItem(renderMathStorageKey, String(renderMath));

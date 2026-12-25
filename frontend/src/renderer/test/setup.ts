@@ -363,6 +363,11 @@ if (typeof window !== "undefined") {
 			removeGrant: async () => undefined,
 			onProgress: () => () => undefined,
 		},
+		cloudMove: {
+			uploadArtifacts: async () => ({ left: [] }),
+			downloadArtifacts: async () => ({ files: [], left: [] }),
+			onArtifactsProgress: () => () => undefined,
+		},
 		cloudArtifact: {
 			fetch: async () => new Uint8Array(),
 			fetchShared: async () => ({ bytes: new Uint8Array(), name: "", contentType: "" }),
@@ -610,6 +615,7 @@ if (typeof window !== "undefined") {
 		},
 		appState: {
 			firstRunLaunch: () => false,
+			sideBySide: () => false,
 			getMigration: async () => ({ status: "pending" }),
 			setMigration: async () => undefined,
 			getExperimentCohort: async () => null,

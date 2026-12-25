@@ -291,9 +291,9 @@ func TestSessionSearchSourcesTrackCursorAndState(t *testing.T) {
 func TestSessionSearchVisibleMessagesSkipDiscardedTurns(t *testing.T) {
 	s, conversation := sessionSearchFixture(t)
 	ctx := context.Background()
-	messages, _, _, err := s.SessionSearchTimeline(ctx, conversation.ID)
+	messages, _, _, err := s.SessionSearchChatContent(ctx, conversation.ID)
 	if err != nil {
-		t.Fatalf("SessionSearchTimeline: %v", err)
+		t.Fatalf("SessionSearchChatContent: %v", err)
 	}
 	if len(messages) < 2 {
 		t.Fatalf("messages = %d, want the user and assistant messages", len(messages))
@@ -315,9 +315,9 @@ func TestSessionSearchTouchedPathsReadsFileChangeActivities(t *testing.T) {
 	}, testNow); err != nil {
 		t.Fatalf("UpsertActivity: %v", err)
 	}
-	messages, activities, paths, err := s.SessionSearchTimeline(ctx, conversation.ID)
+	messages, activities, paths, err := s.SessionSearchChatContent(ctx, conversation.ID)
 	if err != nil {
-		t.Fatalf("SessionSearchTimeline: %v", err)
+		t.Fatalf("SessionSearchChatContent: %v", err)
 	}
 	if len(messages) != 2 || len(activities) != 1 || activities[0].AnchorMessageID != messages[1].ID {
 		t.Fatalf("file change must open at the last visible message: %v", activities)

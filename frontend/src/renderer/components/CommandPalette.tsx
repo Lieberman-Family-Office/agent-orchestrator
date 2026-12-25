@@ -71,6 +71,7 @@ import { useSoundNotificationsStore } from "../stores/sound-notifications-store"
 import { useNotificationPreferencesStore } from "../stores/notification-preferences-store";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { SessionArchiveDialog } from "./SessionArchiveDialog";
+import { WorkerLabelContext } from "./WorkerLabelContext";
 import { useCopyToClipboard, useSessionMenuEntries } from "./SessionContextMenuItems";
 import type { MenuEntry } from "./menu-model";
 import { useSplitPanesEnabled } from "../lib/split-panes";
@@ -96,6 +97,8 @@ import {
 	CLOUD_PROJECT_KIND,
 	findProjectOrchestrator,
 	isOrchestratorSession,
+	isProjectBotWorkspace,
+	isWorkerTarget,
 	openPRs,
 	STANDALONE_WORKSPACE_ID,
 	workerSessions,
@@ -279,10 +282,11 @@ const CommandPaletteBody = memo(function CommandPaletteBody({
 	// The palette stays mounted to preserve its close animation and global
 	// shortcut. While closed, commands are invisible, so retain the cached
 	// snapshot without subscribing this hidden surface to streamed updates.
-	const [archiveTarget, setArchiveTarget] = useState<WorkspaceSession | null>(null);
-	const workspaces = useWorkspaceQuery({ subscribed: isOpen || Boolean(archiveTarget?.artifactSummary) }).data ?? [];
-	const archiveSession = archiveTarget?.artifactSummary ? workspaces.find((workspace) => workspace.id === archiveTarget.workspaceId && workspace.kind !== "cloud")
-		?.sessions.find((session) => session.id === archiveTarget.id && session.createdAt === archiveTarget.createdAt) : archiveTarget;
+	const [archiveTarget, setArchiveTarget] = useState<{ session: WorkspaceSession; worker: boolean } | null>(null);
+	const archiving = archiveTarget?.session;
+	const workspaces = useWorkspaceQuery({ subscribed: isOpen || Boolean(archiving?.artifactSummary) }).data ?? [];
+	const archiveSession = archiving?.artifactSummary ? workspaces.find((workspace) => workspace.id === archiving.workspaceId && workspace.kind !== "cloud")
+		?.sessions.find((session) => session.id === archiving.id && session.createdAt === archiving.createdAt) : archiving;
 
 	const [view, setView] = useState<PaletteView>({ mode: "root" });
 	const [query, setQuery] = useState("");
@@ -647,10 +651,12 @@ const CommandPaletteBody = memo(function CommandPaletteBody({
 	const { mutate: terminateSession } = useTerminateSession();
 	const copyToClipboard = useCopyToClipboard();
 	const pinnedProjectIds = useSidebarOrderStore((state) => state.pinnedProjectIds);
+	const worker = isWorkerTarget(menuSession, workspaces);
 	const sessionMenuEntries = useSessionMenuEntries(menuSession, {
+		workerLabels: worker,
 		// Archive asks first, as from the sidebar; the confirm outlives the palette.
 		onArchive: menuSession && !menuSession.cloud?.shared ? () => {
-			setArchiveTarget(menuSession);
+			setArchiveTarget({ session: menuSession, worker });
 			closePalette();
 		} : undefined,
 		onRename: menuSession && !isOrchestratorSession(menuSession) ? () => {
@@ -1652,21 +1658,23 @@ const CommandPaletteBody = memo(function CommandPaletteBody({
 					</>
 			</CommandDialog>
 
-			<SessionArchiveDialog
-				open={Boolean(archiveSession)}
-				session={archiveSession ?? undefined}
-				onOpenChange={(open) => { if (!open) setArchiveTarget(null); }}
-				onConfirm={({ deleteArtifacts }) => {
-					if (archiveSession) terminateSession({ ...archiveSession, deleteArtifacts });
-					setArchiveTarget(null);
-				}}
-			/>
+			<WorkerLabelContext.Provider value={archiveTarget?.worker ?? false}>
+				<SessionArchiveDialog
+					open={Boolean(archiveSession)}
+					session={archiveSession}
+					onOpenChange={(open) => { if (!open) setArchiveTarget(null); }}
+					onConfirm={({ deleteArtifacts }) => {
+						if (archiveSession) terminateSession({ ...archiveSession, deleteArtifacts });
+						setArchiveTarget(null);
+					}}
+				/>
+			</WorkerLabelContext.Provider>
 			<ConfirmDialog
 				open={removeTarget !== null}
 				title={removeTarget?.kind === CLOUD_PROJECT_KIND ? t("shell.deleteCloudProjectTitle") : t("shell.removeProjectTitle")}
 				description={removeTarget?.kind === CLOUD_PROJECT_KIND
 					? t("shell.deleteCloudProjectLead", { name: removeTarget.name })
-					: t("shell.removeProjectBody")}
+					: t(removeTarget && isProjectBotWorkspace(removeTarget) ? "shell.removeOrchestratorBody" : "shell.removeProjectBody")}
 				confirmLabel={removeTarget?.kind === CLOUD_PROJECT_KIND ? t("shell.deleteCloudProjectConfirm") : t("shell.remove")}
 				destructive
 				onOpenChange={(open) => { if (!open) setRemoveTarget(null); }}

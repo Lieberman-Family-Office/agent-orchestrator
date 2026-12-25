@@ -176,9 +176,7 @@ var sessionSteeringRequest = SteerRequest{
 		return map[string]any{
 			"sessionId": sessionID,
 			"prompt":    prompt,
-			"_meta": map[string]any{
-				"steering": map[string]any{"idleBehavior": "promptRequired"},
-			},
+			"_meta":     map[string]any{"steering": map[string]any{"idleBehavior": "promptRequired"}},
 		}, nil
 	},
 	Outcome: func(raw json.RawMessage) (SteerOutcome, error) {
@@ -355,11 +353,12 @@ func (c *conversation) steerByRequest(
 		} else if !c.humanSafeBoundary {
 			return ports.ChatTurnRef{}, errors.Errorf("%w: safe human steering is unavailable", ports.ErrChatTurnNotSteerable)
 		}
-		params = map[string]any{
-			"sessionId": sessionID,
-			"prompt":    prompt,
-			"_meta":     map[string]any{"steering": steering},
+		meta := map[string]any{"steering": steering}
+		if domain.UserSentMessage(msg.Origin, msg.SenderSessionID, msg.AuthoredByUser) {
+			// The bridge stops plain generation for this, never a running tool or an open question.
+			meta["orchestrator.inc/interrupt"] = true
 		}
+		params = map[string]any{"sessionId": sessionID, "prompt": prompt, "_meta": meta}
 	}
 	raw, err := c.conn.CallExtension(ctx, request.Method, params)
 	if err != nil {

@@ -68,7 +68,7 @@ func TestInterruptedResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := launcher.QueueChatPrompt(ctx, rec.ID, "synthetic opening task", ""); err != nil {
+	if _, err := launcher.QueueChatPrompt(ctx, rec.ID, "synthetic opening task", ports.PromptSender{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.FailInterruptedProvisioning(ctx); err != nil {

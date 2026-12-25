@@ -1,3 +1,4 @@
+import { useWorkerLabels } from "./WorkerLabelContext";
 import { type ReactElement, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { sessionArtifacts, sessionDeliverables, type WorkspaceSession } from "../types/workspace";
@@ -64,6 +65,7 @@ function SessionArchiveDialogModal({
 	session?: WorkspaceSession;
 }) {
 	const { t } = useTranslation();
+	const workerLabels = useWorkerLabels();
 	const checkboxId = useId();
 	const [confirmedFiles, setConfirmedFiles] = useState<WorkspaceSession["artifactFiles"]>();
 	const deleteArtifacts = confirmedFiles !== undefined && confirmedFiles === session?.artifactFiles;
@@ -81,14 +83,14 @@ function SessionArchiveDialogModal({
 	const deleting = artifactCount > 0 && deleteArtifacts;
 	return (
 		<ConfirmDialog
-				confirmAriaLabel={t("archive.confirmAria")}
+				confirmAriaLabel={t(workerLabels ? "worker.archive" : "archive.confirmAria")}
 				confirmLabel={t("confirm.confirm")}
 				description={body}
 				destructive={deleting}
 				onConfirm={() => onConfirm({ deleteArtifacts: deleting })}
 				onOpenChange={onOpenChange}
 				open={open}
-				title={t("archive.dialog")}
+				title={t(workerLabels ? "worker.archiveDialog" : "archive.dialog")}
 			>
 				{artifactCount > 0 ? (
 					<div className="flex items-start gap-2">

@@ -35,6 +35,7 @@ type Store struct {
 	writeMu                *contextMutex
 	usageTelemetryAllowed  func() bool
 	autoReportDelivery     bool
+	stopCheckpoints        func() error
 	// The session search index lives in its own file, search.db
 	// (storage/sqlite/search_db.go), and is optional: nothing outside search
 	// touches it. searchDB is its single writer; searchReadDB is a separate
@@ -262,7 +263,13 @@ func (s *Store) Close() error {
 	if s.stopTimestampRepair != nil {
 		s.stopTimestampRepair()
 	}
-	err := s.writeDB.Close()
+	var err error
+	if s.stopCheckpoints != nil {
+		err = s.stopCheckpoints()
+	}
+	if e := s.writeDB.Close(); e != nil && err == nil {
+		err = e
+	}
 	if e := s.readDB.Close(); e != nil && err == nil {
 		err = e
 	}
