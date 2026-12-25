@@ -105,6 +105,20 @@ type ChatControllerStart struct {
 	ControllerReady func(ChatControllerStarted) (ChatControllerCommit, error)
 }
 
+// LiveChatClaim fences the observed host, branch, account and turn bindings during adoption.
+type LiveChatClaim struct {
+	Owner          domain.ConversationOwner
+	SessionID      domain.SessionID
+	Expected       domain.SessionControllerOwner
+	Branch         domain.ConversationBranch
+	Account        *domain.ConversationAccount
+	Running        []domain.ConversationTurn
+	ProviderID     string
+	Generation     string
+	PendingResult  string
+	UnboundTurnIDs []string
+}
+
 // ChatControllerCommit returns the ownership published by the launch callback.
 type ChatControllerCommit struct {
 	Conversation    domain.ConversationRecord

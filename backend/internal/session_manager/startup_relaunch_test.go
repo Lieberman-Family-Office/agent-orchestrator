@@ -2,10 +2,10 @@ package sessionmanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/persistenthost"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -43,15 +43,13 @@ func (l *relaunchLauncher) fullStarts() int {
 	return n
 }
 
-// An orchestrator whose provider was launched for a configuration AO no longer
-// gives it starts again at startup instead of waiting for the user to resume
-// it. A worker in the same state stays stopped and resumable.
-func TestStartupRelaunchesOrchestratorsWhoseLaunchChanged(t *testing.T) {
+// Only a confirmed missing host proves exit. A mismatch requires an explicit decision.
+func TestStartupDoesNotReplaceAnIncompatibleHost(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		kind     domain.SessionKind
-		err      error
-		relaunch bool
+		name        string
+		kind        domain.SessionKind
+		err         error
+		unavailable bool
 	}{
 		{"incompatible host", domain.KindOrchestrator,
 			fmt.Errorf("%w: persistent ACP host: %w", ports.ErrChatRecoveryInconclusive, persistenthost.ErrIncompatible), true},
@@ -59,7 +57,7 @@ func TestStartupRelaunchesOrchestratorsWhoseLaunchChanged(t *testing.T) {
 			fmt.Errorf("%w: %w", ports.ErrChatHostNotRunning, ports.ErrChatLaunchChanged), true},
 		{"host gone", domain.KindOrchestrator, ports.ErrChatHostNotRunning, false},
 		{"worker launch changed", domain.KindWorker,
-			fmt.Errorf("%w: %w", ports.ErrChatHostNotRunning, ports.ErrChatLaunchChanged), false},
+			ports.ErrChatLaunchChanged, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, st, _, _ := newLifecycleManager()
@@ -70,30 +68,21 @@ func TestStartupRelaunchesOrchestratorsWhoseLaunchChanged(t *testing.T) {
 			m.chat = launcher
 			st.sessions["mer-orch"] = domain.SessionRecord{
 				ID: "mer-orch", ProjectID: "mer", Kind: tc.kind, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeChat,
-				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/orch", Branch: "ao/orch/root", ProviderConversationID: "thread-1"},
+				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/orch", Branch: "ao/orch/root", ProviderConversationID: "thread-1", ControllerGeneration: "before-restart"},
 				Activity: domain.Activity{State: domain.ActivityIdle},
 			}
 			if err := m.Reconcile(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			deadline := time.Now().Add(5 * time.Second)
-			for tc.relaunch && launcher.fullStarts() == 0 && time.Now().Before(deadline) {
-				time.Sleep(20 * time.Millisecond)
-			}
-			if !tc.relaunch {
-				time.Sleep(200 * time.Millisecond)
-			}
-			if got := launcher.fullStarts() > 0; got != tc.relaunch {
-				t.Fatalf("relaunched = %v, want %v (starts %+v)", got, tc.relaunch, launcher.checks)
+			rec := st.sessions["mer-orch"]
+			if launcher.fullStarts() != 0 || len(launcher.checks) != 1 || (m.SessionStatusReadiness(rec) == "unavailable") != tc.unavailable || (rec.Activity.State == domain.ActivityExited) == tc.unavailable {
+				t.Fatalf("checks=%d state=%s readiness=%s", len(launcher.checks), rec.Activity.State, m.SessionStatusReadiness(rec))
 			}
 		})
 	}
 }
 
-// A V2 orchestrator's subagent launched with the old edit limit can never be
-// adopted: startup stops its host and leaves it stopped and resumable, in the
-// parent's workspace or in its own.
-func TestStartupStopsASubagentWhoseHostCannotBeAdopted(t *testing.T) {
+func TestStartupPreservesASubagentWhoseHostCannotBeAdopted(t *testing.T) {
 	for name, metadata := range map[string]domain.SessionMetadata{
 		"borrowed workspace": {ProviderConversationID: "thread-1"},
 		"own workspace":      {WorkspacePath: "/ws/sub", Branch: "ao/sub/root", ProviderConversationID: "thread-1"},
@@ -106,11 +95,11 @@ func TestStartupStopsASubagentWhoseHostCannotBeAdopted(t *testing.T) {
 				ID: "mer-sub", ProjectID: chatTestProject, Kind: domain.KindSubagent, ParentSessionID: parent.ID, Harness: domain.HarnessClaudeCode,
 				Mode: domain.SessionModeChat, Metadata: metadata, Activity: domain.Activity{State: domain.ActivityIdle},
 			}
-			if err := m.checkSessionHealth(context.Background(), st.sessions["mer-sub"]); err != nil {
+			if err := m.checkSessionHealth(context.Background(), st.sessions["mer-sub"]); !errors.Is(err, persistenthost.ErrIncompatible) {
 				t.Fatalf("startup check: %v", err)
 			}
-			if got := st.sessions["mer-sub"].Activity.State; got != domain.ActivityExited {
-				t.Fatalf("activity = %q, want exited", got)
+			if got := st.sessions["mer-sub"].Activity.State; got != domain.ActivityIdle {
+				t.Fatalf("activity = %q, want unchanged", got)
 			}
 		})
 	}

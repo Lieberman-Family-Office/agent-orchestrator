@@ -40,7 +40,7 @@ func InterruptedStartRevision(rec domain.SessionRecord) *int64 {
 // ResumeInterrupted resumes the selected interrupted start or confirms an earlier resume against the live controller.
 func (m *Manager) ResumeInterrupted(ctx context.Context, id domain.SessionID, project domain.ProjectID, created time.Time, revision int64) (string, error) {
 	s := &interruptedSelection{project: project, created: created, revision: revision, done: make(chan struct{})}
-	_, err := m.resumeAgentGuarded(ctx, id, false, s, nil)
+	_, err := m.resumeAgentGuarded(ctx, id, false, s, nil, nil)
 	if err != nil {
 		return "", err
 	}
@@ -113,9 +113,7 @@ func (m *Manager) confirmInterruptedResume(ctx context.Context, rec domain.Sessi
 	if err != nil {
 		return err
 	}
-	live, ok := m.chat.(interface {
-		HasLiveChatGeneration(domain.SessionID, string) bool
-	})
+	live, ok := m.chat.(liveChatGenerations)
 	if !found || !ok || !live.HasLiveChatGeneration(rec.ID, generation) {
 		return ErrInterruptedStartChanged
 	}

@@ -86,6 +86,37 @@ func TestHistoryBurstLeavesAReaderFreeAndDropsCancelledWaiters(t *testing.T) {
 	})
 }
 
+func TestRecoveryGenerationIsConsumedBeforeProviderSwitch(t *testing.T) {
+	ctx := t.Context()
+	st := openStore(t)
+	source := &liveReconnectedConversation{&nativeHistoryConversation{fakeConversation: newFakeConversation()}}
+	target := newFakeConversation()
+	target.providerConversationID = "target-thread"
+	driver := reconnectingDriver{fakeDriver{conv: source, start: func(ports.ChatStartConfig) (ports.ChatConversation, error) { return target, nil }}}
+	var ids atomic.Int32
+	svc := chatsvc.New(chatsvc.Options{Store: st, Sessions: st, Reader: fullSnapshotReader(st), Drivers: fakeRegistry{driver: driver},
+		NewID: func() string { return fmt.Sprintf("switch-%d", ids.Add(1)) }})
+	defer svc.StopAll(context.Background())
+	before, err := svc.Start(ctx, chatsvc.StartConfig{SessionID: testSession, ProjectID: testProject, Harness: domain.HarnessCodex,
+		WorkspacePath: t.TempDir(), ProviderConversationID: source.ProviderConversationID(), ReconnectOnly: true, ControllerGeneration: "reserved"})
+	if err != nil || before.Generation() != "reserved" {
+		t.Fatalf("reconnect did not use its reservation: %v", err)
+	}
+	if err := svc.SwitchProvider(ctx, testSession, domain.ProviderSwitchRequest{TargetHarness: domain.HarnessClaudeCode, IdempotencyKey: "switch"}); err != nil {
+		t.Fatal(err)
+	}
+	after, found, err := st.GetSession(ctx, testSession)
+	if err != nil || !found || after.Metadata.ControllerGeneration == before.Generation() || !svc.HasLiveChatGeneration(testSession, after.Metadata.ControllerGeneration) {
+		t.Fatalf("switched controller reused recovery generation: generation=%q err=%v", after.Metadata.ControllerGeneration, err)
+	}
+	projected, err := st.ProjectProviderEvent(ctx, before.ConversationID(), testSession, before.Generation(), "late", "turn.completed", "{}", time.Now(), func(context.Context) error {
+		return errors.New("stale source entered projection")
+	})
+	if projected || err != nil {
+		t.Fatalf("stale controller crossed the switch: projected=%v err=%v", projected, err)
+	}
+}
+
 func TestProviderSwitchPublishesApproximateBranch(t *testing.T) {
 	h, _, driver := newEditHarness(t, false)
 	ctx := context.Background()

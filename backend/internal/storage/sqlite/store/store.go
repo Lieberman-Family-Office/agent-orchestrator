@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,15 +25,16 @@ import (
 // CDC is captured by DB triggers (migration 0001), NOT by this layer: the store
 // never writes change_log, it only reads it for the CDC poller.
 type Store struct {
-	stopTimestampRepair   func()
-	writeDB               *sql.DB
-	readDB                *sql.DB
-	queueLog              *slog.Logger
-	qw                    *gen.Queries // bound to the single writer connection
-	qr                    *gen.Queries // bound to the reader pool
-	writeMu               *contextMutex
-	usageTelemetryAllowed func() bool
-	autoReportDelivery    bool
+	stopTimestampRepair    func()
+	writeDB                *sql.DB
+	readDB                 *sql.DB
+	queueLog               *slog.Logger
+	authenticationSearches *sync.Map
+	qw                     *gen.Queries // bound to the single writer connection
+	qr                     *gen.Queries // bound to the reader pool
+	writeMu                *contextMutex
+	usageTelemetryAllowed  func() bool
+	autoReportDelivery     bool
 	// The session search index lives in its own file, search.db
 	// (storage/sqlite/search_db.go), and is optional: nothing outside search
 	// touches it. searchDB is its single writer; searchReadDB is a separate
@@ -227,11 +229,12 @@ func (s *Store) conversationReader(ctx context.Context) *gen.Queries {
 // NewStore wraps an opened writer + reader *sql.DB (see Open) as a Store.
 func NewStore(writeDB, readDB *sql.DB) *Store {
 	return &Store{
-		writeDB: writeDB,
-		readDB:  readDB,
-		qw:      gen.New(utcTimes{writeDB}),
-		qr:      gen.New(utcTimes{readDB}),
-		writeMu: newContextMutex(),
+		writeDB:                writeDB,
+		readDB:                 readDB,
+		qw:                     gen.New(utcTimes{writeDB}),
+		qr:                     gen.New(utcTimes{readDB}),
+		writeMu:                newContextMutex(),
+		authenticationSearches: new(sync.Map),
 	}
 }
 

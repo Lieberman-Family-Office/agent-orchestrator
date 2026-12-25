@@ -1701,6 +1701,11 @@ type ChatLiveReconnector interface {
 	ReconnectedLive() bool
 }
 
+// ChatLiveReconnectValidator checks the frozen attachment before a claim. A returned receipt needs proof of commit before ACK.
+type ChatLiveReconnectValidator interface {
+	ValidateLiveReconnect(providerTurnID string) (pendingResult string, err error)
+}
+
 // ChatLiveReconnectActivator releases provider replay only after the service
 // has restored the durable active-turn correlation for the same live process.
 type ChatLiveReconnectActivator interface {

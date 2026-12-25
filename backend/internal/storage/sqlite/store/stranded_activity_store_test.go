@@ -2,13 +2,52 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
+
+func TestStrandedRepairSeeksRunningRows(t *testing.T) {
+	_, session, id, path := guardedConversationFixture(t)
+	db, err := sql.Open("sqlite", "file:"+path)
+	mustNoError(t, err)
+	defer db.Close()
+	seedSettledTurns(t, db, id, session, 2000)
+	_, err = db.Exec(`INSERT INTO conversation_activities(id,conversation_id,turn_id,sequence,kind,status,created_at,updated_at)
+		SELECT id,conversation_id,id,rowid,'command','completed',requested_at,requested_at FROM conversation_turns`)
+	mustNoError(t, err)
+	probe := &lineageProbe{db: db}
+	q := gen.New(probe)
+	for _, analyzed := range []bool{false, true} {
+		if analyzed {
+			_, err = db.Exec("ANALYZE")
+			mustNoError(t, err)
+		}
+		rows, err := q.SelectStrandedActivities(t.Context(), gen.SelectStrandedActivitiesParams{ConversationID: id, Cutoff: 2000, AllowCompaction: true, BatchLimit: 64})
+		mustNoError(t, err)
+		if len(rows) != 0 {
+			t.Fatalf("read %d settled rows", len(rows))
+		}
+		probe.requireSeek(t, "a", "idx_conversation_activities_pending (conversation_id=? AND kind=? AND status=?")
+		probe.requireSeek(t, "owner", "(id=?)")
+		probe.requireSeek(t, "run", "idx_conversation_activities_child_run (conversation_id=? AND <expr>=?)")
+		var schema string
+		mustNoError(t, db.QueryRow(`SELECT sql FROM sqlite_master WHERE name='conversation_activities'`).Scan(&schema))
+		_, kinds, ok := strings.Cut(schema, "kind IN (")
+		kinds, _, closed := strings.Cut(kinds, ")")
+		if !ok || !closed || !strings.Contains(probe.query, "a.kind IN ("+strings.ReplaceAll(strings.ReplaceAll(kinds, " ", ""), ",'ao_action'", "")+")") {
+			t.Fatalf("repair kinds differ from schema: %s", kinds)
+		}
+	}
+}
 
 // Older daemons stored a replayed provider notice ("You've hit your 5-hour
 // limit…") as a running row on a turn that had already settled, so every client
@@ -135,6 +174,82 @@ func TestSettleStrandedActivitiesMatchesTurnSettlement(t *testing.T) {
 			t.Errorf("finished row on a %s turn was rewritten: revision %d -> %d", state, shown.Revision, after[id].Revision)
 		}
 	}
+}
+
+func TestStrandedRepairRechecksRevisionAndOwner(t *testing.T) {
+	ctx := t.Context()
+	s, session, id := conversationFixture(t)
+	owner := domain.SessionConversationOwner(session)
+	put := func(item string, detail string) {
+		t.Helper()
+		mustNoError(t, s.UpsertActivity(ctx, id, "", domain.ConversationActivity{
+			ID: item, ProviderItemID: item, Kind: domain.ActivityKindSystem, Status: domain.ActivityStatusRunning, Detail: []byte(detail),
+		}, histClock))
+	}
+	const compaction = `{"event":"compaction"}`
+	for i := range 67 {
+		put(fmt.Sprint(i), compaction)
+	}
+	conv, err := s.ConversationForSession(ctx, session)
+	mustNoError(t, err)
+	repair := func(idle bool) func(context.Context) error {
+		t.Helper()
+		finish, err := s.RepairLiveActivities(ctx, owner, conv, "gen-1", idle, histClock)
+		mustNoError(t, err)
+		return finish
+	}
+	if repair(false) != nil {
+		t.Fatal("active compaction scheduled for repair")
+	}
+	finish := repair(true)
+	if finish == nil {
+		t.Fatal("large backlog did not yield after a bounded batch")
+	}
+	var waiting []string
+	for item, a := range activitiesByID(t, s, id) {
+		if a.Status == domain.ActivityStatusRunning {
+			waiting = append(waiting, item)
+		}
+	}
+	if len(waiting) != 3 {
+		t.Fatalf("pending after one batch: %d", len(waiting))
+	}
+	put(waiting[0], `{"event":"compaction","tokensBefore":12}`)
+	put("after-replay", compaction)
+	mustNoError(t, finish(ctx))
+	after := activitiesByID(t, s, id)
+	if after[waiting[0]].Status != domain.ActivityStatusRunning || after[waiting[1]].Status != domain.ActivityStatusFailed || after["after-replay"].Status != domain.ActivityStatusRunning {
+		t.Fatal("deferred repair did not respect pre-replay revisions and cutoff")
+	}
+	for i := range 67 {
+		put(fmt.Sprint(i), compaction)
+	}
+	finish = repair(true)
+	mustNoError(t, s.ClaimChatControllerGeneration(ctx, session, "new-owner"))
+	if finish == nil || finish(ctx) == nil {
+		t.Fatal("superseded owner continued activity repair")
+	}
+}
+
+func TestStrandedRepairDeadlineIncludesWriterWait(t *testing.T) {
+	s, _, conversation := conversationFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	release := s.HoldWriterForTest()
+	done := make(chan error, 1)
+	go func() { done <- s.SettleStrandedActivities(ctx, conversation, histClock) }()
+	select {
+	case err := <-done:
+		release()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waiting for writer: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		release()
+		<-done
+		t.Fatal("activity repair waited for the writer past its deadline")
+	}
+	mustNoError(t, s.SettleStrandedActivities(t.Context(), conversation, histClock))
 }
 
 func activitiesByID(t *testing.T, s *sqlite.Store, conversation string) map[string]domain.ConversationActivity {

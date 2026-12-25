@@ -15,6 +15,29 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
 
+type blockedActivityRepair struct{ *store.Store }
+
+func (blockedActivityRepair) RepairLiveActivities(ctx context.Context, _ domain.ConversationOwner, _ domain.ConversationRecord, _ string, _ bool, _ time.Time) (func(context.Context) error, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestLiveReconnectDoesNotSpendItsDeadlineOnActivityRepair(t *testing.T) {
+	st := openStore(t)
+	provider := &liveReconnectedConversation{nativeHistoryConversation: &nativeHistoryConversation{fakeConversation: newFakeConversation()}}
+	svc := chatsvc.New(chatsvc.Options{Store: blockedActivityRepair{st}, Sessions: st,
+		Drivers: fakeRegistry{driver: fakeDriver{conv: provider}}, NewID: func() string { return "retained" }})
+	t.Cleanup(func() { svc.StopAll(context.Background()) })
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, err := svc.Start(ctx, chatsvc.StartConfig{
+		SessionID: testSession, ProjectID: testProject, Harness: domain.HarnessCodex,
+		WorkspacePath: t.TempDir(), ProviderConversationID: provider.ProviderConversationID(),
+	}); err != nil || ctx.Err() != nil || !svc.HasLiveChatController(testSession) {
+		t.Fatalf("display repair blocked adoption: err=%v context=%v", err, ctx.Err())
+	}
+}
+
 // Older daemons stored a replayed limit notice as a running row on a turn that
 // had long settled. A daemon restart that reattaches to the live chat skips the
 // orphaned-work cleanup, so stranded rows are settled outside that gate.

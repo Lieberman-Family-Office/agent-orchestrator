@@ -875,10 +875,9 @@ WHERE conversation_activities.conversation_id = ?2
   AND json_valid(detail_json)
   AND COALESCE(json_extract(detail_json, '$.parentProviderItemId'), '') <> ''
   AND EXISTS (
-      SELECT 1 FROM conversation_activities AS run
+      SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
       WHERE run.conversation_id = conversation_activities.conversation_id
-        AND json_valid(run.detail_json)
-        AND json_extract(run.detail_json, '$.providerToolName') = 'SubagentRun'
+        AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
         AND json_extract(run.detail_json, '$.parentProviderItemId') =
             json_extract(conversation_activities.detail_json, '$.parentProviderItemId')
   )
@@ -1068,10 +1067,13 @@ const failReservedQueuedConversationTurns = `-- name: FailReservedQueuedConversa
 UPDATE conversation_turns
 SET state = 'failed',
     error_message = 'queued delivery outcome is uncertain after controller reconnect',
-    completed_at = ?
-WHERE conversation_id = ?
-  AND state = 'queued'
-  AND promotion_started_at IS NOT NULL
+    completed_at = ?1
+WHERE rowid IN (
+    SELECT reserved.rowid FROM conversation_turns AS reserved INDEXED BY idx_conversation_turns_active_state
+    WHERE reserved.conversation_id = ?2
+      AND reserved.state IN ('queued', 'running') AND reserved.state = 'queued'
+      AND reserved.promotion_started_at IS NOT NULL
+)
 `
 
 type FailReservedQueuedConversationTurnsParams struct {
@@ -1188,6 +1190,27 @@ func (q *Queries) HasAcceptedConversationInterrupt(ctx context.Context, arg HasA
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
+}
+
+const hasCommittedPromptResult = `-- name: HasCommittedPromptResult :one
+SELECT EXISTS (
+    SELECT 1 FROM conversation_provider_events
+    WHERE conversation_id = ? AND branch_id = ? AND method = 'turn.completed'
+      AND provider_event_id = ? AND provider_event_id <> ''
+) AS committed
+`
+
+type HasCommittedPromptResultParams struct {
+	ConversationID  string
+	BranchID        string
+	ProviderEventID string
+}
+
+func (q *Queries) HasCommittedPromptResult(ctx context.Context, arg HasCommittedPromptResultParams) (bool, error) {
+	row := q.db.QueryRowContext(ctx, hasCommittedPromptResult, arg.ConversationID, arg.BranchID, arg.ProviderEventID)
+	var committed bool
+	err := row.Scan(&committed)
+	return committed, err
 }
 
 const hasConversationBranchTurns = `-- name: HasConversationBranchTurns :one
@@ -2193,8 +2216,8 @@ func (q *Queries) ListInterruptedSessions(ctx context.Context, jsonEach interfac
 }
 
 const listPendingConversationInterruptTurns = `-- name: ListPendingConversationInterruptTurns :many
-SELECT id, conversation_id, handled_by_session_id, provider_turn_id, controller_generation, state, error_message, requested_at, started_at, completed_at, diff_json, rolled_back_at, plan_json, branch_id, promotion_started_at, promoted_to_turn_id, retry_of_turn_id, handled_by_review_id, interrupt_target_provider_turn_id, interrupt_delivered, usage_limit_resets_at, usage_limit_auto_resume, usage_limit_resume_error, batched_input, provider_input_text, failure_code, batch_delivery_kind, batch_delivery_steer_id, artifacts_json, snapshot_coverage, snapshot_reason, released_after_sequence, released_rank, provider_switch_json FROM conversation_turns
-WHERE conversation_id = ? AND state = 'queued'
+SELECT id, conversation_id, handled_by_session_id, provider_turn_id, controller_generation, state, error_message, requested_at, started_at, completed_at, diff_json, rolled_back_at, plan_json, branch_id, promotion_started_at, promoted_to_turn_id, retry_of_turn_id, handled_by_review_id, interrupt_target_provider_turn_id, interrupt_delivered, usage_limit_resets_at, usage_limit_auto_resume, usage_limit_resume_error, batched_input, provider_input_text, failure_code, batch_delivery_kind, batch_delivery_steer_id, artifacts_json, snapshot_coverage, snapshot_reason, released_after_sequence, released_rank, provider_switch_json FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
+WHERE conversation_id = ? AND state IN ('queued', 'running') AND state = 'queued'
   AND promotion_started_at IS NULL AND rolled_back_at IS NULL
   AND interrupt_target_provider_turn_id <> ''
 ORDER BY requested_at, rowid
@@ -2438,7 +2461,10 @@ WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     JOIN conversation_branches AS branch ON branch.id = path.branch_id
     WHERE branch.parent_branch_id IS NOT NULL
 )
-SELECT conversation_turns.provider_turn_id FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
+SELECT conversation_turns.id, conversation_turns.provider_turn_id, conversation_turns.branch_id,
+       conversation_turns.handled_by_session_id, conversation_turns.handled_by_review_id,
+       conversation_turns.requested_at, conversation_turns.rolled_back_at
+FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
 JOIN active_path AS path ON path.branch_id = conversation_turns.branch_id
 WHERE conversation_turns.conversation_id = ?1
   AND conversation_turns.state IN ('queued', 'running')
@@ -2458,23 +2484,41 @@ WHERE conversation_turns.conversation_id = ?1
 ORDER BY conversation_turns.requested_at, conversation_turns.rowid
 `
 
+type ListVisibleRunningTurnsForConversationRow struct {
+	ID                 string
+	ProviderTurnID     string
+	BranchID           string
+	HandledBySessionID domain.SessionID
+	HandledByReviewID  sql.NullString
+	RequestedAt        time.Time
+	RolledBackAt       sql.NullTime
+}
+
 // The running turns visible on the active branch, in the same order as the
 // snapshot. Interrupt uses this exact projection when in-memory turn tracking
 // has lost what the UI is showing; nested provider turns mean more than one row
 // can legitimately be running at once, and Stop must not leave one behind.
-func (q *Queries) ListVisibleRunningTurnsForConversation(ctx context.Context, conversationID string) ([]string, error) {
+func (q *Queries) ListVisibleRunningTurnsForConversation(ctx context.Context, conversationID string) ([]ListVisibleRunningTurnsForConversationRow, error) {
 	rows, err := q.db.QueryContext(ctx, listVisibleRunningTurnsForConversation, conversationID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []string{}
+	items := []ListVisibleRunningTurnsForConversationRow{}
 	for rows.Next() {
-		var provider_turn_id string
-		if err := rows.Scan(&provider_turn_id); err != nil {
+		var i ListVisibleRunningTurnsForConversationRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ProviderTurnID,
+			&i.BranchID,
+			&i.HandledBySessionID,
+			&i.HandledByReviewID,
+			&i.RequestedAt,
+			&i.RolledBackAt,
+		); err != nil {
 			return nil, err
 		}
-		items = append(items, provider_turn_id)
+		items = append(items, i)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -3438,6 +3482,80 @@ func (q *Queries) SelectAssistantMessageTextsForTurn(ctx context.Context, turnID
 			return nil, err
 		}
 		items = append(items, text)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const selectAuthenticationBarrier = `-- name: SelectAuthenticationBarrier :one
+SELECT c.id, c.account_json, c.created_at, c.active_branch_id, b.provider_conversation_id,
+       CAST(COALESCE(c.current_session_id, '') AS TEXT) AS session_id,
+       CAST(COALESCE(c.current_review_id, '') AS TEXT) AS review_id,
+       CAST(COALESCE(r.controller_generation, s.controller_generation, '') AS TEXT) AS generation
+FROM conversations c
+JOIN conversation_branches b ON b.id = c.active_branch_id AND b.conversation_id = c.id
+LEFT JOIN sessions s ON s.id = c.current_session_id
+LEFT JOIN review r ON r.id = c.current_review_id
+WHERE c.id = ?
+`
+
+type SelectAuthenticationBarrierRow struct {
+	ID                     string
+	AccountJson            sql.NullString
+	CreatedAt              time.Time
+	ActiveBranchID         string
+	ProviderConversationID string
+	SessionID              string
+	ReviewID               string
+	Generation             string
+}
+
+func (q *Queries) SelectAuthenticationBarrier(ctx context.Context, id string) (SelectAuthenticationBarrierRow, error) {
+	row := q.db.QueryRowContext(ctx, selectAuthenticationBarrier, id)
+	var i SelectAuthenticationBarrierRow
+	err := row.Scan(
+		&i.ID,
+		&i.AccountJson,
+		&i.CreatedAt,
+		&i.ActiveBranchID,
+		&i.ProviderConversationID,
+		&i.SessionID,
+		&i.ReviewID,
+		&i.Generation,
+	)
+	return i, err
+}
+
+const selectAuthenticationCompletionIDs = `-- name: SelectAuthenticationCompletionIDs :many
+SELECT e.id FROM conversation_provider_events e INDEXED BY idx_conversation_provider_events_turn_completed
+WHERE e.branch_id = ?1 AND e.method = 'turn.completed' AND e.id <= ?2
+ORDER BY e.id DESC LIMIT ?3
+`
+
+type SelectAuthenticationCompletionIDsParams struct {
+	BranchID    string
+	LastEventID int64
+	PageLimit   int64
+}
+
+func (q *Queries) SelectAuthenticationCompletionIDs(ctx context.Context, arg SelectAuthenticationCompletionIDsParams) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, selectAuthenticationCompletionIDs, arg.BranchID, arg.LastEventID, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -6194,6 +6312,18 @@ func (q *Queries) SelectProjectConversation(ctx context.Context, projectID *doma
 	return i, err
 }
 
+const selectProjectedAuthenticationEvent = `-- name: SelectProjectedAuthenticationEvent :one
+SELECT id FROM conversation_provider_events
+WHERE id = last_insert_rowid() AND conversation_id = ? AND method = 'turn.completed'
+`
+
+func (q *Queries) SelectProjectedAuthenticationEvent(ctx context.Context, conversationID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, selectProjectedAuthenticationEvent, conversationID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
 const selectProvisioningConversationsForSession = `-- name: SelectProvisioningConversationsForSession :many
 SELECT id, latest_sequence FROM conversations
 WHERE current_session_id = ? AND scope = 'session' AND id <> ?
@@ -6640,6 +6770,83 @@ func (q *Queries) SelectSpanningPlanCopiesOnActivePath(ctx context.Context, conv
 	return items, nil
 }
 
+const selectStrandedActivities = `-- name: SelectStrandedActivities :many
+SELECT a.id, a.revision, a.sequence, a.branch_id, a.turn_id,
+       CAST(COALESCE(owner.state, '') AS TEXT) AS owner_state,
+       CAST(COALESCE(CASE WHEN a.turn_id IS NULL AND json_valid(a.detail_json)
+            THEN json_extract(a.detail_json, '$.parentProviderItemId') END, '') AS TEXT) AS parent_item
+FROM conversation_activities AS a INDEXED BY idx_conversation_activities_pending
+LEFT JOIN conversation_turns AS owner ON owner.id = a.turn_id AND owner.conversation_id = a.conversation_id
+WHERE a.conversation_id = ?1 AND a.status = 'running'
+  AND a.kind IN ('command','file_change','plan','reasoning','approval','usage','error','system','mcp_tool','auto_review','user_input')
+  AND a.sequence <= ?2
+  AND (owner.state IN ('completed','recovered','interrupted','failed','cancelled') OR
+       (a.turn_id IS NULL AND CASE WHEN json_valid(a.detail_json) THEN
+          (a.kind = 'system' AND ?3 = 1 AND json_extract(a.detail_json, '$.event') = 'compaction')
+          OR (COALESCE(json_extract(a.detail_json, '$.parentProviderItemId'), '') <> '' AND EXISTS (
+              SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
+              WHERE run.conversation_id = a.conversation_id AND run.sequence <= ?2
+                AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
+                AND json_extract(run.detail_json, '$.parentProviderItemId') = json_extract(a.detail_json, '$.parentProviderItemId')
+          )) END))
+LIMIT ?4
+`
+
+type SelectStrandedActivitiesParams struct {
+	ConversationID  string
+	Cutoff          int64
+	AllowCompaction interface{}
+	BatchLimit      int64
+}
+
+type SelectStrandedActivitiesRow struct {
+	ID         string
+	Revision   int64
+	Sequence   int64
+	BranchID   string
+	TurnID     sql.NullString
+	OwnerState string
+	ParentItem string
+}
+
+// Capture only unresolved display rows, never commands or transcript payloads.
+// AO actions have their own completion clock. Pending questions stay open.
+func (q *Queries) SelectStrandedActivities(ctx context.Context, arg SelectStrandedActivitiesParams) ([]SelectStrandedActivitiesRow, error) {
+	rows, err := q.db.QueryContext(ctx, selectStrandedActivities,
+		arg.ConversationID,
+		arg.Cutoff,
+		arg.AllowCompaction,
+		arg.BatchLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SelectStrandedActivitiesRow{}
+	for rows.Next() {
+		var i SelectStrandedActivitiesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Revision,
+			&i.Sequence,
+			&i.BranchID,
+			&i.TurnID,
+			&i.OwnerState,
+			&i.ParentItem,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const selectSupersededArmedEventTurn = `-- name: SelectSupersededArmedEventTurn :one
 SELECT armed.id, armed.usage_limit_resets_at FROM conversation_turns AS armed
 JOIN conversation_turns AS newer ON newer.id = ?1
@@ -6735,92 +6942,75 @@ func (q *Queries) SelectTurnLeadUserMessage(ctx context.Context, arg SelectTurnL
 }
 
 const selectVerifiedAuthenticationTurn = `-- name: SelectVerifiedAuthenticationTurn :one
-WITH candidates(id) AS (
-    SELECT targeted.id FROM conversation_turns AS targeted
-    WHERE targeted.conversation_id = ?1
-      AND targeted.provider_turn_id = ?4 AND targeted.provider_turn_id <> ''
-    UNION
-    SELECT legacy.id FROM conversation_turns AS legacy
-    WHERE legacy.conversation_id = ?1 AND ?4 = ''
-)
-SELECT t.id, t.conversation_id, t.handled_by_session_id, t.provider_turn_id, t.controller_generation, t.state, t.error_message, t.requested_at, t.started_at, t.completed_at, t.diff_json, t.rolled_back_at, t.plan_json, t.branch_id, t.promotion_started_at, t.promoted_to_turn_id, t.retry_of_turn_id, t.handled_by_review_id, t.interrupt_target_provider_turn_id, t.interrupt_delivered, t.usage_limit_resets_at, t.usage_limit_auto_resume, t.usage_limit_resume_error, t.batched_input, t.provider_input_text, t.failure_code, t.batch_delivery_kind, t.batch_delivery_steer_id, t.artifacts_json, t.snapshot_coverage, t.snapshot_reason, t.released_after_sequence, t.released_rank, t.provider_switch_json FROM candidates
-CROSS JOIN conversation_turns t ON t.id = candidates.id
-JOIN conversations c ON c.id = t.conversation_id
-WHERE t.conversation_id = ?1
-  AND t.controller_generation = COALESCE(
+SELECT e.id AS event_id, t.id AS turn_id, t.provider_turn_id, t.completed_at
+FROM conversations c
+CROSS JOIN conversation_branches b ON b.id = c.active_branch_id AND b.conversation_id = c.id
+CROSS JOIN conversation_provider_events e INDEXED BY idx_conversation_provider_events_turn_completed
+    ON e.branch_id = b.id AND e.conversation_id = c.id AND e.method = 'turn.completed'
+    AND e.id >= ?1 AND e.id <= ?2
+CROSS JOIN conversation_turns t INDEXED BY idx_conversation_turns_provider
+    ON t.conversation_id = c.id AND t.provider_turn_id <> ''
+    AND t.provider_turn_id = CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.providerTurnId') END
+WHERE c.id = ?3 AND c.active_branch_id = ?4
+  AND t.branch_id = c.active_branch_id AND t.handled_by_session_id = e.session_id
+  AND t.handled_by_review_id IS c.current_review_id
+  AND t.handled_by_session_id = COALESCE(c.current_session_id, (SELECT session_id FROM review WHERE id = c.current_review_id))
+  AND t.controller_generation <> '' AND t.controller_generation = COALESCE(
     (SELECT controller_generation FROM review WHERE id = c.current_review_id),
     (SELECT controller_generation FROM sessions WHERE id = c.current_session_id))
-  AND (?2 = '' OR t.controller_generation = ?2)
-  AND t.branch_id = c.active_branch_id
-  AND t.state = 'completed' AND t.rolled_back_at IS NULL
-  AND t.provider_turn_id <> ''
-  AND t.provider_turn_id IN (
-    SELECT json_extract(e.payload_json, '$.providerTurnId') FROM conversation_provider_events e
-    JOIN conversations current ON current.id = ?1
-    JOIN conversation_branches b ON b.id = current.active_branch_id
-    WHERE e.conversation_id = current.id AND e.branch_id = current.active_branch_id
-      AND e.method = 'turn.completed'
+  AND (?5 = '' OR t.controller_generation = ?5)
+  AND (?6 = '' OR t.provider_turn_id = ?6)
+  AND t.state = 'completed' AND t.rolled_back_at IS NULL AND t.promoted_to_turn_id IS NULL
+  AND t.error_message = '' AND t.failure_code = ''
+  AND t.started_at > ?7 AND t.completed_at > ?7
+  -- Turn times are normalized at startup; the event archive is repaired later.
+  AND CASE WHEN e.received_at GLOB '* +0000 UTC' THEN e.received_at
+           ELSE ao_history_time(e.received_at) END >= t.started_at
+  AND CASE WHEN json_valid(e.payload_json) THEN
+      json_type(e.payload_json, '$.providerTurnId') = 'text'
       AND json_extract(e.payload_json, '$.turnState') = 'completed'
       AND json_extract(e.payload_json, '$.error') IS NULL
+      AND COALESCE(json_extract(e.payload_json, '$.imported'), 0) = 0
+      AND COALESCE(json_type(e.payload_json, '$.providerConversationId'), 'null') IN ('text', 'null')
       AND COALESCE(json_extract(e.payload_json, '$.providerConversationId'), '') IN ('', b.provider_conversation_id)
-  )
-  AND t.started_at > ?3
-  AND t.completed_at > ?3
-ORDER BY t.completed_at DESC LIMIT 1
+  END
+ORDER BY e.id DESC LIMIT 1
 `
 
 type SelectVerifiedAuthenticationTurnParams struct {
+	FirstEventID   int64
+	LastEventID    int64
 	ConversationID string
+	BranchID       string
 	Generation     interface{}
+	ProviderTurnID interface{}
 	AfterAt        sql.NullTime
-	ProviderTurnID string
 }
 
-// A completed turn proves usable authentication only for the current controller
-// and active provider branch, after the last rejection/account change.
-func (q *Queries) SelectVerifiedAuthenticationTurn(ctx context.Context, arg SelectVerifiedAuthenticationTurnParams) (ConversationTurn, error) {
+type SelectVerifiedAuthenticationTurnRow struct {
+	EventID        int64
+	TurnID         string
+	ProviderTurnID string
+	CompletedAt    sql.NullTime
+}
+
+// The projection supplies one exact archive ID; legacy readers supply one page of IDs.
+func (q *Queries) SelectVerifiedAuthenticationTurn(ctx context.Context, arg SelectVerifiedAuthenticationTurnParams) (SelectVerifiedAuthenticationTurnRow, error) {
 	row := q.db.QueryRowContext(ctx, selectVerifiedAuthenticationTurn,
+		arg.FirstEventID,
+		arg.LastEventID,
 		arg.ConversationID,
+		arg.BranchID,
 		arg.Generation,
-		arg.AfterAt,
 		arg.ProviderTurnID,
+		arg.AfterAt,
 	)
-	var i ConversationTurn
+	var i SelectVerifiedAuthenticationTurnRow
 	err := row.Scan(
-		&i.ID,
-		&i.ConversationID,
-		&i.HandledBySessionID,
+		&i.EventID,
+		&i.TurnID,
 		&i.ProviderTurnID,
-		&i.ControllerGeneration,
-		&i.State,
-		&i.ErrorMessage,
-		&i.RequestedAt,
-		&i.StartedAt,
 		&i.CompletedAt,
-		&i.DiffJson,
-		&i.RolledBackAt,
-		&i.PlanJson,
-		&i.BranchID,
-		&i.PromotionStartedAt,
-		&i.PromotedToTurnID,
-		&i.RetryOfTurnID,
-		&i.HandledByReviewID,
-		&i.InterruptTargetProviderTurnID,
-		&i.InterruptDelivered,
-		&i.UsageLimitResetsAt,
-		&i.UsageLimitAutoResume,
-		&i.UsageLimitResumeError,
-		&i.BatchedInput,
-		&i.ProviderInputText,
-		&i.FailureCode,
-		&i.BatchDeliveryKind,
-		&i.BatchDeliverySteerID,
-		&i.ArtifactsJson,
-		&i.SnapshotCoverage,
-		&i.SnapshotReason,
-		&i.ReleasedAfterSequence,
-		&i.ReleasedRank,
-		&i.ProviderSwitchJson,
 	)
 	return i, err
 }
@@ -7269,46 +7459,56 @@ func (q *Queries) SettleStoppedControllerTurns(ctx context.Context, arg SettleSt
 	return err
 }
 
-const settleStrandedConversationActivities = `-- name: SettleStrandedConversationActivities :exec
+const settleStrandedConversationActivity = `-- name: SettleStrandedConversationActivity :exec
 UPDATE conversation_activities
-SET status = CASE WHEN turn_id IS NULL THEN 'failed'
-    ELSE CASE (SELECT settled.state FROM conversation_turns AS settled WHERE settled.id = conversation_activities.turn_id)
-        WHEN 'completed' THEN 'completed'
-        WHEN 'recovered' THEN 'recovered'
-        WHEN 'interrupted' THEN 'cancelled'
-        ELSE 'failed'
-    END END,
-    detail_json = CASE WHEN turn_id IS NULL
-        THEN json_set(detail_json, '$.error', 'No result reported')
-        ELSE detail_json END,
-    revision = revision + 1,
-    updated_at = ?1
-WHERE conversation_activities.conversation_id = ?2
-  AND status = 'running'
-  -- An AO action runs on the daemon's clock, not the turn's: one recorded after
-  -- its turn settled is still in flight, and its terminal update skips a row that
-  -- is no longer running, so settling it here would lose the real outcome.
-  AND kind <> 'ao_action'
-  AND (turn_id IN (
-      -- Every settled turn in the conversation, including turns an earlier
-      -- session handled before a handoff kept them in this timeline.
-      SELECT owner.id FROM conversation_turns AS owner
-      WHERE owner.conversation_id = ?2
-        AND owner.state IN ('completed', 'recovered', 'interrupted', 'failed', 'cancelled')
-  ) OR (
-      turn_id IS NULL AND kind = 'system'
-      AND json_extract(detail_json, '$.event') = 'compaction'
-  ))
+SET status = ?1, revision = revision + 1, updated_at = ?2,
+    detail_json = CASE WHEN turn_id IS NULL AND kind = 'system' AND json_valid(detail_json)
+        AND json_extract(detail_json, '$.event') = 'compaction'
+        THEN json_set(detail_json, '$.error', 'No result reported') ELSE detail_json END
+WHERE conversation_activities.id = ?3 AND conversation_activities.conversation_id = ?4
+  AND conversation_activities.branch_id = ?5 AND conversation_activities.sequence = ?6
+  AND conversation_activities.revision = ?7 AND conversation_activities.status = 'running'
+  AND conversation_activities.kind <> 'ao_action' AND conversation_activities.turn_id IS ?8
+  AND (EXISTS (SELECT 1 FROM conversation_turns AS owner WHERE owner.id = conversation_activities.turn_id
+       AND owner.conversation_id = ?4 AND owner.state = ?9)
+    OR (turn_id IS NULL AND ?10 = '' AND kind = 'system')
+    OR (turn_id IS NULL AND ?10 <> '' AND EXISTS (
+        SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
+        WHERE run.conversation_id = ?4 AND run.sequence <= ?11
+          AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
+          AND json_extract(run.detail_json, '$.parentProviderItemId') = ?10
+    )))
 `
 
-type SettleStrandedConversationActivitiesParams struct {
+type SettleStrandedConversationActivityParams struct {
+	Status         domain.ActivityStatus
 	UpdatedAt      time.Time
+	ID             string
 	ConversationID string
+	BranchID       string
+	Sequence       int64
+	Revision       int64
+	TurnID         sql.NullString
+	OwnerState     domain.TurnState
+	ParentItem     interface{}
+	Cutoff         int64
 }
 
-// Settle rows on finished turns and idle compactions with no restored outcome.
-func (q *Queries) SettleStrandedConversationActivities(ctx context.Context, arg SettleStrandedConversationActivitiesParams) error {
-	_, err := q.db.ExecContext(ctx, settleStrandedConversationActivities, arg.UpdatedAt, arg.ConversationID)
+// Recheck the original row and evidence, including a child's launch, under the writer.
+func (q *Queries) SettleStrandedConversationActivity(ctx context.Context, arg SettleStrandedConversationActivityParams) error {
+	_, err := q.db.ExecContext(ctx, settleStrandedConversationActivity,
+		arg.Status,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.ConversationID,
+		arg.BranchID,
+		arg.Sequence,
+		arg.Revision,
+		arg.TurnID,
+		arg.OwnerState,
+		arg.ParentItem,
+		arg.Cutoff,
+	)
 	return err
 }
 

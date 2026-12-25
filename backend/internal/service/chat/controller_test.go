@@ -6835,6 +6835,70 @@ func TestServiceLiveReconnectSkipsSettledHistoryBarrier(t *testing.T) {
 	}
 }
 
+type blockedLiveClaim struct {
+	*sqlite.Store
+	entered chan struct{}
+}
+
+func (s blockedLiveClaim) ClaimLiveChat(ctx context.Context, claim ports.LiveChatClaim, now time.Time) error {
+	if claim.SessionID == testSession {
+		close(s.entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.Store.ClaimLiveChat(ctx, claim, now)
+}
+
+func TestCodexReconnectWaitsBeforeConsumingHostReplay(t *testing.T) {
+	st := blockedLiveClaim{openStore(t), make(chan struct{})}
+	now := time.Now().UTC()
+	worker, err := st.CreateSession(t.Context(), domain.SessionRecord{ProjectID: testProject, Kind: domain.KindWorker,
+		Harness: domain.HarnessCodex, Mode: domain.SessionModeChat, CreatedAt: now, UpdatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids, attached atomic.Int32
+	driver := reconnectingDriver{fakeDriver{resume: func(cfg ports.ChatResumeConfig) (ports.ChatConversation, error) {
+		if cfg.SessionID == worker.ID {
+			attached.Add(1)
+		}
+		return &liveReconnectedConversation{&nativeHistoryConversation{fakeConversation: newFakeConversation()}}, nil
+	}}}
+	svc := chatsvc.New(chatsvc.Options{Store: st, Sessions: st, Drivers: fakeRegistry{driver: driver},
+		NewID: func() string { return fmt.Sprintf("gated-%d", ids.Add(1)) }})
+	defer svc.StopAll(context.Background())
+	cfg := chatsvc.StartConfig{SessionID: testSession, ProjectID: testProject, Harness: domain.HarnessCodex,
+		WorkspacePath: t.TempDir(), ProviderConversationID: "thread-1", ReconnectOnly: true}
+	first, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { _, err := svc.Start(first, cfg); done <- err }()
+	select {
+	case <-st.entered:
+	case err := <-done:
+		cancel()
+		t.Fatalf("first claim: %v", err)
+	}
+	other := cfg
+	other.SessionID = worker.ID
+	ctx, stop := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	_, err = svc.Start(ctx, other)
+	stop()
+	cancel()
+	<-done
+	if !errors.Is(err, context.DeadlineExceeded) || attached.Load() != 0 {
+		t.Fatalf("waiting for admission consumed host replay: attachments=%d err=%v", attached.Load(), err)
+	}
+	if _, err := svc.Start(t.Context(), other); err != nil || attached.Load() != 1 {
+		t.Fatalf("retry after admission: attachments=%d err=%v", attached.Load(), err)
+	}
+}
+
+type liveOnlyStore struct{ *sqlite.Store }
+
+func (liveOnlyStore) ConversationTurns(context.Context, string) ([]domain.ConversationTurn, error) {
+	return nil, errors.New("live reconnect read settled turn history")
+}
+
 func TestServiceLiveReconnectKeepsDurableRunningTurnBusy(t *testing.T) {
 	st := openStore(t)
 	reader := fullSnapshotReader(st)
@@ -6886,7 +6950,7 @@ func TestServiceLiveReconnectKeepsDurableRunningTurnBusy(t *testing.T) {
 		fakeConversation: newFakeConversation(),
 	}}
 	second := chatsvc.New(chatsvc.Options{
-		Store: st, Sessions: st,
+		Store: liveOnlyStore{st}, Sessions: st,
 		Reader: chatsvc.SnapshotReaderFunc(func(context.Context, string) (chatsvc.ConversationRows, error) {
 			return chatsvc.ConversationRows{}, errors.New("full history is unavailable during reconnect")
 		}),

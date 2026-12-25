@@ -95,7 +95,9 @@ func (s *Store) OpenNativeConversation(ctx context.Context, id string, scope dom
 // Reviewer identity, rather than the parent worker session, is the conversation
 // owner; a worker can therefore retain its own Chat narrative at the same time.
 func (s *Store) CreateReviewConversation(ctx context.Context, id, reviewID string, project domain.ProjectID, session domain.SessionID, now time.Time) (domain.ConversationRecord, error) {
-	s.writeMu.Lock()
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return domain.ConversationRecord{}, err
+	}
 	defer s.writeMu.Unlock()
 
 	var conversation domain.ConversationRecord
@@ -191,7 +193,9 @@ func (s *Store) createConversation(
 	ctx context.Context,
 	options conversationCreateOptions,
 ) (domain.ConversationRecord, error) {
-	s.writeMu.Lock()
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return domain.ConversationRecord{}, err
+	}
 	defer s.writeMu.Unlock()
 
 	scope := options.scope
@@ -998,7 +1002,9 @@ func (s *Store) RepairIncompleteConversationEdit(
 	conversationID string,
 	now time.Time,
 ) (repaired domain.ConversationBranch, restoredProviderOwner bool, err error) {
-	s.writeMu.Lock()
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return domain.ConversationBranch{}, false, err
+	}
 	defer s.writeMu.Unlock()
 
 	err = s.inTx(ctx, "repair incomplete conversation edit", func(q *gen.Queries) error {
@@ -2244,24 +2250,88 @@ func heldQueueForSettlement(ctx context.Context, q *gen.Queries, conversationID 
 	return conversationID, nil
 }
 
-// SettleStrandedActivities settles rows on finished turns and child runs or idle
-// compactions whose controller state cannot be restored, including live reconnects.
+// SettleStrandedActivities is the cold-start path. The live path captures
+// revisions before replay and yields between short, generation-fenced writes.
 func (s *Store) SettleStrandedActivities(ctx context.Context, conversationID string, now time.Time) error {
-	q, unlock := s.conversationWriter(ctx)
-	defer unlock()
-	if err := q.SettleStrandedConversationActivities(ctx,
-		gen.SettleStrandedConversationActivitiesParams{
-			UpdatedAt:      now,
-			ConversationID: conversationID,
-		}); err != nil {
-		return errors.Errorf("settle stranded activities in %s: %w", conversationID, err)
+	q, _ := ctx.Value(conversationProjectionTxKey{}).(*gen.Queries)
+	if q == nil {
+		if err := s.writeMu.LockContext(ctx); err != nil {
+			return err
+		}
+		defer s.writeMu.Unlock()
+		q = s.qw
 	}
-	if err := q.FailDetachedSubagentActivities(ctx,
-		gen.FailDetachedSubagentActivitiesParams{
-			UpdatedAt:      now,
-			ConversationID: conversationID,
+	conv, err := q.SelectConversationByID(ctx, conversationID)
+	if err != nil {
+		return err
+	}
+	rows, err := q.SelectStrandedActivities(ctx, gen.SelectStrandedActivitiesParams{
+		ConversationID: conversationID, Cutoff: conv.LatestSequence, AllowCompaction: true, BatchLimit: -1,
+	})
+	if err != nil {
+		return err
+	}
+	return repairActivities(ctx, q, conversationID, conv.LatestSequence, rows, now)
+}
+
+// RepairLiveActivities returns a continuation only for rows observed before
+// replay. A later revision, branch move or controller replacement wins.
+func (s *Store) RepairLiveActivities(ctx context.Context, owner domain.ConversationOwner, conv domain.ConversationRecord, generation string, idle bool, now time.Time) (func(context.Context) error, error) {
+	// ponytail: cap the pre-replay snapshot at 4096 identities. A later startup
+	// rediscovers excess rows; use a durable repair queue if this ever fills.
+	rows, err := s.qr.SelectStrandedActivities(ctx, gen.SelectStrandedActivitiesParams{
+		ConversationID: conv.ID, Cutoff: conv.LatestSequence, AllowCompaction: idle, BatchLimit: 4096,
+	})
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	batch := func(ctx context.Context) error {
+		if err := s.writeMu.LockContext(ctx); err != nil {
+			return err
+		}
+		defer s.writeMu.Unlock()
+		n := min(64, len(rows))
+		err := s.inTx(ctx, "repair retained chat activities", func(q *gen.Queries) error {
+			head, err := q.SelectAuthenticationBarrier(ctx, conv.ID)
+			if err != nil {
+				return err
+			}
+			if head.Generation != generation || head.ActiveBranchID != conv.ActiveBranchID ||
+				(owner.Kind == domain.ConversationOwnerSession && head.SessionID != owner.ID) ||
+				(owner.Kind == domain.ConversationOwnerReview && head.ReviewID != owner.ID) {
+				return ports.ErrChatRecoveryInconclusive
+			}
+			return repairActivities(ctx, q, conv.ID, conv.LatestSequence, rows[:n], now)
+		})
+		if err == nil {
+			rows = rows[n:]
+		}
+		return err
+	}
+	err = batch(ctx)
+	if len(rows) == 0 || err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
+	}
+	return func(ctx context.Context) error {
+		for len(rows) > 0 {
+			if err := batch(ctx); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, err
+}
+
+func repairActivities(ctx context.Context, q *gen.Queries, id string, cutoff int64, rows []gen.SelectStrandedActivitiesRow, now time.Time) error {
+	for _, row := range rows {
+		state := domain.TurnState(row.OwnerState)
+		if err := q.SettleStrandedConversationActivity(ctx, gen.SettleStrandedConversationActivityParams{
+			ID: row.ID, ConversationID: id, BranchID: row.BranchID, Revision: row.Revision, Sequence: row.Sequence,
+			Status: terminalActivityStatus(state), UpdatedAt: now, TurnID: row.TurnID, OwnerState: state,
+			ParentItem: row.ParentItem, Cutoff: cutoff,
 		}); err != nil {
-		return errors.Errorf("settle detached subagent activities in %s: %w", conversationID, err)
+			return err
+		}
 	}
 	return nil
 }
@@ -2477,6 +2547,26 @@ func cleanupOwnedReviewControllerWork(
 	return true, nil
 }
 
+// LiveConversationTurns returns only the fields required for live provider adoption.
+func (s *Store) LiveConversationTurns(ctx context.Context, conversationID string) ([]domain.ConversationTurn, error) {
+	rows, err := s.conversationReader(ctx).ListVisibleRunningTurnsForConversation(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	turns := make([]domain.ConversationTurn, 0, len(rows))
+	for _, row := range rows {
+		if row.RolledBackAt.Valid {
+			continue
+		}
+		turns = append(turns, domain.ConversationTurn{
+			ID: row.ID, ConversationID: conversationID, BranchID: row.BranchID,
+			ProviderTurnID: row.ProviderTurnID, RequestedAt: row.RequestedAt, State: domain.TurnStateRunning,
+			HandledBySessionID: row.HandledBySessionID, HandledByReviewID: row.HandledByReviewID.String,
+		})
+	}
+	return turns, nil
+}
+
 // ListVisibleRunningTurnProviderIDs returns the same active-branch running turns,
 // in the same order, that a conversation snapshot exposes to clients. Interrupt
 // uses the full set because a root and nested provider turn may overlap; settling
@@ -2485,11 +2575,15 @@ func (s *Store) ListVisibleRunningTurnProviderIDs(
 	ctx context.Context,
 	conversationID string,
 ) ([]string, error) {
-	providerTurnIDs, err := s.qr.ListVisibleRunningTurnsForConversation(ctx, conversationID)
+	rows, err := s.qr.ListVisibleRunningTurnsForConversation(ctx, conversationID)
 	if err != nil {
 		return nil, errors.Errorf("list visible running turns for %s: %w", conversationID, err)
 	}
-	return providerTurnIDs, nil
+	ids := make([]string, len(rows))
+	for i, row := range rows {
+		ids[i] = row.ProviderTurnID
+	}
+	return ids, nil
 }
 
 // FixConversationApprovalMode saves a mode the user did not choose and keeps
@@ -2709,80 +2803,6 @@ func (s *Store) ConversationAccount(ctx context.Context, conversationID string) 
 		return nil, err
 	}
 	return conversationToDomain(row).Account, nil
-}
-
-// ReconcileConversationAuthentication clears a demand only from durable provider
-// success in the owning generation and active branch. Empty providerTurnID permits
-// bounded legacy reconciliation on reconnect/read, never a liveness inference.
-// The writer transaction makes evidence selection and demand clearing atomic with
-// newer failures, generation claims, and branch/account changes.
-func (s *Store) ReconcileConversationAuthentication(ctx context.Context, conversationID, generation, providerTurnID string, now time.Time) (*domain.ConversationAccount, error) {
-	if _, ok := ctx.Value(conversationProjectionTxKey{}).(*gen.Queries); !ok {
-		if account, verifiedAt, err := authenticationEvidence(ctx, s.qr, conversationID, generation, providerTurnID); err != nil || verifiedAt == nil {
-			return account, err
-		}
-		s.writeMu.Lock()
-		defer s.writeMu.Unlock()
-		tx, err := s.writeDB.BeginTx(ctx, nil)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = tx.Rollback() }()
-		account, err := s.ReconcileConversationAuthentication(projectionContext(ctx, s.txQueries(tx), utcTimes{tx}), conversationID, generation, providerTurnID, now)
-		if err != nil {
-			return nil, err
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return account, nil
-	}
-	account, verifiedAt, err := authenticationEvidence(ctx, s.conversationReader(ctx), conversationID, generation, providerTurnID)
-	if err != nil || verifiedAt == nil {
-		return account, err
-	}
-	markAuthenticated(account, *verifiedAt)
-	if err := s.RecordAccount(ctx, conversationID, *account, now); err != nil {
-		return nil, err
-	}
-	return account, nil
-}
-
-// authenticationEvidence returns the conversation's account and, when a verified
-// turn would update it, that turn's completion time.
-func authenticationEvidence(ctx context.Context, q *gen.Queries, conversationID, generation, providerTurnID string) (*domain.ConversationAccount, *time.Time, error) {
-	row, err := q.SelectConversationByID(ctx, conversationID)
-	if err != nil {
-		return nil, nil, err
-	}
-	account := conversationToDomain(row).Account
-	if account == nil {
-		if providerTurnID == "" {
-			return nil, nil, nil
-		}
-		account = &domain.ConversationAccount{AuthenticationState: "unknown"}
-	}
-	cutoff := row.CreatedAt
-	if account.ReauthRequiredAt != nil {
-		cutoff = *account.ReauthRequiredAt
-	}
-	if account.AuthChangedAt != nil && account.AuthChangedAt.After(cutoff) {
-		cutoff = *account.AuthChangedAt
-	}
-	turn, err := q.SelectVerifiedAuthenticationTurn(ctx, gen.SelectVerifiedAuthenticationTurnParams{
-		ConversationID: conversationID, Generation: generation, ProviderTurnID: providerTurnID,
-		AfterAt: sql.NullTime{Time: cutoff, Valid: true},
-	})
-	if errors.Is(err, sql.ErrNoRows) {
-		return account, nil, nil
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	if account.AuthVerifiedAt != nil && !turn.CompletedAt.Time.After(*account.AuthVerifiedAt) && account.ReauthRequiredAt == nil {
-		return account, nil, nil
-	}
-	return account, &turn.CompletedAt.Time, nil
 }
 
 // ConversationAwaitingLogin is a session conversation whose provider asked for
@@ -4534,7 +4554,10 @@ func projectProviderEventTx(
 	if inserted == 0 {
 		return false, nil
 	}
-	txCtx := projectionContext(ctx, q, db)
+	txCtx, err := authenticationProjection(projectionContext(ctx, q, db), q, conversationID, method)
+	if err != nil {
+		return false, err
+	}
 	if err := project(txCtx); err != nil {
 		return false, errors.Errorf("project provider event %s: %w", method, err)
 	}

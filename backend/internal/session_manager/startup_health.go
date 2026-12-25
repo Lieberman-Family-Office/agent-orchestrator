@@ -2,6 +2,7 @@ package sessionmanager
 
 import (
 	"context"
+	"crypto/rand"
 	"slices"
 	"sync"
 	"time"
@@ -40,6 +41,10 @@ func uncertainWorkspaceLaunch(rec domain.SessionRecord) bool {
 // checkSessionHealth observes existing controllers. Startup must never create a
 // provider, restore a worktree, or replay a task to discover whether it is alive.
 func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionRecord) error {
+	return m.checkHealthWithGeneration(ctx, rec, "")
+}
+
+func (m *Manager) checkHealthWithGeneration(ctx context.Context, rec domain.SessionRecord, generation string) error {
 	// An imported history has no workspace until it is opened; it is not an interrupted spawn.
 	if rec.ProvisionState.WithDefault() != domain.SessionProvisionReady || rec.NeedsImportResume() {
 		return nil
@@ -48,7 +53,7 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 		return errors.Errorf("check session %s: %w", rec.ID, ErrWorkspaceWriterStopUnproven)
 	}
 	if rec.BorrowsWorkspace() {
-		return m.checkSubagentHealth(ctx, rec)
+		return m.checkSubagentHealth(ctx, rec, generation)
 	}
 	project, err := m.loadSessionProject(ctx, rec)
 	if err != nil {
@@ -79,13 +84,9 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 			return errors.Errorf("check session %s: %w", rec.ID, ErrIncompleteHandle)
 		}
 		_, err = m.resumeChatController(ctx, "check session", rec, project,
-			workspaceInfo(rec), false, true, "")
-		if rec.Kind == domain.KindOrchestrator &&
-			(errors.Is(err, ports.ErrChatLaunchChanged) || errors.Is(err, persistenthost.ErrIncompatible)) {
-			return m.relaunchChangedOrchestrator(ctx, rec)
-		}
-		if rec.Kind == domain.KindSubagent && errors.Is(err, persistenthost.ErrIncompatible) {
-			return m.stopIncompatibleSubagent(ctx, rec)
+			workspaceInfo(rec), false, true, generation)
+		if errors.Is(err, persistenthost.ErrIncompatible) || errors.Is(err, ports.ErrChatLaunchChanged) {
+			return err // A different launch policy is not evidence of provider death.
 		}
 		if errors.Is(err, ports.ErrChatHostNotRunning) {
 			return m.recordAgentExited(ctx, rec)
@@ -93,47 +94,6 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 		return err
 	}
 	return m.checkTerminalHealth(ctx, rec)
-}
-
-// relaunchChangedOrchestrator replaces an orchestrator whose provider was
-// launched for a configuration AO no longer gives it (Orchestrator V2's fixed
-// permissions and artifacts-only edits). Such a host can never be adopted, so
-// rather than leave the orchestrator stopped until the user resumes it, the old
-// host is stopped and the orchestrator starts again once this check ends.
-func (m *Manager) relaunchChangedOrchestrator(ctx context.Context, rec domain.SessionRecord) error {
-	if err := persistenthost.Shutdown(ctx, m.dataDir, string(rec.ID)); err != nil {
-		return errors.Errorf("stop orchestrator %s launched with an old configuration: %w", rec.ID, err)
-	}
-	if err := m.recordAgentExited(ctx, rec); err != nil {
-		return err
-	}
-	if m.backgroundContext == nil {
-		// Nothing owns a background resume: the user resumes it.
-		return nil
-	}
-	m.logger.Info("reconcile: relaunching orchestrator whose launch changed", "sessionID", rec.ID)
-	go m.resumeAfterReconcile(m.backgroundContext, rec.ID)
-	return nil
-}
-
-// resumeAfterReconcile resumes a session once the startup check that holds it
-// lets go, giving up after a bounded wait.
-func (m *Manager) resumeAfterReconcile(ctx context.Context, id domain.SessionID) {
-	deadline := time.Now().Add(2 * time.Minute)
-	for {
-		_, err := m.ResumeAgentWithMode(ctx, id)
-		if !errors.Is(err, ErrResumeInProgress) || time.Now().After(deadline) {
-			if err != nil {
-				m.logger.Warn("reconcile: orchestrator relaunch failed", "sessionID", id, "error", err)
-			}
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
 }
 
 // checkTerminalHealth observes a Terminal UI session's runtime at startup,
@@ -167,92 +127,324 @@ func (m *Manager) recordTerminalStoppedAtStartup(ctx context.Context, rec domain
 	return m.recordAgentExited(ctx, rec)
 }
 
-// defaultStartupChatRetryDelays spaces the reattach attempts for a Chat whose
-// startup check failed transiently. Its provider host is still running, so a
-// later attempt reconnects to it: no provider is launched and no history moves.
-var defaultStartupChatRetryDelays = []time.Duration{
-	2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second,
-	30 * time.Second, time.Minute, time.Minute,
+var defaultStartupChatRetryDelays = []time.Duration{250 * time.Millisecond, time.Second}
+
+// One fence spans queueing, input drain, attempts and backoff. Only the scheduler
+// starts attempts. A waiter can advance one, but never owns its cancellation.
+type recoveryCheck struct {
+	rec               domain.SessionRecord
+	ctx               context.Context
+	cancel            context.CancelFunc
+	first             *sync.WaitGroup
+	releaseHarness    func()
+	done              chan struct{}
+	order             uint64
+	queued, due       time.Time
+	attempts          int
+	running, promoted bool
+	err               error
 }
 
-// retryableStartupChatCheck reports failures a later reattach can succeed past:
-// the check's deadline (a busy writer at startup) and an inconclusive host owner
-// (a replaced daemon has not detached yet). Anything else needs the user.
-func retryableStartupChatCheck(err error) bool {
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ports.ErrChatRecoveryInconclusive)
+func canAdoptChat(rec domain.SessionRecord) bool {
+	return rec.Mode == domain.SessionModeChat && rec.HibernatedAt == nil && rec.Metadata.ProviderConversationID != "" &&
+		!rec.NeedsImportResume() && rec.Activity.State != domain.ActivityExited && !rec.IsTerminated &&
+		rec.ProvisionState.WithDefault() == domain.SessionProvisionReady
 }
 
-// retryStartupChatChecks reattaches Chats whose startup check failed
-// transiently. Without it, a live host reads "stopped" until the user clicks
-// Resume, even though the next attempt would reconnect immediately. The
-// sessions stay "checking" until an attempt settles them, so clients show a
-// reconnect in progress instead of offering Resume.
-func (m *Manager) retryStartupChatChecks(ctx context.Context, ids []domain.SessionID) {
-	for i, delay := range m.startupChatRetryDelays {
-		if len(ids) == 0 {
-			return
+// Share admission before the first caller drains input. A canceled waiter
+// leaves the daemon-owned check and its original deadline intact.
+func (m *Manager) manualResume(ctx context.Context, id domain.SessionID) (RestoreResult, error) {
+	m.statusRecoveryMu.RLock()
+	status, found := m.statusRecoveries[id]
+	failed := status.failed != nil || !found && m.statusRecoveryFailed
+	m.statusRecoveryMu.RUnlock()
+	if !failed {
+		return m.resumeAgentWithMode(ctx, id, false, nil)
+	}
+	rec, err := m.getRecord(ctx, id)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	if !canAdoptChat(rec) {
+		return m.resumeAgentWithMode(ctx, id, false, nil)
+	}
+	if check := m.promoteRecovery(id); check != nil {
+		return check.wait(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return RestoreResult{}, err
+	}
+	done := m.manualRecoveries.DoChan(string(id), func() (any, error) {
+		recovery, cancel := context.WithTimeout(m.backgroundContext, m.statusVerificationLimit)
+		defer cancel()
+		return m.resumeAgentGuarded(recovery, id, false, nil, nil, &rec)
+	})
+	select {
+	case <-ctx.Done():
+		return RestoreResult{}, ctx.Err()
+	case r := <-done:
+		if r.Err != nil {
+			return RestoreResult{}, r.Err
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		result, ok := r.Val.(RestoreResult)
+		if !ok {
+			return RestoreResult{}, ports.ErrChatRecoveryInconclusive
 		}
-		final := i == len(m.startupChatRetryDelays)-1
-		remaining := ids[:0]
-		for _, id := range ids {
-			if m.retryStartupChatCheck(ctx, id, final) {
-				remaining = append(remaining, id)
+		return result, nil
+	}
+}
+
+func (m *Manager) promoteRecovery(id domain.SessionID) *recoveryCheck {
+	m.agentOpMu.Lock()
+	defer m.agentOpMu.Unlock()
+	check := m.recoveries[id]
+	if check == nil || domain.NormalizeSessionMode(check.rec.Mode) != domain.SessionModeChat || check.rec.NeedsImportResume() || check.rec.Metadata.ProviderConversationID == "" {
+		return nil
+	}
+	if !check.running {
+		check.promoted = true
+		check.due = time.Time{}
+		// A retry can be promoted before its due time. Keep any age already earned.
+		if now := time.Now(); check.queued.After(now) {
+			check.queued = now
+		}
+		m.wakeRecovery()
+	}
+	return check
+}
+
+func (check *recoveryCheck) wait(ctx context.Context) (RestoreResult, error) {
+	select {
+	case <-ctx.Done():
+		return RestoreResult{}, ctx.Err()
+	case <-check.done:
+		if check.err != nil {
+			return RestoreResult{}, check.err
+		}
+		if check.rec.Activity.State == domain.ActivityExited {
+			return RestoreResult{}, ErrAgentExited
+		}
+		return RestoreResult{Session: check.rec, Mode: RestoreModeNative, LiveReconnect: true}, nil
+	}
+}
+
+func (m *Manager) wakeRecovery() {
+	select {
+	case m.recoveryWake <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) queueRecoveryLocked(ctx context.Context, rec domain.SessionRecord, first *sync.WaitGroup) *recoveryCheck {
+	m.agentOperations[rec.ID] = agentOperationReconcile
+	m.beginStatusRecovery(rec.ID)
+	m.recoveryOrder++
+	check := &recoveryCheck{rec: rec, first: first, order: m.recoveryOrder, queued: time.Now(), done: make(chan struct{})}
+	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {
+		check.ctx, check.cancel = context.WithTimeout(ctx, m.statusVerificationLimit)
+	} else {
+		check.ctx, check.cancel = context.WithCancel(ctx) // Terminal probes retain their own per-probe timeout.
+	}
+	context.AfterFunc(check.ctx, m.wakeRecovery)
+	m.recoveries[rec.ID] = check
+	if !m.recoveryScheduling {
+		m.recoveryScheduling = true
+		go m.scheduleRecoveries()
+	} else {
+		m.wakeRecovery()
+	}
+	return check
+}
+
+func (m *Manager) finishRecoveryLocked(check *recoveryCheck, err error) {
+	id := check.rec.ID
+	check.cancel()
+	if check.releaseHarness != nil {
+		check.releaseHarness()
+	}
+	check.err = err
+	delete(m.recoveries, id)
+	delete(m.agentOperations, id)
+	m.recordRecoveryResult(check.rec, err)
+	m.resumeDeferredInterfaceRecoveryLocked(id)
+	close(check.done)
+	if check.first != nil {
+		check.first.Done()
+	}
+}
+
+func (m *Manager) scheduleRecoveries() {
+	for {
+		var viewed []domain.SessionID
+		if chats, ok := m.chat.(openChats); ok {
+			viewed = chats.OpenChats()
+		}
+		m.agentOpMu.Lock()
+		now := time.Now()
+		var next *recoveryCheck
+		var due time.Time
+		best, running := -1, 0
+		for id, check := range m.recoveries {
+			if check.running {
+				running++
+				continue
+			}
+			if err := check.ctx.Err(); err != nil {
+				m.finishRecoveryLocked(check, err)
+				continue
+			}
+			if m.inputLeases[id] != 0 {
+				continue
+			}
+			if check.due.After(now) {
+				if due.IsZero() || check.due.Before(due) {
+					due = check.due
+				}
+				continue
+			}
+			priority := 0
+			switch {
+			case check.promoted:
+				priority = 3
+			case slices.Contains(viewed, id):
+				priority = 2
+			case check.rec.Kind == domain.KindOrchestrator && check.rec.Activity.State == domain.ActivityActive:
+				priority = 1
+			}
+			priority += int(now.Sub(check.queued) / time.Second)
+			if priority > best || priority == best && check.order < next.order {
+				next, best = check, priority
 			}
 		}
-		ids = remaining
+		if len(m.recoveries) == 0 {
+			m.recoveryScheduling = false
+			m.agentOpMu.Unlock()
+			return
+		}
+		if next != nil && running < min(m.reconcileWorkers, 4) {
+			next.running, next.promoted = true, false
+			next.attempts++
+			m.agentOpMu.Unlock()
+			go m.runRecovery(next)
+			continue
+		}
+		m.agentOpMu.Unlock()
+		var timer <-chan time.Time
+		if !due.IsZero() && running < min(m.reconcileWorkers, 4) {
+			timer = time.After(time.Until(due))
+		}
+		select {
+		case <-m.recoveryWake:
+		case <-timer:
+		}
 	}
 }
 
-// retryStartupChatCheck makes one reattach attempt and reports whether the
-// session still needs another one. Every other outcome settles its readiness.
-func (m *Manager) retryStartupChatCheck(ctx context.Context, id domain.SessionID, final bool) bool {
-	rec, found, err := m.store.GetSession(ctx, id)
+func (m *Manager) runRecovery(check *recoveryCheck) {
+	started := time.Now()
+	rec := check.rec
+	var err error
+	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {
+		rec, err = m.recoverChatAttempt(check.ctx, rec)
+	} else {
+		ctx, cancel := context.WithTimeout(check.ctx, m.statusVerificationLimit)
+		err = m.checkSessionHealth(ctx, rec)
+		cancel()
+	}
+	m.agentOpMu.Lock()
+	check.rec = rec
+	check.running = false
+	retry := check.ctx.Err() == nil && check.attempts <= min(2, len(m.startupChatRetryDelays)) &&
+		domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat && retryableStartupChatCheck(err)
+	wait := started.Sub(check.queued)
+	attempt := check.attempts
+	if retry {
+		delay := m.startupChatRetryDelays[attempt-1]
+		var jitter [1]byte
+		_, _ = rand.Read(jitter[:])
+		check.due = time.Now().Add(delay - delay/10 + (delay/5)*time.Duration(jitter[0])/255)
+		check.queued = check.due
+		if check.first != nil {
+			check.first.Done()
+			check.first = nil
+		}
+	} else {
+		m.finishRecoveryLocked(check, err)
+	}
+	m.wakeRecovery()
+	m.agentOpMu.Unlock()
 	if err != nil {
-		if !final && ctx.Err() == nil {
-			return true
+		m.logger.Warn("session recovery failed", "sessionID", rec.ID, "attempt", attempt, "queued", wait, "elapsed", time.Since(started), "retrying", retry, "error", err)
+		if !retry {
+			captureBackgroundFault(check.ctx, err, "reconcile", "reconcile_live")
 		}
-		m.finishStatusRecovery(ctx, domain.SessionRecord{ID: id}, err)
-		return false
 	}
-	if !found || rec.IsTerminated || rec.HibernatedAt != nil ||
-		domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeChat || m.chat == nil ||
-		m.chat.HasLiveChatController(id) {
-		// Gone, asleep, or already reattached (for example by Resume).
-		m.finishStatusRecovery(ctx, rec, nil)
-		return false
+}
+
+func retryableStartupChatCheck(err error) bool {
+	return !errors.Is(err, persistenthost.ErrIncompatible) && !errors.Is(err, ports.ErrChatLaunchChanged) &&
+		(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ports.ErrChatRecoveryInconclusive))
+}
+
+func sameRecoveryOwner(a, b domain.SessionRecord) bool {
+	return a.CreatedAt.Equal(b.CreatedAt) && a.ProjectID == b.ProjectID && a.Kind == b.Kind &&
+		a.ControllerOwner() == b.ControllerOwner() && a.Metadata.WorkspacePath == b.Metadata.WorkspacePath &&
+		a.Metadata.Branch == b.Metadata.Branch && a.Metadata.Permissions == b.Metadata.Permissions &&
+		!b.IsTerminated && b.HibernatedAt == nil && b.MovedTo == nil && !b.IsTaskPreparation &&
+		b.ProvisionState.WithDefault() == domain.SessionProvisionReady
+}
+
+func (m *Manager) recoverChatAttempt(ctx context.Context, before domain.SessionRecord) (domain.SessionRecord, error) {
+	deadline, _ := ctx.Deadline()
+	// Preserve time to verify a claim even when its own attempt expires.
+	remaining := time.Until(deadline) - min(time.Second, m.statusVerificationLimit/10)
+	attempt, cancel := context.WithTimeout(ctx, min(remaining, 8*time.Second))
+	defer cancel()
+	if err := attempt.Err(); err != nil {
+		return before, err
 	}
-	if err := m.beginAgentOperation(ctx, id, agentOperationReconcile); err != nil {
-		// A user operation owns the session now; look again after it ends.
-		if errors.Is(err, errAgentOperationInProgress) && !final {
-			return true
-		}
-		m.finishStatusRecovery(ctx, rec, err)
-		return false
+	rec, err := m.getRecord(attempt, before.ID)
+	if err != nil {
+		return before, err
 	}
-	err = func() error {
-		defer m.endAgentOperation(id, agentOperationReconcile)
-		recoveryCtx, cancel := context.WithTimeout(ctx, m.statusVerificationLimit)
-		defer cancel()
-		return m.checkSessionHealth(recoveryCtx, rec)
-	}()
+	if !sameRecoveryOwner(before, rec) || rec.Activity.State == domain.ActivityExited && before.Activity.State != domain.ActivityExited {
+		return rec, ErrResumeInProgress
+	}
+	generation := m.newLaunchID()
+	err = m.checkHealthWithGeneration(attempt, rec, generation)
+	cancel()
+	if err != nil && !retryableStartupChatCheck(err) {
+		return rec, err
+	}
+	live, exact := m.chat.(liveChatGenerations)
+	if !exact || rec.NeedsImportResume() || rec.Metadata.ProviderConversationID == "" {
+		return rec, err
+	}
+	verify, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	current, readErr := m.getRecord(verify, rec.ID)
+	if readErr != nil {
+		return rec, errors.Join(err, readErr)
+	}
+	if current.Metadata.ControllerGeneration == generation {
+		rec.Metadata.ControllerGeneration = generation
+	}
+	if !sameRecoveryOwner(rec, current) {
+		return current, ErrResumeInProgress
+	}
+	if live.HasLiveChatGeneration(rec.ID, current.Metadata.ControllerGeneration) {
+		return current, nil
+	}
+	if m.chat.HasLiveChatController(rec.ID) {
+		return current, ErrResumeInProgress
+	}
+	if current.Activity.State == domain.ActivityExited && err == nil {
+		return current, nil
+	}
 	if err == nil {
-		m.finishStatusRecovery(ctx, rec, nil)
-		m.logger.Info("reconcile: chat reattached on retry", "sessionID", id)
-		return false
+		err = ports.ErrChatRecoveryInconclusive
 	}
-	retry := retryableStartupChatCheck(err) && !final && ctx.Err() == nil
-	if !retry {
-		m.finishStatusRecovery(ctx, rec, err)
-	}
-	m.logger.Warn("reconcile: chat reattach retry failed", "sessionID", id, "retrying", retry, "error", err)
-	return retry
+	return current, err
 }
 
 // legacyInterruptedClientSetup matches a synchronous client start that a build

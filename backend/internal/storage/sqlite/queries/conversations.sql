@@ -852,37 +852,49 @@ WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
   AND turn_id = sqlc.arg(turn_id)
   AND kind = 'plan';
 
--- Settle rows on finished turns and idle compactions with no restored outcome.
--- name: SettleStrandedConversationActivities :exec
+-- Capture only unresolved display rows, never commands or transcript payloads.
+-- AO actions have their own completion clock. Pending questions stay open.
+-- name: SelectStrandedActivities :many
+SELECT a.id, a.revision, a.sequence, a.branch_id, a.turn_id,
+       CAST(COALESCE(owner.state, '') AS TEXT) AS owner_state,
+       CAST(COALESCE(CASE WHEN a.turn_id IS NULL AND json_valid(a.detail_json)
+            THEN json_extract(a.detail_json, '$.parentProviderItemId') END, '') AS TEXT) AS parent_item
+FROM conversation_activities AS a INDEXED BY idx_conversation_activities_pending
+LEFT JOIN conversation_turns AS owner ON owner.id = a.turn_id AND owner.conversation_id = a.conversation_id
+WHERE a.conversation_id = sqlc.arg(conversation_id) AND a.status = 'running'
+  AND a.kind IN ('command','file_change','plan','reasoning','approval','usage','error','system','mcp_tool','auto_review','user_input')
+  AND a.sequence <= sqlc.arg(cutoff)
+  AND (owner.state IN ('completed','recovered','interrupted','failed','cancelled') OR
+       (a.turn_id IS NULL AND CASE WHEN json_valid(a.detail_json) THEN
+          (a.kind = 'system' AND sqlc.arg(allow_compaction) = 1 AND json_extract(a.detail_json, '$.event') = 'compaction')
+          OR (COALESCE(json_extract(a.detail_json, '$.parentProviderItemId'), '') <> '' AND EXISTS (
+              SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
+              WHERE run.conversation_id = a.conversation_id AND run.sequence <= sqlc.arg(cutoff)
+                AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
+                AND json_extract(run.detail_json, '$.parentProviderItemId') = json_extract(a.detail_json, '$.parentProviderItemId')
+          )) END))
+LIMIT sqlc.arg(batch_limit);
+
+-- Recheck the original row and evidence, including a child's launch, under the writer.
+-- name: SettleStrandedConversationActivity :exec
 UPDATE conversation_activities
-SET status = CASE WHEN turn_id IS NULL THEN 'failed'
-    ELSE CASE (SELECT settled.state FROM conversation_turns AS settled WHERE settled.id = conversation_activities.turn_id)
-        WHEN 'completed' THEN 'completed'
-        WHEN 'recovered' THEN 'recovered'
-        WHEN 'interrupted' THEN 'cancelled'
-        ELSE 'failed'
-    END END,
-    detail_json = CASE WHEN turn_id IS NULL
-        THEN json_set(detail_json, '$.error', 'No result reported')
-        ELSE detail_json END,
-    revision = revision + 1,
-    updated_at = sqlc.arg(updated_at)
-WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
-  AND status = 'running'
-  -- An AO action runs on the daemon's clock, not the turn's: one recorded after
-  -- its turn settled is still in flight, and its terminal update skips a row that
-  -- is no longer running, so settling it here would lose the real outcome.
-  AND kind <> 'ao_action'
-  AND (turn_id IN (
-      -- Every settled turn in the conversation, including turns an earlier
-      -- session handled before a handoff kept them in this timeline.
-      SELECT owner.id FROM conversation_turns AS owner
-      WHERE owner.conversation_id = sqlc.arg(conversation_id)
-        AND owner.state IN ('completed', 'recovered', 'interrupted', 'failed', 'cancelled')
-  ) OR (
-      turn_id IS NULL AND kind = 'system'
-      AND json_extract(detail_json, '$.event') = 'compaction'
-  ));
+SET status = sqlc.arg(status), revision = revision + 1, updated_at = sqlc.arg(updated_at),
+    detail_json = CASE WHEN turn_id IS NULL AND kind = 'system' AND json_valid(detail_json)
+        AND json_extract(detail_json, '$.event') = 'compaction'
+        THEN json_set(detail_json, '$.error', 'No result reported') ELSE detail_json END
+WHERE conversation_activities.id = sqlc.arg(id) AND conversation_activities.conversation_id = sqlc.arg(conversation_id)
+  AND conversation_activities.branch_id = sqlc.arg(branch_id) AND conversation_activities.sequence = sqlc.arg(sequence)
+  AND conversation_activities.revision = sqlc.arg(revision) AND conversation_activities.status = 'running'
+  AND conversation_activities.kind <> 'ao_action' AND conversation_activities.turn_id IS sqlc.narg(turn_id)
+  AND (EXISTS (SELECT 1 FROM conversation_turns AS owner WHERE owner.id = conversation_activities.turn_id
+       AND owner.conversation_id = sqlc.arg(conversation_id) AND owner.state = sqlc.arg(owner_state))
+    OR (turn_id IS NULL AND sqlc.arg(parent_item) = '' AND kind = 'system')
+    OR (turn_id IS NULL AND sqlc.arg(parent_item) <> '' AND EXISTS (
+        SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
+        WHERE run.conversation_id = sqlc.arg(conversation_id) AND run.sequence <= sqlc.arg(cutoff)
+          AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
+          AND json_extract(run.detail_json, '$.parentProviderItemId') = sqlc.arg(parent_item)
+    )));
 
 -- A background child's run (a SubagentRun row under its launch) carries no
 -- turn, and so can its steps, since the child runs on its own clock: none of
@@ -903,10 +915,9 @@ WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
   AND json_valid(detail_json)
   AND COALESCE(json_extract(detail_json, '$.parentProviderItemId'), '') <> ''
   AND EXISTS (
-      SELECT 1 FROM conversation_activities AS run
+      SELECT 1 FROM conversation_activities AS run INDEXED BY idx_conversation_activities_child_run
       WHERE run.conversation_id = conversation_activities.conversation_id
-        AND json_valid(run.detail_json)
-        AND json_extract(run.detail_json, '$.providerToolName') = 'SubagentRun'
+        AND CASE WHEN json_valid(run.detail_json) THEN json_extract(run.detail_json, '$.providerToolName') END = 'SubagentRun'
         AND json_extract(run.detail_json, '$.parentProviderItemId') =
             json_extract(conversation_activities.detail_json, '$.parentProviderItemId')
   );
@@ -1036,7 +1047,10 @@ WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     JOIN conversation_branches AS branch ON branch.id = path.branch_id
     WHERE branch.parent_branch_id IS NOT NULL
 )
-SELECT conversation_turns.provider_turn_id FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
+SELECT conversation_turns.id, conversation_turns.provider_turn_id, conversation_turns.branch_id,
+       conversation_turns.handled_by_session_id, conversation_turns.handled_by_review_id,
+       conversation_turns.requested_at, conversation_turns.rolled_back_at
+FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
 JOIN active_path AS path ON path.branch_id = conversation_turns.branch_id
 WHERE conversation_turns.conversation_id = sqlc.arg(conversation_id)
   AND conversation_turns.state IN ('queued', 'running')
@@ -1495,8 +1509,8 @@ LIMIT 1;
 
 -- Reconnect recovers every accepted interrupt intent, not just the queue head.
 -- name: ListPendingConversationInterruptTurns :many
-SELECT * FROM conversation_turns
-WHERE conversation_id = ? AND state = 'queued'
+SELECT * FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
+WHERE conversation_id = ? AND state IN ('queued', 'running') AND state = 'queued'
   AND promotion_started_at IS NULL AND rolled_back_at IS NULL
   AND interrupt_target_provider_turn_id <> ''
 ORDER BY requested_at, rowid;
@@ -1753,10 +1767,13 @@ WHERE conversation_id = sqlc.arg(conversation_id)
 UPDATE conversation_turns
 SET state = 'failed',
     error_message = 'queued delivery outcome is uncertain after controller reconnect',
-    completed_at = ?
-WHERE conversation_id = ?
-  AND state = 'queued'
-  AND promotion_started_at IS NOT NULL;
+    completed_at = sqlc.arg(completed_at)
+WHERE rowid IN (
+    SELECT reserved.rowid FROM conversation_turns AS reserved INDEXED BY idx_conversation_turns_active_state
+    WHERE reserved.conversation_id = sqlc.arg(conversation_id)
+      AND reserved.state IN ('queued', 'running') AND reserved.state = 'queued'
+      AND reserved.promotion_started_at IS NOT NULL
+);
 
 -- The provider has accepted the guidance. Link the durable source to the AO turn
 -- that absorbed it and take it out of the queue in the same transaction that
@@ -2617,6 +2634,13 @@ INSERT OR IGNORE INTO conversation_provider_events (
     COALESCE((SELECT active_branch_id FROM conversations WHERE id = sqlc.arg(conversation_id)), '')
 );
 
+-- name: HasCommittedPromptResult :one
+SELECT EXISTS (
+    SELECT 1 FROM conversation_provider_events
+    WHERE conversation_id = ? AND branch_id = ? AND method = 'turn.completed'
+      AND provider_event_id = ? AND provider_event_id <> ''
+) AS committed;
+
 -- name: SelectConversationProviderEvents :many
 WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     SELECT conversations.active_branch_id, CAST(NULL AS INTEGER)
@@ -2900,41 +2924,61 @@ WHERE conversation_id = ?
   AND client_message_id = ?
   AND state = 'reserved';
 
--- A completed turn proves usable authentication only for the current controller
--- and active provider branch, after the last rejection/account change.
+-- name: SelectProjectedAuthenticationEvent :one
+SELECT id FROM conversation_provider_events
+WHERE id = last_insert_rowid() AND conversation_id = ? AND method = 'turn.completed';
+
+-- name: SelectAuthenticationBarrier :one
+SELECT c.id, c.account_json, c.created_at, c.active_branch_id, b.provider_conversation_id,
+       CAST(COALESCE(c.current_session_id, '') AS TEXT) AS session_id,
+       CAST(COALESCE(c.current_review_id, '') AS TEXT) AS review_id,
+       CAST(COALESCE(r.controller_generation, s.controller_generation, '') AS TEXT) AS generation
+FROM conversations c
+JOIN conversation_branches b ON b.id = c.active_branch_id AND b.conversation_id = c.id
+LEFT JOIN sessions s ON s.id = c.current_session_id
+LEFT JOIN review r ON r.id = c.current_review_id
+WHERE c.id = ?;
+
+-- name: SelectAuthenticationCompletionIDs :many
+SELECT e.id FROM conversation_provider_events e INDEXED BY idx_conversation_provider_events_turn_completed
+WHERE e.branch_id = sqlc.arg(branch_id) AND e.method = 'turn.completed' AND e.id <= sqlc.arg(last_event_id)
+ORDER BY e.id DESC LIMIT sqlc.arg(page_limit);
+
+-- The projection supplies one exact archive ID; legacy readers supply one page of IDs.
 -- name: SelectVerifiedAuthenticationTurn :one
-WITH candidates(id) AS (
-    SELECT targeted.id FROM conversation_turns AS targeted
-    WHERE targeted.conversation_id = sqlc.arg(conversation_id)
-      AND targeted.provider_turn_id = sqlc.arg(provider_turn_id) AND targeted.provider_turn_id <> ''
-    UNION
-    SELECT legacy.id FROM conversation_turns AS legacy
-    WHERE legacy.conversation_id = sqlc.arg(conversation_id) AND sqlc.arg(provider_turn_id) = ''
-)
-SELECT t.* FROM candidates
-CROSS JOIN conversation_turns t ON t.id = candidates.id
-JOIN conversations c ON c.id = t.conversation_id
-WHERE t.conversation_id = sqlc.arg(conversation_id)
-  AND t.controller_generation = COALESCE(
+SELECT e.id AS event_id, t.id AS turn_id, t.provider_turn_id, t.completed_at
+FROM conversations c
+CROSS JOIN conversation_branches b ON b.id = c.active_branch_id AND b.conversation_id = c.id
+CROSS JOIN conversation_provider_events e INDEXED BY idx_conversation_provider_events_turn_completed
+    ON e.branch_id = b.id AND e.conversation_id = c.id AND e.method = 'turn.completed'
+    AND e.id >= sqlc.arg(first_event_id) AND e.id <= sqlc.arg(last_event_id)
+CROSS JOIN conversation_turns t INDEXED BY idx_conversation_turns_provider
+    ON t.conversation_id = c.id AND t.provider_turn_id <> ''
+    AND t.provider_turn_id = CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.providerTurnId') END
+WHERE c.id = sqlc.arg(conversation_id) AND c.active_branch_id = sqlc.arg(branch_id)
+  AND t.branch_id = c.active_branch_id AND t.handled_by_session_id = e.session_id
+  AND t.handled_by_review_id IS c.current_review_id
+  AND t.handled_by_session_id = COALESCE(c.current_session_id, (SELECT session_id FROM review WHERE id = c.current_review_id))
+  AND t.controller_generation <> '' AND t.controller_generation = COALESCE(
     (SELECT controller_generation FROM review WHERE id = c.current_review_id),
     (SELECT controller_generation FROM sessions WHERE id = c.current_session_id))
   AND (sqlc.arg(generation) = '' OR t.controller_generation = sqlc.arg(generation))
-  AND t.branch_id = c.active_branch_id
-  AND t.state = 'completed' AND t.rolled_back_at IS NULL
-  AND t.provider_turn_id <> ''
-  AND t.provider_turn_id IN (
-    SELECT json_extract(e.payload_json, '$.providerTurnId') FROM conversation_provider_events e
-    JOIN conversations current ON current.id = sqlc.arg(conversation_id)
-    JOIN conversation_branches b ON b.id = current.active_branch_id
-    WHERE e.conversation_id = current.id AND e.branch_id = current.active_branch_id
-      AND e.method = 'turn.completed'
+  AND (sqlc.arg(provider_turn_id) = '' OR t.provider_turn_id = sqlc.arg(provider_turn_id))
+  AND t.state = 'completed' AND t.rolled_back_at IS NULL AND t.promoted_to_turn_id IS NULL
+  AND t.error_message = '' AND t.failure_code = ''
+  AND t.started_at > sqlc.arg(after_at) AND t.completed_at > sqlc.arg(after_at)
+  -- Turn times are normalized at startup; the event archive is repaired later.
+  AND CASE WHEN e.received_at GLOB '* +0000 UTC' THEN e.received_at
+           ELSE ao_history_time(e.received_at) END >= t.started_at
+  AND CASE WHEN json_valid(e.payload_json) THEN
+      json_type(e.payload_json, '$.providerTurnId') = 'text'
       AND json_extract(e.payload_json, '$.turnState') = 'completed'
       AND json_extract(e.payload_json, '$.error') IS NULL
+      AND COALESCE(json_extract(e.payload_json, '$.imported'), 0) = 0
+      AND COALESCE(json_type(e.payload_json, '$.providerConversationId'), 'null') IN ('text', 'null')
       AND COALESCE(json_extract(e.payload_json, '$.providerConversationId'), '') IN ('', b.provider_conversation_id)
-  )
-  AND t.started_at > sqlc.arg(after_at)
-  AND t.completed_at > sqlc.arg(after_at)
-ORDER BY t.completed_at DESC LIMIT 1;
+  END
+ORDER BY e.id DESC LIMIT 1;
 
 -- Session conversations still waiting for the user to sign in again, with the
 -- harness each session runs, so a confirmed login can be matched to them.

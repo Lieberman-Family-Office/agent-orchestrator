@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/singleflight"
 
 	codexagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/codex"
 	kiroagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/kiro"
@@ -384,8 +385,9 @@ const (
 
 // RestoreResult is the command result for a restored session.
 type RestoreResult struct {
-	Session domain.SessionRecord
-	Mode    RestoreMode
+	Session       domain.SessionRecord
+	Mode          RestoreMode
+	LiveReconnect bool // An adopted controller must not receive a new greeting.
 }
 
 // Store is the persistence surface needed by the internal session Manager.
@@ -589,8 +591,14 @@ type Manager struct {
 	statusRecoveries            map[domain.SessionID]statusRecovery
 	statusVerificationLimit     time.Duration
 	startupChatRetryDelays      []time.Duration
+	manualRecoveries            singleflight.Group
 	agentOpMu                   sync.Mutex
 	agentOperations             map[domain.SessionID]agentOperationKind
+	// agentOpMu protects the recovery queue and its matching operation fences.
+	recoveries         map[domain.SessionID]*recoveryCheck
+	recoveryWake       chan struct{}
+	recoveryOrder      uint64
+	recoveryScheduling bool
 	// launchStartWait bounds the wait to see a new supervised launch alive.
 	launchStartWait time.Duration
 	// nativeRestoreProofWait bounds a native restore's identity proof.
@@ -1402,6 +1410,8 @@ func New(d Deps) *Manager {
 		backgroundContext:              d.BackgroundContext,
 		startupBackgroundReconcileDone: make(chan struct{}),
 		agentOperations:                make(map[domain.SessionID]agentOperationKind),
+		recoveries:                     make(map[domain.SessionID]*recoveryCheck),
+		recoveryWake:                   make(chan struct{}, 1),
 		launchStartWait:                3 * time.Second,
 		nativeRestoreProofWait:         60 * time.Second,
 		inputLeases:                    make(map[domain.SessionID]int),
@@ -5004,9 +5014,17 @@ func (m *Manager) WakeHibernatedChat(ctx context.Context, id domain.SessionID) e
 // identity and never changes the durable terminated flag as an intermediate
 // step.
 func (m *Manager) ResumeAgentWithMode(ctx context.Context, id domain.SessionID) (RestoreResult, error) {
+	if check := m.promoteRecovery(id); check != nil {
+		return check.wait(ctx)
+	}
 	mover, ok := m.chat.(ChatUsageLimitMover)
 	open := ok && mover.HasChatView(id)
-	result, err := m.resumeAgentWithMode(ctx, id, false, nil)
+	result, err := m.manualResume(ctx, id)
+	if errors.Is(err, ErrResumeInProgress) {
+		if check := m.promoteRecovery(id); check != nil {
+			return check.wait(ctx)
+		}
+	}
 	if err == nil {
 		m.moveTerminalOrchestratorToChat(ctx, result.Session)
 	}
@@ -5035,10 +5053,10 @@ type ChatUsageLimitMover interface {
 // resumeAgentWithMode preserves strict native-history intent for automatic
 // retries, including update stops that have no stale-binary failure marker.
 func (m *Manager) resumeAgentWithMode(ctx context.Context, id domain.SessionID, requireNativeHistory bool, releaseHarness func(), expectedMoves ...domain.SessionVersionMove) (RestoreResult, error) {
-	return m.resumeAgentGuarded(ctx, id, requireNativeHistory, nil, releaseHarness, expectedMoves...)
+	return m.resumeAgentGuarded(ctx, id, requireNativeHistory, nil, releaseHarness, nil, expectedMoves...)
 }
 
-func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, requireNativeHistory bool, selection *interruptedSelection, releaseHarness func(), expectedMoves ...domain.SessionVersionMove) (result RestoreResult, err error) {
+func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, requireNativeHistory bool, selection *interruptedSelection, releaseHarness func(), adoption *domain.SessionRecord, expectedMoves ...domain.SessionVersionMove) (result RestoreResult, err error) {
 	defer func() { m.logRelaunchFailure("resume agent", id, err) }()
 	defer func() {
 		if releaseHarness != nil {
@@ -5065,6 +5083,11 @@ func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, r
 	}
 	if !ok {
 		return RestoreResult{}, errors.Errorf("resume agent %s: %w", id, ErrNotFound)
+	}
+	// A shared retry can only adopt the selected chat. Never let a stale
+	// request fall through to a relaunch, wake or interrupted spawn.
+	if adoption != nil && (!canAdoptChat(rec) || !sameRecoveryOwner(*adoption, rec) || m.SessionStatusReadiness(rec) != "unavailable") {
+		return RestoreResult{}, ErrResumeInProgress
 	}
 	if selection != nil {
 		if err := m.checkInterruptedSelection(ctx, rec, selection); err != nil {
@@ -5126,7 +5149,21 @@ func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, r
 		}
 		return result, err
 	}
-	if rec.HibernatedAt == nil && m.SessionStatusReadiness(rec) == "unavailable" {
+	if adoption != nil || rec.HibernatedAt == nil && m.SessionStatusReadiness(rec) == "unavailable" {
+		if canAdoptChat(rec) {
+			// Shared manual admission already has a daemon-owned deadline.
+			parent := m.backgroundContext
+			if adoption != nil {
+				parent = ctx
+			}
+			m.agentOpMu.Lock()
+			check := m.queueRecoveryLocked(parent, rec, nil)
+			check.promoted = true
+			check.releaseHarness = releaseHarness
+			releaseHarness, resumeHandedOff = nil, true
+			m.agentOpMu.Unlock()
+			return check.wait(ctx)
+		}
 		m.beginStatusRecovery(id)
 		recoveryCtx, cancel := context.WithTimeout(ctx, m.statusVerificationLimit)
 		defer cancel()
@@ -6252,8 +6289,8 @@ func (m *Manager) ReconcileBackground(ctx context.Context) (resultErr error) {
 }
 
 func (m *Manager) reconcileLivePass(ctx context.Context, recs []domain.SessionRecord) {
-	candidates := make([]domain.SessionRecord, 0, len(recs))
-	ids := make([]domain.SessionID, 0, len(recs))
+	var first sync.WaitGroup
+	m.agentOpMu.Lock()
 	for _, rec := range recs {
 		// A spawn accepted after the listener opened can still be between
 		// inserting its seed row and creating its workspace.
@@ -6263,118 +6300,23 @@ func (m *Manager) reconcileLivePass(ctx context.Context, recs []domain.SessionRe
 		if rec.IsTerminated || rec.IsTaskPreparation || rec.HibernatedAt != nil || rec.ProvisionState.WithDefault() != domain.SessionProvisionReady {
 			continue
 		}
-		candidates = append(candidates, rec)
-		ids = append(ids, rec.ID)
-	}
-	if len(candidates) == 0 {
-		return
-	}
-	// Reserve every candidate before starting the bounded worker pool. Otherwise
-	// sessions queued behind slow probes remain open to input and the periodic
-	// reaper until a worker dequeues them.
-	acquired, err := m.beginAgentOperations(ctx, ids, agentOperationReconcile)
-	if err != nil {
-		for _, rec := range candidates {
-			m.finishStatusRecovery(ctx, rec, err)
-		}
-		m.logger.Warn("reconcile: could not fence live sessions", "error", err)
-		return
-	}
-	acquiredSet := make(map[domain.SessionID]struct{}, len(acquired))
-	for _, id := range acquired {
-		acquiredSet[id] = struct{}{}
-	}
-	live := make([]domain.SessionRecord, 0, len(acquired))
-	for _, rec := range candidates {
-		if _, ok := acquiredSet[rec.ID]; !ok {
-			m.finishStatusRecovery(ctx, rec, ErrResumeInProgress)
-			m.logger.Warn("reconcile: session remains input-gated pending unambiguous recovery", "sessionID", rec.ID)
+		if m.agentOperationActiveLocked(rec.ID) {
+			if m.recoveries[rec.ID] == nil {
+				m.recordRecoveryResult(rec, ErrResumeInProgress)
+			}
 			continue
 		}
-		live = append(live, rec)
+		first.Add(1)
+		m.queueRecoveryLocked(ctx, rec, &first)
 	}
-	if len(live) == 0 {
-		return
-	}
-	workers := m.reconcileWorkers
-	if workers > len(live) {
-		workers = len(live)
-	}
-	var pendingMu sync.Mutex
-	pending := make(map[domain.SessionID]int, len(live))
-	for i, rec := range live {
-		pending[rec.ID] = i
-	}
-	next := 0
-	take := func() (domain.SessionRecord, bool) {
-		pendingMu.Lock()
-		defer pendingMu.Unlock()
-		i, ok := m.openStartupCheck(pending)
-		for ; !ok && next < len(live); next++ {
-			i, ok = pending[live[next].ID]
-		}
-		if !ok {
-			return domain.SessionRecord{}, false
-		}
-		delete(pending, live[i].ID)
-		return live[i], true
-	}
-	var wg sync.WaitGroup
-	var retryMu sync.Mutex
-	var retryChats []domain.SessionID
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for rec, ok := take(); ok; rec, ok = take() {
-				m.beginStatusRecovery(rec.ID)
-				err := func() error {
-					defer m.endAgentOperation(rec.ID, agentOperationReconcile)
-					recoveryCtx, cancel := context.WithTimeout(ctx, m.statusVerificationLimit)
-					defer cancel()
-					return m.checkSessionHealth(recoveryCtx, rec)
-				}()
-				retry := err != nil && domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat &&
-					retryableStartupChatCheck(err) && len(m.startupChatRetryDelays) > 0
-				if !retry {
-					// A scheduled reattach keeps the session checking; its last attempt settles it.
-					m.finishStatusRecovery(ctx, rec, err)
-				}
-				if err != nil {
-					m.logger.Error("reconcile: live pass failed, skipping", "sessionID", rec.ID, "retrying", retry, "error", err)
-					if !retry {
-						captureBackgroundFault(ctx, err, "reconcile", "reconcile_live")
-					}
-				}
-				if retry {
-					retryMu.Lock()
-					retryChats = append(retryChats, rec.ID)
-					retryMu.Unlock()
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	if len(retryChats) > 0 && ctx.Err() == nil {
-		go m.retryStartupChatChecks(ctx, retryChats)
-	}
+	m.agentOpMu.Unlock()
+	// The first pass still waits for all initial observations. Each retry can
+	// run as soon as it is due, even while a different probe is blocked.
+	first.Wait()
 }
 
 type openChats interface {
 	OpenChats() []domain.SessionID
-}
-
-func (m *Manager) openStartupCheck(pending map[domain.SessionID]int) (int, bool) {
-	chats, ok := m.chat.(openChats)
-	if !ok {
-		return 0, false
-	}
-	for _, id := range chats.OpenChats() {
-		if i, ok := pending[id]; ok {
-			return i, true
-		}
-	}
-	return 0, false
 }
 
 // RestoreAll relaunches every terminated session that was saved by the last

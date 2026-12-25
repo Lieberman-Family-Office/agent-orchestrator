@@ -119,6 +119,9 @@ func (m *Manager) releaseSessionInput(id domain.SessionID) {
 		if drained := m.inputDrained[id]; drained != nil {
 			close(drained)
 			delete(m.inputDrained, id)
+			if m.recoveries[id] != nil {
+				m.wakeRecovery()
+			}
 		}
 		return
 	}
@@ -177,6 +180,13 @@ func (m *Manager) admitAgentOperation(ctx context.Context, id domain.SessionID, 
 		if err := ctx.Err(); err != nil {
 			m.agentOpMu.Unlock()
 			return err
+		}
+		if check := m.recoveries[id]; check != nil && !check.running {
+			switch kind {
+			case agentOperationExit, agentOperationKill, agentOperationRetire, agentOperationProviderSwitch:
+				m.finishRecoveryLocked(check, ErrResumeInProgress)
+				m.wakeRecovery()
+			}
 		}
 		if m.agentOperationActiveLocked(id) {
 			current := m.agentOperations[id]
@@ -260,50 +270,6 @@ func (m *Manager) agentWaitLogger() *slog.Logger {
 		return slog.Default()
 	}
 	return m.logger
-}
-
-// beginAgentOperations reserves every currently-unowned session before waiting
-// for any admitted input to drain. Startup reconciliation uses this batch form
-// so candidates queued behind its worker limit are fenced just as early as the
-// candidates already being probed.
-func (m *Manager) beginAgentOperations(ctx context.Context, ids []domain.SessionID, kind agentOperationKind) ([]domain.SessionID, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	type reservation struct {
-		id      domain.SessionID
-		drained <-chan struct{}
-	}
-	reservations := make([]reservation, 0, len(ids))
-	m.agentOpMu.Lock()
-	for _, id := range ids {
-		id = domain.SessionID(strings.TrimSpace(string(id)))
-		if id == "" || m.agentOperationActiveLocked(id) {
-			continue
-		}
-		m.agentOperations[id] = kind
-		reservations = append(reservations, reservation{id: id, drained: m.inputDrained[id]})
-	}
-	m.agentOpMu.Unlock()
-
-	for _, reservation := range reservations {
-		if reservation.drained == nil {
-			continue
-		}
-		select {
-		case <-reservation.drained:
-		case <-ctx.Done():
-			for _, reserved := range reservations {
-				m.endAgentOperation(reserved.id, kind)
-			}
-			return nil, ctx.Err()
-		}
-	}
-	acquired := make([]domain.SessionID, 0, len(reservations))
-	for _, reservation := range reservations {
-		acquired = append(acquired, reservation.id)
-	}
-	return acquired, nil
 }
 
 func (m *Manager) endAgentOperation(id domain.SessionID, kind agentOperationKind) {

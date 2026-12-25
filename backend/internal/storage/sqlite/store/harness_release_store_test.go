@@ -7,7 +7,41 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
+
+func TestReconnectClaimRejectsStaleWorkAndMissingReceipts(t *testing.T) {
+	ctx := t.Context()
+	s, id, conversation := conversationFixture(t)
+	rec, _, err := s.GetSession(ctx, id)
+	mustNoError(t, err)
+	head, err := s.ConversationForSession(ctx, id)
+	mustNoError(t, err)
+	branch, err := s.ConversationBranch(ctx, conversation, head.ActiveBranchID)
+	mustNoError(t, err)
+	claim := ports.LiveChatClaim{Owner: domain.SessionConversationOwner(id), SessionID: id,
+		Expected: rec.ControllerOwner(), Branch: branch, Generation: "next", PendingResult: "missing"}
+	if err := s.ClaimLiveChat(ctx, claim, testNow); err == nil {
+		t.Fatal("uncommitted result was eligible for acknowledgement")
+	}
+	claim.PendingResult = ""
+	mustNoError(t, s.AdoptProviderTurn(ctx, conversation, id, "gen-1", "running", "provider-1", testNow))
+	if err := s.ClaimLiveChat(ctx, claim, testNow); err == nil {
+		t.Fatal("claim ignored a turn that started after the read")
+	}
+	claim.Running, err = s.LiveConversationTurns(ctx, conversation)
+	mustNoError(t, err)
+	mustNoError(t, s.ClaimLiveChat(ctx, claim, testNow))
+	claim.Generation = "stale"
+	if err := s.ClaimLiveChat(ctx, claim, testNow); err == nil {
+		t.Fatal("stale recovery reclaimed a newer generation")
+	}
+	got, _, err := s.GetSession(ctx, id)
+	mustNoError(t, err)
+	if got.Metadata.ControllerGeneration != "next" {
+		t.Fatalf("unexpected controller generation %q", got.Metadata.ControllerGeneration)
+	}
+}
 
 func TestLaunchesRecordTheManagedReleaseTheyRun(t *testing.T) {
 	ctx := context.Background()

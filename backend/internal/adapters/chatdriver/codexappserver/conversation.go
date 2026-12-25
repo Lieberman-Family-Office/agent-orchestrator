@@ -160,6 +160,7 @@ type conversation struct {
 	endedFrom int64
 
 	started      atomic.Bool
+	detached     chan struct{}
 	pumpDone     chan struct{}
 	eventsMu     sync.RWMutex
 	eventsClosed bool
@@ -197,6 +198,9 @@ func newConversation(proc *process, log *slog.Logger, providerScopeID string) *c
 		pending:         make(map[string]*parkedRequest),
 		pumpDone:        make(chan struct{}),
 		providerScopeID: providerScopeID,
+	}
+	if proc.reconnected {
+		c.detached = make(chan struct{})
 	}
 	c.backgroundOutput.MaxDeltas = codexMaxOutputDeltas
 	c.conn = newConnAt(proc.stdin, proc.stdout, log, c.handleServerRequest, proc.nextRequestID)
@@ -519,6 +523,15 @@ func (c *conversation) deliver(ev ports.ChatEvent, droppable bool) {
 		return
 	}
 
+	// The raw host forgets replay once it writes the frames. Backpressure the
+	// ordered RPC relay until the projector catches up or AO detaches.
+	if c.detached != nil {
+		select {
+		case c.events <- ev:
+		case <-c.detached:
+		}
+		return
+	}
 	select {
 	case c.events <- ev:
 	case <-time.After(5 * time.Second):
@@ -1471,6 +1484,9 @@ func (c *conversation) failPendingApprovals() {
 // Close releases the controller without touching provider-side history.
 func (c *conversation) Close() error {
 	c.closeOnce.Do(func() {
+		if c.detached != nil {
+			close(c.detached)
+		}
 		if c.conn != nil && !c.started.Load() {
 			c.conn.discardNotifications()
 		}
@@ -1488,6 +1504,9 @@ func (c *conversation) Close() error {
 // daemon-wide shutdown; explicit session/controller replacement calls this.
 func (c *conversation) Terminate() error {
 	c.closeOnce.Do(func() {
+		if c.detached != nil {
+			close(c.detached)
+		}
 		if c.conn != nil && !c.started.Load() {
 			c.conn.discardNotifications()
 		}

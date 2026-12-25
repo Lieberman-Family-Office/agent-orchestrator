@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/codexappserver/codexproto"
@@ -287,6 +288,50 @@ func TestStartCompletesHandshakeAndOpensThread(t *testing.T) {
 	if params.ApprovalPolicy != "never" || params.Sandbox != "danger-full-access" {
 		t.Errorf("default posture = %q/%q, want never/danger-full-access", params.ApprovalPolicy, params.Sandbox)
 	}
+}
+
+func TestReconnectRetainsCompletionUntilConsumerDrains(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, _, opened := reconnectedTestDriver(t)
+		c := opened.(*conversation)
+		for range eventBuffer {
+			c.emit(ports.ChatEvent{Kind: ports.ChatEventActivityStarted})
+		}
+		done := make(chan struct{})
+		go func() {
+			c.emit(ports.ChatEvent{Kind: ports.ChatEventTurnCompleted, ProviderTurnID: "live"})
+			close(done)
+		}()
+		synctest.Wait()
+		time.Sleep(8 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("replay dropped the completion before the projector could read it")
+		default:
+		}
+		for range eventBuffer {
+			<-c.Events()
+		}
+		<-done
+		if got := <-c.Events(); got.Kind != ports.ChatEventTurnCompleted || got.ProviderTurnID != "live" {
+			t.Fatalf("replay completion: %+v", got)
+		}
+		// Failed adoption can detach before there is a consumer at all.
+		for range eventBuffer {
+			c.emit(ports.ChatEvent{Kind: ports.ChatEventActivityStarted})
+		}
+		detached := make(chan struct{})
+		go func() {
+			c.emit(ports.ChatEvent{Kind: ports.ChatEventTurnCompleted, ProviderTurnID: "detaching"})
+			close(detached)
+		}()
+		synctest.Wait()
+		if err := opened.Close(); err != nil {
+			t.Fatal(err)
+		}
+		<-detached
+	})
 }
 
 func TestReconnectAdoptsInitializedHostWithoutNativeResume(t *testing.T) {

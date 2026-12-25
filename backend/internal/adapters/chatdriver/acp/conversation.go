@@ -722,22 +722,34 @@ func (c *conversation) ProviderRetained() bool {
 // replacement process recovered with session/load or session/resume.
 func (c *conversation) ReconnectedLive() bool { return c.proc.reconnected }
 
-// ActivateLiveReconnect installs the durable turn correlation before releasing
-// replayed ACP updates to the SDK. This prevents a replacement daemon from
-// attributing output to an empty turn or starting a second root prompt.
-func (c *conversation) ActivateLiveReconnect(ctx context.Context, providerTurnID string) error {
+// ValidateLiveReconnect checks prompt ownership without releasing the journal or acknowledging a result.
+func (c *conversation) ValidateLiveReconnect(providerTurnID string) (string, error) {
 	if !c.proc.reconnected || c.liveState == nil || c.proc.gate == nil {
-		return nil
+		return "", nil
 	}
 	durableBusy := strings.TrimSpace(providerTurnID) != ""
 	switch {
 	case c.liveState.ActivePrompt && !durableBusy:
-		return errors.Errorf("%w: ACP host has an active prompt but no durable running turn",
-			ports.ErrChatRecoveryInconclusive)
+		return "", errors.Errorf("%w: ACP host has an active prompt but no durable running turn", ports.ErrChatRecoveryInconclusive)
 	case durableBusy && !c.liveState.ActivePrompt && c.liveState.PendingResultEventID == "":
-		return errors.Errorf("%w: durable turn %q is running but the ACP host is idle",
-			ports.ErrChatRecoveryInconclusive, providerTurnID)
-	case c.liveState.PendingResultEventID != "" && !durableBusy:
+		return "", errors.Errorf("%w: durable turn %q is running but the ACP host is idle", ports.ErrChatRecoveryInconclusive, providerTurnID)
+	case !durableBusy:
+		return c.liveState.PendingResultEventID, nil
+	}
+	return "", nil
+}
+
+// ActivateLiveReconnect installs durable turn correlation before releasing replayed ACP updates to the SDK.
+func (c *conversation) ActivateLiveReconnect(ctx context.Context, providerTurnID string) error {
+	if !c.proc.reconnected || c.liveState == nil || c.proc.gate == nil {
+		return nil
+	}
+	pending, err := c.ValidateLiveReconnect(providerTurnID)
+	if err != nil {
+		return err
+	}
+	durableBusy := strings.TrimSpace(providerTurnID) != ""
+	if pending != "" {
 		// The old controller committed the terminal event but died before its ACK.
 		// The replay is already queued on this socket, so acknowledge it and ignore
 		// that one private completion after opening the reader gate.

@@ -83,6 +83,10 @@ type Store interface {
 	ConversationMessageByClientID(ctx context.Context, conversationID, clientMessageID string) (domain.ConversationMessage, bool, error)
 	ConversationMessages(ctx context.Context, conversationID string) ([]domain.ConversationMessage, error)
 	ConversationTurns(ctx context.Context, conversationID string) ([]domain.ConversationTurn, error)
+	LiveConversationTurns(ctx context.Context, conversationID string) ([]domain.ConversationTurn, error)
+	RepairLiveActivities(ctx context.Context, owner domain.ConversationOwner, conv domain.ConversationRecord, generation string, idle bool, now time.Time) (func(context.Context) error, error)
+	ClaimLiveChat(ctx context.Context, claim ports.LiveChatClaim, now time.Time) error
+	HasCommittedPromptResult(ctx context.Context, conversationID, branchID, eventID string) (bool, error)
 	ConversationReplayActivities(ctx context.Context, conversationID string, turnIDs, providerItemIDs []string) ([]domain.ConversationActivity, error)
 	ConversationActivities(ctx context.Context, conversationID string) ([]domain.ConversationActivity, error)
 	AppendRetryUserMessage(ctx context.Context, conversationID string, session domain.SessionID, generation string, msg domain.ConversationMessage, turnID, retryOfTurnID string, now time.Time) (bool, error)
@@ -301,6 +305,7 @@ type Controller struct {
 	onChatDelta      func(domain.ChatDeltaEvent)
 	onUrgentWrite    func()
 	pendingLiveDelta *domain.ChatDeltaEvent
+	reconnectAt      time.Time
 	bgCtx            context.Context
 	bgCancel         context.CancelFunc
 	bgClosed         bool
@@ -698,11 +703,8 @@ func (c *Controller) owner() domain.ConversationOwner {
 	return domain.SessionConversationOwner(c.sessionID)
 }
 
-// restoreLiveTurnOwnership rebuilds the volatile busy gate from durable facts
-// before a replacement daemon publishes a reconnected controller. The provider
-// kept running while AO was detached, so forgetting this turn would let a new
-// Send start a second root turn on the same native conversation.
-func (c *Controller) restoreLiveTurnOwnership(turns []domain.ConversationTurn) string {
+// liveProviderTurnID preserves the first row on requested-time ties, as in the ordered snapshot.
+func liveProviderTurnID(turns []domain.ConversationTurn) string {
 	var latest *domain.ConversationTurn
 	for i := range turns {
 		turn := &turns[i]
@@ -716,9 +718,6 @@ func (c *Controller) restoreLiveTurnOwnership(turns []domain.ConversationTurn) s
 	if latest == nil {
 		return ""
 	}
-	c.pendingTurnID = latest.ProviderTurnID
-	c.ackedTurnID = latest.ProviderTurnID
-	c.state = ports.ChatControllerBusy
 	return latest.ProviderTurnID
 }
 
@@ -4716,9 +4715,21 @@ func (c *Controller) projectUnit(
 		projected, primaryTurn, err = project()
 	}
 	if err == nil && projected {
+		if !c.reconnectAt.IsZero() && event.ProviderTurnID != "" {
+			c.log.Info("first committed turn event after reconnect", "session", c.sessionID, "elapsed", time.Since(c.reconnectAt))
+			c.reconnectAt = time.Time{}
+		}
 		c.emitPendingLiveDelta()
 	} else {
 		c.pendingLiveDelta = nil
+	}
+	if err == nil && !projected && persistent && event.Kind == ports.ChatEventTurnCompleted && event.ProviderEventID != "" {
+		// A rejected stale generation and an already committed replay both report projected=false.
+		var committed bool
+		committed, err = c.store.HasCommittedPromptResult(ctx, c.conversation.ID, c.conversation.ActiveBranchID, event.ProviderEventID)
+		if err == nil && !committed {
+			err = ports.ErrChatRecoveryInconclusive
+		}
 	}
 	for _, committed := range unit {
 		if err == nil && persistent && committed.ProviderEventID != "" {
@@ -4872,6 +4883,9 @@ func (c *Controller) archive(ctx context.Context, event ports.ChatEvent, project
 		if event.Kind == ports.ChatEventRateLimits {
 			record["rateLimits"] = nil
 		}
+	}
+	if event.Kind == ports.ChatEventTurnCompleted && ctx.Value(nativeHistoryImportKey{}) == true {
+		record["imported"] = true
 	}
 	record["diff"] = event.Diff
 	dropEmptyArchiveFields(record)

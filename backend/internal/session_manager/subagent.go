@@ -460,26 +460,16 @@ func (m *Manager) resumeSubagent(ctx context.Context, operation string, rec doma
 		generation)
 }
 
-// stopIncompatibleSubagent stops the host of a V2 orchestrator's subagent
-// launched before it lost the edit limit, which can never be adopted, and
-// leaves the subagent stopped and resumable.
-func (m *Manager) stopIncompatibleSubagent(ctx context.Context, rec domain.SessionRecord) error {
-	if err := persistenthost.Shutdown(ctx, m.dataDir, string(rec.ID)); err != nil {
-		return errors.Errorf("stop subagent %s launched with an old configuration: %w", rec.ID, err)
-	}
-	return m.recordAgentExited(ctx, rec)
-}
-
-func (m *Manager) checkSubagentHealth(ctx context.Context, rec domain.SessionRecord) error {
+func (m *Manager) checkSubagentHealth(ctx context.Context, rec domain.SessionRecord, generation string) error {
 	if m.chat == nil {
 		return errors.WithStack(ports.ErrChatUnsupported)
 	}
 	if m.chat.HasLiveChatController(rec.ID) {
 		return nil
 	}
-	_, err := m.resumeSubagent(ctx, "check session", rec, false, true, "")
-	if errors.Is(err, persistenthost.ErrIncompatible) {
-		return m.stopIncompatibleSubagent(ctx, rec)
+	_, err := m.resumeSubagent(ctx, "check session", rec, false, true, generation)
+	if errors.Is(err, persistenthost.ErrIncompatible) || errors.Is(err, ports.ErrChatLaunchChanged) {
+		return err
 	}
 	if errors.Is(err, ports.ErrChatHostNotRunning) || errors.Is(err, ErrSubagentInvalid) || errors.Is(err, ErrIncompleteHandle) {
 		return m.recordAgentExited(ctx, rec)

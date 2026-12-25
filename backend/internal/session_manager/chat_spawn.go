@@ -781,7 +781,7 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 	if !reconnectOnly {
 		routeTracker.update(ctx, rec.Harness, env)
 	}
-	_, err = m.chat.StartChat(ctx, ChatStart{
+	started, err := m.chat.StartChat(ctx, ChatStart{
 		ReconnectOnly:           reconnectOnly,
 		SessionID:               rec.ID,
 		ProjectID:               rec.ProjectID,
@@ -904,6 +904,10 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 				// Rebuilds continue the adopted import; its replay boundary is fixed.
 				rec.Metadata.ImportSource = metadata.ImportSource
 			}
+			if commitErr != nil && started.LiveReconnect {
+				// A spawn rollback would terminate the retained host after Chat detached it.
+				return ChatControllerCommit{}, errors.Errorf("%w: verify live chat owner: %w", ports.ErrChatRecoveryInconclusive, commitErr)
+			}
 			completionErr = commitErr
 			return ChatControllerCommit{
 				Conversation: committedConversation,
@@ -942,7 +946,7 @@ func (m *Manager) resumeChatControllerWithWorkspace(
 	}
 	// Native continuity: the provider still holds the conversation, so the agent
 	// resumes with its own history rather than a replayed prompt.
-	return RestoreResult{Session: restored, Mode: RestoreModeNative}, nil
+	return RestoreResult{Session: restored, Mode: RestoreModeNative, LiveReconnect: started.LiveReconnect}, nil
 }
 
 func (m *Manager) requireChatLogin(ctx context.Context, id domain.SessionID, err error) {

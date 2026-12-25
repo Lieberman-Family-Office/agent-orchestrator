@@ -91,6 +91,23 @@ func TestArchiveRowsOfEitherShapeReconcileAuthenticationAlike(t *testing.T) {
 			name:   "no turn state",
 			fields: map[string]any{"providerTurnId": "provider-turn"},
 		},
+		{
+			name:   "imported history",
+			fields: map[string]any{"providerTurnId": "provider-turn", "turnState": "completed", "imported": true},
+		},
+		{
+			name:   "unconfirmed outcome",
+			fields: map[string]any{"providerTurnId": "provider-turn", "turnState": "recovered"},
+		},
+		{
+			name:   "malformed native thread id",
+			fields: map[string]any{"providerTurnId": "provider-turn", "turnState": "completed", "providerConversationId": []string{"root"}},
+		},
+		{
+			name:      "legacy null native thread and error",
+			fields:    map[string]any{"providerTurnId": "provider-turn", "turnState": "completed", "providerConversationId": nil, "error": nil},
+			recovered: true,
+		},
 	}
 
 	for _, tc := range cases {

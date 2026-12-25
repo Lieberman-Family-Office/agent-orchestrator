@@ -186,9 +186,11 @@ func TestStartupQuarantinesUnconfirmedTargetWithoutBlockingOtherSessions(t *test
 	if !m.SessionMutationInProgress("session-1") {
 		t.Fatal("quarantined target is open to the reaper")
 	}
-	acquired, err := m.beginAgentOperations(ctx, []domain.SessionID{"session-1", "healthy"}, agentOperationReconcile)
-	if err != nil || len(acquired) != 1 || acquired[0] != healthy.ID {
-		t.Fatalf("background restore admission = %v, %v; want only healthy", acquired, err)
+	if err := m.beginAgentOperation(ctx, "session-1", agentOperationReconcile); !errors.Is(err, errAgentOperationInProgress) {
+		t.Fatalf("quarantined target admitted to background recovery: %v", err)
+	}
+	if err := m.beginAgentOperation(ctx, healthy.ID, agentOperationReconcile); err != nil {
+		t.Fatalf("background recovery refused healthy session: %v", err)
 	}
 	m.endAgentOperation(healthy.ID, agentOperationReconcile)
 	if release, ok := m.AcquireSessionInput(healthy.ID); !ok {

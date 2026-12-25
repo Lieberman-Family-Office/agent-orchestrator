@@ -74,6 +74,19 @@ var (
 func buildDaemon(t *testing.T) string {
 	t.Helper()
 	buildOnce.Do(func() {
+		if os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("AO_E2E_PACKAGED_MAC") == "1" {
+			matches, err := filepath.Glob("../../frontend/out/Agent Orchestrator-darwin-*/Agent Orchestrator.app/Contents/Resources/daemon/ao")
+			if err != nil {
+				buildErr = err
+				return
+			}
+			if len(matches) != 1 {
+				buildErr = fmt.Errorf("expected one packaged daemon, got %d", len(matches))
+				return
+			}
+			aoBinary, buildErr = filepath.Abs(matches[0])
+			return
+		}
 		dir, err := os.MkdirTemp("", "ao-e2e-bin-")
 		if err != nil {
 			buildErr = err

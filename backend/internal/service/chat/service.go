@@ -162,6 +162,7 @@ type Service struct {
 	promptSuggestionSlots chan struct{}
 	historyQueue          controllerGate
 	historyReader         controllerGate
+	reconnectReader       controllerGate
 	// promptSuggestions holds each session's last promptSuggestionMemo.
 	promptSuggestions sync.Map
 
@@ -472,6 +473,7 @@ func New(opts Options) *Service {
 		promptSuggestionSlots:  make(chan struct{}, 2),
 		historyQueue:           make(controllerGate, 8),
 		historyReader:          make(controllerGate, 1),
+		reconnectReader:        make(controllerGate, 1),
 	}
 	svc.sides = newSideManager(svc, newMemorySideStore(), opts.AppRunID)
 	return svc
@@ -505,26 +507,48 @@ func providerHostID(cfg StartConfig) domain.SessionID {
 // StartConfig opens a controller for a session.
 type StartConfig = ports.ChatControllerStart
 
-// liveControllerClaimer claims a generation for a Chat that reconnected to its
-// still-running provider and, in the same write, keeps the harness release and
-// stale-release mark the replaced generation recorded for that process.
-type liveControllerClaimer interface {
-	ClaimLiveChatControllerGeneration(ctx context.Context, session domain.SessionID, generation string) error
-}
-
 type reviewerConversationStore interface {
 	ConversationForReview(context.Context, string) (domain.ConversationRecord, error)
 	GetReviewByID(context.Context, string) (domain.Review, bool, error)
 }
 
-// claimChatController claims generation for the session. A live reconnect
-// keeps the old provider process, so it carries what that process runs in the
-// same write as the claim.
-func (s *Service) claimChatController(ctx context.Context, id domain.SessionID, generation string, liveReconnect bool) error {
-	if claimer, ok := s.store.(liveControllerClaimer); ok && liveReconnect {
-		return claimer.ClaimLiveChatControllerGeneration(ctx, id, generation)
+func (s *Service) adoptLiveChat(ctx context.Context, conv ports.ChatConversation, claim ports.LiveChatClaim) (string, error) {
+	admitted := time.Now()
+	phase := "turn ownership"
+	var read time.Duration
+	defer func() {
+		s.log.Info("chat reconnect", "session", claim.SessionID, "phase", phase, "ownership_read", read, "elapsed", time.Since(admitted), "running", len(claim.Running))
+	}()
+	id := claim.Branch.ConversationID
+	turns, err := s.store.LiveConversationTurns(ctx, id)
+	if err != nil {
+		return "", errors.Errorf("read live turns: %w", err)
 	}
-	return s.store.ClaimChatControllerGeneration(ctx, id, generation)
+	claim.Running = turns
+	rows, err := s.nativeReplayRows(ctx, claim.Branch, ConversationRows{Turns: turns})
+	if err != nil {
+		return "", err
+	}
+	read = time.Since(admitted)
+	phase = "host correlation"
+	providerTurnID := liveProviderTurnID(rows.Turns)
+	if validator, ok := conv.(ports.ChatLiveReconnectValidator); ok {
+		claim.PendingResult, err = validator.ValidateLiveReconnect(providerTurnID)
+		if err != nil {
+			return "", err
+		}
+	}
+	for _, turn := range rows.Turns {
+		if turn.ProviderTurnID == "" && turn.HandledBySessionID == claim.SessionID && turn.HandledByReviewID == reviewOwnerID(claim.Owner) {
+			claim.UnboundTurnIDs = append(claim.UnboundTurnIDs, turn.ID)
+		}
+	}
+	phase = "claim"
+	if err := s.store.ClaimLiveChat(ctx, claim, s.now()); err != nil {
+		return "", err
+	}
+	phase = "claimed"
+	return providerTurnID, nil
 }
 
 // ControllerCommit is the conversation state committed by ControllerReady.
@@ -1213,6 +1237,9 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 			modeChanged = true
 		}
 		if modeChanged {
+			if cfg.ReconnectOnly {
+				return nil, ports.ErrChatLaunchChanged
+			}
 			// A provider still running from before was launched in the old mode,
 			// and some agents (Cursor, Grok) refuse to be adopted in another one.
 			// Stop it so this resume launches a fresh one in the new mode.
@@ -1229,12 +1256,6 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 			}
 			if err != nil {
 				return nil, errors.Errorf("record orchestrator permissions: %w", err)
-			}
-			if cfg.ReconnectOnly {
-				// The provider it would reconnect to is gone; the next start launches
-				// one. Close what the stopped provider left open first.
-				s.settleOrphanedWork(ctx, cfg.SessionID, conversation.ID, resumingActiveBranch)
-				return nil, errors.Errorf("%w: %w", ports.ErrChatHostNotRunning, ports.ErrChatLaunchChanged)
 			}
 		}
 	}
@@ -1281,6 +1302,41 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	}
 	providerSystemPrompt := withHandoffNote(cfg.SystemPrompt, handoffNote)
 
+	expected := sessionRecord.ControllerOwner()
+	if cfg.ExpectedControllerOwner != (domain.SessionControllerOwner{}) && !restoredProviderOwner {
+		expected = cfg.ExpectedControllerOwner
+	}
+	if owner.Kind == domain.ConversationOwnerReview && cfg.ProviderConversationID != "" {
+		if rs, ok := s.store.(reviewerConversationStore); ok {
+			review, found, readErr := rs.GetReviewByID(ctx, owner.ID)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if !found || review.SessionID != cfg.SessionID {
+				return nil, ports.ErrChatRecoveryInconclusive
+			}
+			expected = domain.SessionControllerOwner{ProviderConversationID: review.ProviderConversationID, ControllerGeneration: review.ControllerGeneration}
+		}
+	}
+	// Codex starts consuming one-shot replay inside Resume. Other providers
+	// can wait for database admission after the handshake, with replay gated.
+	var admitted bool
+	admit := func() error {
+		start := time.Now()
+		if err := s.reconnectReader.lock(ctx); err != nil {
+			return errors.Errorf("wait for reconnect admission: %w", err)
+		}
+		admitted = true
+		s.log.Debug("chat reconnect admission", "session", cfg.SessionID, "wait", time.Since(start))
+		return ctx.Err()
+	}
+	release := func() {
+		if admitted {
+			s.reconnectReader.unlock()
+			admitted = false
+		}
+	}
+	defer release()
 	var conv ports.ChatConversation
 	hostID := providerHostID(cfg)
 	freshIfMissing := cfg.FreshIfProviderConversationMissing
@@ -1290,6 +1346,12 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		// the source's turns come before it.
 		unanswered := s.branchUnanswered(ctx, cfg.SessionID, conversation.ID, activeBranch)
 		freshIfMissing = freshIfMissing || unanswered
+		if cfg.Harness == domain.HarnessCodex {
+			if err := admit(); err != nil {
+				return nil, err
+			}
+		}
+		hostStart := time.Now()
 		conv, err = resume(ctx, ports.ChatResumeConfig{
 			AllowResumeWithoutReplay: cfg.HistoryMode == ports.ChatHistoryImport && cfg.ProviderHandoff == nil && cfg.ProviderSwitch == nil && !cfg.ForkFirstStart && !freshIfMissing && conversation.LatestSequence > 0,
 			SessionID:                hostID,
@@ -1313,6 +1375,9 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 			PromptSuggestions:        nativeSuggestions,
 			RequireHistory:           cfg.HistoryMode == ports.ChatHistoryRequired,
 		})
+		if cfg.ReconnectOnly || conversationReconnectedLive(conv) {
+			s.log.Debug("chat host attachment", "session", cfg.SessionID, "elapsed", time.Since(hostStart), "failed", err != nil)
+		}
 	} else {
 		conv, err = driver.Start(ctx, ports.ChatStartConfig{
 			ProviderIDsScoped:     providerBoundaryID != "" || activeBranch.ProviderIDsScoped,
@@ -1336,9 +1401,9 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	if err != nil {
 		return nil, err
 	}
-	liveReconnect := false
-	if reconnected, ok := conv.(ports.ChatLiveReconnector); ok {
-		liveReconnect = reconnected.ReconnectedLive()
+	liveReconnect := conversationReconnectedLive(conv)
+	if !liveReconnect {
+		release()
 	}
 	freshReplacement := false
 	if cfg.ProviderConversationID != "" &&
@@ -1408,20 +1473,6 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 			return nil, err
 		}
 	}
-	var liveTurns []domain.ConversationTurn
-	if liveReconnect {
-		// Reattachment needs turn ownership, not message or activity payloads.
-		liveTurns, err = s.store.ConversationTurns(ctx, conversation.ID)
-		if err == nil {
-			var rows ConversationRows
-			rows, err = s.nativeReplayRows(ctx, activeBranch, ConversationRows{Turns: liveTurns})
-			liveTurns = rows.Turns
-		}
-		if err != nil {
-			_ = cleanupUnpublishedConversation(conv, false)
-			return nil, errors.Errorf("%w: load live turns before reconnect: %w", ports.ErrChatRecoveryInconclusive, err)
-		}
-	}
 	if owner.Kind == domain.ConversationOwnerReview && !liveReconnect {
 		if reviewStore, ok := s.store.(reviewerConversationStore); ok {
 			review, found, readErr := reviewStore.GetReviewByID(ctx, owner.ID)
@@ -1440,9 +1491,11 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 
 	// Reconcile legacy demands before replacing the owning generation, while
 	// durable successful turns can still prove recovery for that epoch.
-	if _, err := s.store.ReconcileConversationAuthentication(ctx, conversation.ID, "", "", s.now()); err != nil {
-		_ = cleanupUnpublishedConversation(conv, false)
-		return nil, errors.Errorf("reconcile conversation authentication: %w", err)
+	if !liveReconnect {
+		if _, err := s.store.ReconcileConversationAuthentication(ctx, conversation.ID, "", "", s.now()); err != nil {
+			_ = cleanupUnpublishedConversation(conv, false)
+			return nil, errors.Errorf("reconcile conversation authentication: %w", err)
+		}
 	}
 
 	// Claim the durable fence before the controller starts consuming events. A
@@ -1453,7 +1506,26 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	if generation == "" {
 		generation = s.newID()
 	}
-	if providerBoundaryID == "" {
+	var liveTurnID string
+	if liveReconnect {
+		if providerBoundaryID != "" {
+			_ = cleanupUnpublishedConversation(conv, false)
+			return nil, errors.Errorf("%w: live provider cannot change branches", ports.ErrChatRecoveryInconclusive)
+		}
+		if !admitted {
+			if err := admit(); err != nil {
+				return nil, errors.Join(ports.ErrChatRecoveryInconclusive, err, cleanupUnpublishedConversation(conv, false))
+			}
+		}
+		liveTurnID, err = s.adoptLiveChat(ctx, conv, ports.LiveChatClaim{
+			Owner: owner, SessionID: cfg.SessionID, Expected: expected, Branch: activeBranch,
+			Account: conversation.Account, ProviderID: conv.ProviderConversationID(), Generation: generation,
+		})
+		release()
+		if err != nil {
+			return nil, errors.Join(errors.Errorf("%w: adopt live chat: %w", ports.ErrChatRecoveryInconclusive, err), cleanupUnpublishedConversation(conv, false))
+		}
+	} else if providerBoundaryID == "" {
 		if owner.Kind == domain.ConversationOwnerReview {
 			claimed, claimErr := s.store.ClaimReviewChatController(ctx, owner.ID, conv.ProviderConversationID(), generation, s.now())
 			if claimErr != nil || !claimed {
@@ -1463,22 +1535,9 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 				}
 				return nil, errors.New("reviewer chat controller ownership changed")
 			}
-		} else if err := s.claimChatController(ctx, cfg.SessionID, generation, liveReconnect); err != nil {
+		} else if err := s.store.ClaimChatControllerGeneration(ctx, cfg.SessionID, generation); err != nil {
 			_ = cleanupUnpublishedConversation(conv, cfg.ProviderConversationID == "")
 			return nil, errors.Errorf("claim chat controller: %w", err)
-		}
-	}
-	if liveReconnect {
-		// A provider may have accepted a prompt before its ID could be bound.
-		// Its replayed events will be adopted separately; leave bound live work
-		// and queued intake intact while closing the unbound visible spinner.
-		for _, turn := range liveTurns {
-			if turn.State != domain.TurnStateRunning || turn.ProviderTurnID != "" || turn.RolledBackAt != nil {
-				continue
-			}
-			if err := s.store.SettleUnboundRunningTurn(ctx, conversation.ID, cfg.SessionID, turn.ID, s.now()); err != nil {
-				s.log.Error("chat start: settle unbound running turn", "session", cfg.SessionID, "turn", turn.ID, "error", err)
-			}
 		}
 	}
 	providerBoundary := (*domain.ConversationBranch)(nil)
@@ -1515,8 +1574,19 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		// reports them as failed, so they must not stay open.
 		s.failOrphanedRequests(ctx, cfg.SessionID, conversation.ID, s.now())
 	}
-	// A live reconnect restores neither settled-turn notices nor open compactions.
-	s.settleStrandedActivities(ctx, cfg.SessionID, conversation.ID)
+	var finishRepair func(context.Context) error
+	if liveReconnect {
+		// Only rows proven stale before replay may be finished in the background.
+		repairCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		var repairErr error
+		finishRepair, repairErr = s.store.RepairLiveActivities(repairCtx, owner, conversation, generation, liveTurnID == "", s.now())
+		cancel()
+		if repairErr != nil {
+			s.log.Warn("chat activity repair incomplete", "session", cfg.SessionID, "deferred", finishRepair != nil, "error", repairErr)
+		}
+	} else {
+		s.settleStrandedActivities(ctx, cfg.SessionID, conversation.ID)
+	}
 	// A fresh generation per launch, so events from the controller this one
 	// replaced can be told apart from the current one's.
 	controller := newController(
@@ -1545,18 +1615,11 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	}
 	controller.queuedDeliveryCheck = &s.queuedDeliveryCheck
 	var commitProviderHistory func(context.Context) error
-	if liveReconnect {
-		if err := s.store.FailReservedQueuedBatch(ctx, conversation.ID, s.now()); err != nil {
-			_ = cleanupUnpublishedConversation(conv, false)
-			return nil, errors.Errorf("settle uncertain queued batch: %w", err)
-		}
-		providerTurnID := controller.restoreLiveTurnOwnership(liveTurns)
-		if activator, ok := conv.(ports.ChatLiveReconnectActivator); ok {
-			if err := activator.ActivateLiveReconnect(ctx, providerTurnID); err != nil {
-				_ = cleanupUnpublishedConversation(conv, false)
-				return nil, err
-			}
-		}
+	if liveTurnID != "" {
+		controller.reconnectAt = time.Now()
+		controller.pendingTurnID = liveTurnID
+		controller.ackedTurnID = liveTurnID
+		controller.state = ports.ChatControllerBusy
 	}
 	if cfg.ProviderConversationID != "" && cfg.HistoryMode != ports.ChatHistoryDeferred && !liveReconnect {
 		// The provider's native thread is the continuity authority across TUI and
@@ -1721,7 +1784,18 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	commit, err := notifyControllerReady(
 		cfg, controller, providerBoundary, commitProviderHistory,
 	)
-	if err != nil {
+	if liveReconnect {
+		if err == nil {
+			err = ctx.Err()
+		}
+		if activator, ok := conv.(ports.ChatLiveReconnectActivator); ok && err == nil {
+			err = activator.ActivateLiveReconnect(ctx, liveTurnID)
+		}
+		if err != nil {
+			controller.bgCancel()
+			return nil, errors.Join(errors.Errorf("%w: activate retained controller: %w", ports.ErrChatRecoveryInconclusive, err), cleanupUnpublishedConversation(conv, false))
+		}
+	} else if err != nil {
 		_ = cleanupUnpublishedConversation(conv, cfg.ProviderConversationID == "")
 		return nil, err
 	}
@@ -1789,13 +1863,27 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	cfg.ProviderHandoff = nil
 	cfg.ProviderSwitch = nil
 	cfg.ProviderScopeID = ""
+	cfg.ControllerGeneration = ""
 	cfg.HistoryMode = ports.ChatHistoryImport
 	// The starting Fast mode and auto-compaction are saved with the
 	// conversation now; a restart must not put them back over a later change.
 	cfg.FastMode, cfg.AutoCompactWindow = false, ""
 	s.startConfigs[owner] = cloneStartConfig(cfg)
+	if finishRepair != nil {
+		controller.bgWG.Add(1)
+	}
 	controller.start()
 	s.mu.Unlock()
+	if finishRepair != nil {
+		go func() {
+			defer controller.bgWG.Done()
+			ctx, cancel := context.WithTimeout(controller.bgCtx, 5*time.Second)
+			defer cancel()
+			if err := finishRepair(ctx); err != nil && ctx.Err() == nil {
+				s.log.Warn("deferred chat activity repair stopped", "session", cfg.SessionID, "error", err)
+			}
+		}()
+	}
 	if owner.Kind == domain.ConversationOwnerSession {
 		// A live reconnect can bring back tasks that kept running.
 		s.publishBackgroundTasksChanged(cfg.SessionID)

@@ -152,11 +152,16 @@ func TestOnlyTheUsersResumeGreets(t *testing.T) {
 	if _, err := svc.ResumeAgentQuietly(t.Context(), "qa-1"); err != nil {
 		t.Fatal(err)
 	}
+	c.restoreResult.LiveReconnect = true
+	if _, err := svc.ResumeAgent(t.Context(), "qa-1"); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case note := <-c.notes:
-		t.Fatalf("a quiet resume greeted: %v", note)
+		t.Fatalf("a quiet resume or retained provider adoption greeted: %v", note)
 	case <-time.After(50 * time.Millisecond):
 	}
+	c.restoreResult.LiveReconnect = false
 	if _, err := svc.ResumeAgent(t.Context(), "qa-1"); err != nil {
 		t.Fatal(err)
 	}
