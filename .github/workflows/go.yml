@@ -215,6 +215,31 @@ jobs:
             -benchmem -benchtime=5x ./internal/storage/sqlite/store ./internal/service/chat ./internal/httpd/controllers \
             | python3 ../.github/scripts/check-session-benchmarks.py
 
+  reconnect-load:
+    if: inputs.windows || contains(inputs.storage_packages, './internal/service/chat')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-go-cached
+        with:
+          name: reconnect-load
+      - name: Reattach 25 live providers at both history sizes
+        working-directory: backend
+        shell: bash
+        env:
+          AO_RECONNECT_LOAD: '1'
+        run: |
+          go test -v -count=1 -timeout=16m -run '^TestLiveReconnectLoad$' ./internal/service/chat \
+            | tee "$RUNNER_TEMP/reconnect.log" | python3 ../.github/scripts/check-session-benchmarks.py --reconnect 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reconnect-load
+          path: ${{ runner.temp }}/reconnect.log
+          if-no-files-found: error
+          retention-days: 7
+
   # The suite above only ever runs on Linux, so the packages whose behaviour is
   # genuinely platform-specific have never been exercised on Windows: worktree
   # teardown renames and unlinks directories, and Windows is the platform where

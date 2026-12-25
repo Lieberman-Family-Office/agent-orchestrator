@@ -53,6 +53,8 @@ func TestACPReplayProviderHelper(t *testing.T) {
 	if os.Getenv("AO_TEST_CHAT_ACP_REPLAY") != "1" {
 		return
 	}
+	loadID := os.Getenv("AO_TEST_CHAT_ACP_LOAD_ID")
+	provider := "replay-provider" + loadID
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
 		var request struct {
@@ -66,8 +68,12 @@ func TestACPReplayProviderHelper(t *testing.T) {
 		case "initialize":
 			_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}},"authMethods":[]}}`+"\n", request.ID)
 		case "session/new":
-			_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"replay-provider"}}`+"\n", request.ID)
+			_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"sessionId":%q}}`+"\n", request.ID, provider)
 		case "session/prompt":
+			if loadID != "" {
+				replayReconnectPrompt(scanner.Bytes(), loadID, provider, request.ID)
+				continue
+			}
 			_, _ = fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-provider","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"~"}}}}`)
 			deadline := time.Now().Add(time.Minute)
 			for {
@@ -289,7 +295,12 @@ func awaitACPReplay(ctx context.Context, t *testing.T, stage string, ready func(
 
 func readACPReplayHost(t *testing.T, dataDir string) persistenthost.Descriptor {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(dataDir, "chat-hosts", string(testSession), "host.json"))
+	return readReplayDescriptor(t, dataDir, testSession)
+}
+
+func readReplayDescriptor(t *testing.T, dataDir string, id domain.SessionID) persistenthost.Descriptor {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dataDir, "chat-hosts", string(id), "host.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
