@@ -516,6 +516,42 @@ func TestRecoveryManualResumesJoinBeforeInputDrains(t *testing.T) {
 	})
 }
 
+func TestRecoveryManualAdmissionOutlivesFirstCallerButNotBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _, _ := newLifecycleManager()
+		rec := startupChatRecord()
+		st.sessions[rec.ID] = rec
+		m.recordRecoveryResult(rec, context.DeadlineExceeded)
+		launcher := &healthCheckLauncher{}
+		m.chat = launcher
+		release, ok := m.AcquireSessionInput(rec.ID)
+		if !ok {
+			t.Fatal("initial input refused")
+		}
+		defer release()
+		resume := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() { _, err := m.ResumeAgentWithMode(ctx, rec.ID); done <- err }()
+			synctest.Wait()
+			return done
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		first := resume(ctx)
+		time.Sleep(20 * time.Second)
+		second := resume(t.Context())
+		cancel()
+		synctest.Wait()
+		if !errors.Is(<-first, context.Canceled) || !m.SessionMutationInProgress(rec.ID) || len(second) != 0 {
+			t.Fatal("canceling the first waiter canceled the shared admission")
+		}
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		if len(second) == 0 || !errors.Is(<-second, context.DeadlineExceeded) || m.SessionMutationInProgress(rec.ID) || len(launcher.checks) != 0 {
+			t.Fatal("input drain exceeded the shared verification budget or started a provider")
+		}
+	})
+}
+
 func TestRecoveryMissingHostResumeReportsAgentExited(t *testing.T) {
 	m, st, _, ws := newLifecycleManager()
 	rec := startupChatRecord()

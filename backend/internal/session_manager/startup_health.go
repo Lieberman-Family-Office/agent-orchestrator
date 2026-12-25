@@ -145,6 +145,55 @@ type recoveryCheck struct {
 	err               error
 }
 
+func canAdoptChat(rec domain.SessionRecord) bool {
+	return rec.Mode == domain.SessionModeChat && rec.HibernatedAt == nil && rec.Metadata.ProviderConversationID != "" &&
+		!rec.NeedsImportResume() && rec.Activity.State != domain.ActivityExited && !rec.IsTerminated &&
+		rec.ProvisionState.WithDefault() == domain.SessionProvisionReady
+}
+
+// Share admission before the first caller drains input. A canceled waiter
+// leaves the daemon-owned check and its original deadline intact.
+func (m *Manager) manualResume(ctx context.Context, id domain.SessionID) (RestoreResult, error) {
+	m.statusRecoveryMu.RLock()
+	status, found := m.statusRecoveries[id]
+	failed := status.failed != nil || !found && m.statusRecoveryFailed
+	m.statusRecoveryMu.RUnlock()
+	if !failed {
+		return m.resumeAgentWithMode(ctx, id, false, nil)
+	}
+	rec, err := m.getRecord(ctx, id)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	if !canAdoptChat(rec) {
+		return m.resumeAgentWithMode(ctx, id, false, nil)
+	}
+	if check := m.promoteRecovery(id); check != nil {
+		return check.wait(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return RestoreResult{}, err
+	}
+	done := m.manualRecoveries.DoChan(string(id), func() (any, error) {
+		recovery, cancel := context.WithTimeout(m.backgroundContext, m.statusVerificationLimit)
+		defer cancel()
+		return m.resumeAgentGuarded(recovery, id, false, nil, nil, &rec)
+	})
+	select {
+	case <-ctx.Done():
+		return RestoreResult{}, ctx.Err()
+	case r := <-done:
+		if r.Err != nil {
+			return RestoreResult{}, r.Err
+		}
+		result, ok := r.Val.(RestoreResult)
+		if !ok {
+			return RestoreResult{}, ports.ErrChatRecoveryInconclusive
+		}
+		return result, nil
+	}
+}
+
 func (m *Manager) promoteRecovery(id domain.SessionID) *recoveryCheck {
 	m.agentOpMu.Lock()
 	defer m.agentOpMu.Unlock()
@@ -155,7 +204,10 @@ func (m *Manager) promoteRecovery(id domain.SessionID) *recoveryCheck {
 	if !check.running {
 		check.promoted = true
 		check.due = time.Time{}
-		check.queued = time.Now()
+		// A retry can be promoted before its due time. Keep any age already earned.
+		if now := time.Now(); check.queued.After(now) {
+			check.queued = now
+		}
 		m.wakeRecovery()
 	}
 	return check
@@ -170,7 +222,7 @@ func (check *recoveryCheck) wait(ctx context.Context) (RestoreResult, error) {
 			return RestoreResult{}, check.err
 		}
 		if check.rec.Activity.State == domain.ActivityExited {
-			return RestoreResult{}, ports.ErrChatHostNotRunning
+			return RestoreResult{}, ErrAgentExited
 		}
 		return RestoreResult{Session: check.rec, Mode: RestoreModeNative, LiveReconnect: true}, nil
 	}
@@ -364,9 +416,7 @@ func (m *Manager) recoverChatAttempt(ctx context.Context, before domain.SessionR
 	if err != nil && !retryableStartupChatCheck(err) {
 		return rec, err
 	}
-	live, exact := m.chat.(interface {
-		HasLiveChatGeneration(domain.SessionID, string) bool
-	})
+	live, exact := m.chat.(liveChatGenerations)
 	if !exact || rec.NeedsImportResume() || rec.Metadata.ProviderConversationID == "" {
 		return rec, err
 	}

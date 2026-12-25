@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/singleflight"
 
 	codexagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/codex"
 	kiroagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/kiro"
@@ -590,6 +591,7 @@ type Manager struct {
 	statusRecoveries            map[domain.SessionID]statusRecovery
 	statusVerificationLimit     time.Duration
 	startupChatRetryDelays      []time.Duration
+	manualRecoveries            singleflight.Group
 	agentOpMu                   sync.Mutex
 	agentOperations             map[domain.SessionID]agentOperationKind
 	// agentOpMu protects the recovery queue and its matching operation fences.
@@ -5017,7 +5019,7 @@ func (m *Manager) ResumeAgentWithMode(ctx context.Context, id domain.SessionID) 
 	}
 	mover, ok := m.chat.(ChatUsageLimitMover)
 	open := ok && mover.HasChatView(id)
-	result, err := m.resumeAgentWithMode(ctx, id, false, nil)
+	result, err := m.manualResume(ctx, id)
 	if errors.Is(err, ErrResumeInProgress) {
 		if check := m.promoteRecovery(id); check != nil {
 			return check.wait(ctx)
@@ -5051,10 +5053,10 @@ type ChatUsageLimitMover interface {
 // resumeAgentWithMode preserves strict native-history intent for automatic
 // retries, including update stops that have no stale-binary failure marker.
 func (m *Manager) resumeAgentWithMode(ctx context.Context, id domain.SessionID, requireNativeHistory bool, releaseHarness func(), expectedMoves ...domain.SessionVersionMove) (RestoreResult, error) {
-	return m.resumeAgentGuarded(ctx, id, requireNativeHistory, nil, releaseHarness, expectedMoves...)
+	return m.resumeAgentGuarded(ctx, id, requireNativeHistory, nil, releaseHarness, nil, expectedMoves...)
 }
 
-func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, requireNativeHistory bool, selection *interruptedSelection, releaseHarness func(), expectedMoves ...domain.SessionVersionMove) (result RestoreResult, err error) {
+func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, requireNativeHistory bool, selection *interruptedSelection, releaseHarness func(), adoption *domain.SessionRecord, expectedMoves ...domain.SessionVersionMove) (result RestoreResult, err error) {
 	defer func() { m.logRelaunchFailure("resume agent", id, err) }()
 	defer func() {
 		if releaseHarness != nil {
@@ -5081,6 +5083,11 @@ func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, r
 	}
 	if !ok {
 		return RestoreResult{}, errors.Errorf("resume agent %s: %w", id, ErrNotFound)
+	}
+	// A shared retry can only adopt the selected chat. Never let a stale
+	// request fall through to a relaunch, wake or interrupted spawn.
+	if adoption != nil && (!canAdoptChat(rec) || !sameRecoveryOwner(*adoption, rec) || m.SessionStatusReadiness(rec) != "unavailable") {
+		return RestoreResult{}, ErrResumeInProgress
 	}
 	if selection != nil {
 		if err := m.checkInterruptedSelection(ctx, rec, selection); err != nil {
@@ -5142,12 +5149,15 @@ func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, r
 		}
 		return result, err
 	}
-	if rec.HibernatedAt == nil && m.SessionStatusReadiness(rec) == "unavailable" {
-		if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat && rec.Metadata.ProviderConversationID != "" && !rec.NeedsImportResume() && rec.Activity.State != domain.ActivityExited {
-			// Transfer the already-drained fence and harness lease. A canceled
-			// HTTP request must not abort a second caller's adoption.
+	if adoption != nil || rec.HibernatedAt == nil && m.SessionStatusReadiness(rec) == "unavailable" {
+		if canAdoptChat(rec) {
+			// Shared manual admission already has a daemon-owned deadline.
+			parent := m.backgroundContext
+			if adoption != nil {
+				parent = ctx
+			}
 			m.agentOpMu.Lock()
-			check := m.queueRecoveryLocked(m.backgroundContext, rec, nil)
+			check := m.queueRecoveryLocked(parent, rec, nil)
 			check.promoted = true
 			check.releaseHarness = releaseHarness
 			releaseHarness, resumeHandedOff = nil, true

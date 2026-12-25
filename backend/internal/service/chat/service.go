@@ -1863,6 +1863,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	cfg.ProviderHandoff = nil
 	cfg.ProviderSwitch = nil
 	cfg.ProviderScopeID = ""
+	cfg.ControllerGeneration = ""
 	cfg.HistoryMode = ports.ChatHistoryImport
 	// The starting Fast mode and auto-compaction are saved with the
 	// conversation now; a restart must not put them back over a later change.

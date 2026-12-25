@@ -16,6 +16,10 @@ type statusRecovery struct {
 	failed  *domain.SessionRecord
 }
 
+type liveChatGenerations interface {
+	HasLiveChatGeneration(domain.SessionID, string) bool
+}
+
 // StatusRecoveryRevision fences API snapshots read concurrently with recovery.
 func (m *Manager) StatusRecoveryRevision() uint64 {
 	m.statusRecoveryMu.RLock()
@@ -30,30 +34,42 @@ func (m *Manager) SessionStatusReadiness(rec domain.SessionRecord) string {
 		return "ready"
 	}
 	m.statusRecoveryMu.RLock()
-	defer m.statusRecoveryMu.RUnlock()
 	result, found := m.statusRecoveries[rec.ID]
-	if found {
-		// A deadline cancels the recovery context, but the dependency must return
-		// before another attempt can safely own this session. Keep the UI checking
-		// until the operation gate has actually been released.
-		if result.pending {
+	if !found {
+		defer m.statusRecoveryMu.RUnlock()
+		select {
+		case <-m.startupBackgroundReconcileDone:
+			if m.statusRecoveryFailed {
+				return "unavailable"
+			}
+			return "ready"
+		default:
 			return "checking"
 		}
-		if result.failed != nil && !rec.IsTerminated && rec.Activity.State != domain.ActivityExited &&
-			rec.ControllerOwner() == result.failed.ControllerOwner() && rec.Activity == result.failed.Activity {
-			return "unavailable"
-		}
+	}
+	m.statusRecoveryMu.RUnlock()
+	// A deadline cancels the recovery context, but the dependency must return
+	// before another attempt can safely own this session. Keep the UI checking
+	// until the operation gate has actually been released.
+	if result.pending {
+		return "checking"
+	}
+	if result.failed == nil || rec.IsTerminated || rec.Activity.State == domain.ActivityExited {
 		return "ready"
 	}
-	select {
-	case <-m.startupBackgroundReconcileDone:
-		if m.statusRecoveryFailed {
-			return "unavailable"
+	// A claim can commit before a failed verification read. Neither a new
+	// generation nor activity alone proves that Chat published a controller.
+	if live, ok := m.chat.(liveChatGenerations); ok && rec.Mode == domain.SessionModeChat &&
+		result.failed.Mode == domain.SessionModeChat && rec.HibernatedAt == nil && rec.Metadata.ProviderConversationID != "" {
+		if rec.Metadata.ControllerGeneration != "" && live.HasLiveChatGeneration(rec.ID, rec.Metadata.ControllerGeneration) {
+			return "ready"
 		}
-		return "ready"
-	default:
+		return "unavailable"
 	}
-	return "checking"
+	if rec.ControllerOwner() == result.failed.ControllerOwner() && rec.Activity == result.failed.Activity {
+		return "unavailable"
+	}
+	return "ready"
 }
 
 // statusRecoveryPending reports a check of the session's agent still under

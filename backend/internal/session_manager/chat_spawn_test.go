@@ -573,6 +573,7 @@ func TestReconcileLive_StandaloneChatFailureRemainsRecoverable(t *testing.T) {
 		Metadata: domain.SessionMetadata{
 			WorkspacePath:          "/ws/standalone-1",
 			ProviderConversationID: "thread-existing",
+			ControllerGeneration:   "before-restart",
 		},
 	}
 	st.sessions[rec.ID] = rec
@@ -606,6 +607,7 @@ func TestReconcileLive_ChatCompatibilityFailureLeavesNativeResumeRecoverable(t *
 		Metadata: domain.SessionMetadata{
 			Branch: "ao/mer-1/root", WorkspacePath: "/ws/mer-1",
 			ProviderConversationID: "01a03c61-23a9-7111-95e9-2bacb04eb064",
+			ControllerGeneration:   "before-restart",
 		},
 	}
 	st.sessions[rec.ID] = rec
