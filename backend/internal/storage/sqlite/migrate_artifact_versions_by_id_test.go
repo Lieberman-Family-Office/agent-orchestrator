@@ -318,7 +318,7 @@ func TestOpenMakesNoCopyWithoutArtifactVersions(t *testing.T) {
 // migration of the same update.
 func TestOpenMovesVersionsOlderThanArtifactRows(t *testing.T) {
 	dataDir := t.TempDir()
-	db := openMigratedDatabaseCopyAt(t, dataDir, 200, pragmas)
+	db := openMigratedDatabaseCopyAt(t, dataDir, 204, pragmas) // upstream's 200 is 204 here
 	mustExec(t, db, `INSERT INTO projects (id, path, registered_at) VALUES ('web', '/tmp/web', CURRENT_TIMESTAMP)`)
 	mustExec(t, db, `INSERT INTO sessions (id, project_id, kind, num, created_at, updated_at, activity_last_at)
 		VALUES ('web-1', 'web', 'worker', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`)

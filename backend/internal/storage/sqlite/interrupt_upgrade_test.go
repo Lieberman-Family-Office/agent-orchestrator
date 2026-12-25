@@ -99,7 +99,7 @@ func TestOfficialAndFreshDatabasesOpenTwice(t *testing.T) {
 				t.Fatalf("harness defaults=%q error=%v", defaults, err)
 			}
 			var columns int
-			if err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name='revision')+(SELECT COUNT(*) FROM pragma_table_info('conversation_turns') WHERE name IN ('interrupt_target_provider_turn_id','interrupt_delivered'))+(SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('hibernated_at','branch_state','requested_output'))+(SELECT COUNT(*) FROM pragma_table_info('session_artifact_versions'))+(SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_conversation_provider_events_turn_completed')`).Scan(&columns); err != nil || columns != 18 {
+			if err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name='revision')+(SELECT COUNT(*) FROM pragma_table_info('conversation_turns') WHERE name IN ('interrupt_target_provider_turn_id','interrupt_delivered'))+(SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('hibernated_at','branch_state','requested_output'))+(SELECT COUNT(*) FROM pragma_table_info('session_artifact_versions'))+(SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_conversation_provider_events_turn_completed')`).Scan(&columns); err != nil || columns != 17 {
 				t.Fatalf("columns=%d error=%v", columns, err)
 			}
 			if version >= 195 {
@@ -110,7 +110,7 @@ func TestOfficialAndFreshDatabasesOpenTwice(t *testing.T) {
 			}
 			if version >= 196 {
 				var hash string
-				if err := db.QueryRow(`SELECT sha256 FROM session_artifact_versions WHERE session_id='official-1' AND path='retained.txt' AND version=1`).Scan(&hash); err != nil || hash != "original-sha" {
+				if err := db.QueryRow(`SELECT v.sha256 FROM session_artifact_versions v JOIN session_artifacts a ON a.id=v.artifact_id WHERE a.session_id='official-1' AND a.path='retained.txt' AND v.version=1`).Scan(&hash); err != nil || hash != "original-sha" {
 					t.Fatalf("artifact hash=%q error=%v", hash, err)
 				}
 			}
@@ -287,9 +287,8 @@ func TestCustomizedUpgradePreservesSchemaAndQueue(t *testing.T) {
 			if err := db.QueryRow(`SELECT COUNT(DISTINCT version_id) FROM goose_db_version WHERE version_id IN (190,191,195,196,197,198,199,200) AND is_applied=1`).Scan(&versions); err != nil || versions != 8 {
 				t.Fatalf("repaired versions=%d error=%v", versions, err)
 			}
-			if _, err := db.Exec(`INSERT INTO session_artifact_versions(session_id,path,version,sha256,size,content_type,mtime,created_at) VALUES('upgrade-1','retained.txt',1,'fixture-sha',7,'text/plain',0,CURRENT_TIMESTAMP)`); err != nil {
-				t.Fatal(err)
-			}
+			mustExec(t, db, `INSERT INTO session_artifacts(id,session_id,path,created_at) VALUES('artifact','upgrade-1','retained.txt',CURRENT_TIMESTAMP)`)
+			mustExec(t, db, `INSERT INTO session_artifact_versions(artifact_id,version,sha256,size,content_type,mtime,created_at) VALUES('artifact',1,'fixture-sha',7,'text/plain',0,CURRENT_TIMESTAMP)`)
 			for _, column := range []string{"hibernated_at", "branch_state", "requested_output"} {
 				var count int
 				if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name=?`, column).Scan(&count); err != nil || count != 1 {
@@ -400,16 +399,18 @@ func TestArtifactSourceHistoryRepairRejectsSchemaDrift(t *testing.T) {
 		"missing check":  `PRAGMA writable_schema=ON; UPDATE sqlite_master SET sql=replace(sql, 'CHECK (source IN (''agent'', ''user''))', '') WHERE name='session_artifact_versions'; PRAGMA writable_schema=RESET`,
 		"false history":  `UPDATE goose_db_version SET is_applied=0 WHERE version_id=204`,
 	} {
-		t.Run(name, func(t *testing.T) {
-			db := openMigratedDatabaseCopy(t, 204)
-			if err := repairCustom0134MigrationHistory(db); err != nil {
-				t.Fatal(err)
-			}
-			mustExec(t, db, query)
-			if err := repairCustom0134MigrationHistory(db); err == nil {
-				t.Fatal("artifact schema drift was accepted")
-			}
-		})
+		for _, version := range []int64{204, artifactVersionsByIDVersion} {
+			t.Run(fmt.Sprintf("%s at %d", name, version), func(t *testing.T) {
+				db := openMigratedDatabaseCopy(t, version)
+				if err := repairCustom0134MigrationHistory(db); err != nil {
+					t.Fatal(err)
+				}
+				mustExec(t, db, query)
+				if err := repairCustom0134MigrationHistory(db); err == nil {
+					t.Fatal("artifact schema drift was accepted")
+				}
+			})
+		}
 	}
 }
 

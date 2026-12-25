@@ -1290,6 +1290,7 @@ describe("send keys", () => {
 	});
 
 	it.each(["/goal pause", "/GOAL pause"])("sends the Orchestrator command %s instead of steering it into the running turn", async (command) => {
+		useUiStore.setState({ chatFollowUpMode: "queue" });
 		const onSend = vi.fn().mockResolvedValue(undefined);
 		const onSteer = vi.fn();
 		const skills = [{ name: "goal", displayName: "goal", description: "Set a goal", source: "AO" }];
@@ -1303,6 +1304,7 @@ describe("send keys", () => {
 	});
 
 	it("still steers an Orchestrator command that only runs bare, such as /compact with text after it", async () => {
+		useUiStore.setState({ chatFollowUpMode: "queue" });
 		const onSend = vi.fn().mockResolvedValue(undefined);
 		const onSteer = vi.fn().mockResolvedValue(undefined);
 		render(<ChatComposer onSend={onSend} onSteer={onSteer} onCompact={vi.fn()} canSteer willQueue draftSessionId="composer-bare-command-steers" />);

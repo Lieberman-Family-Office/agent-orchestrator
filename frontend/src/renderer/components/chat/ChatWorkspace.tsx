@@ -10418,7 +10418,8 @@ function groupByTurn(snapshot: ConversationSnapshot, { controllerStopped = false
 		if (groupForTurn.get(group.turnId) !== group) continue;
 		const turn = byTurn.get(group.turnId);
 		if (!turn) continue;
-		const turnItems = itemsForTurn.get(group.turnId)!;
+		// A usage-limit group is synthetic: no snapshot item names its turn.
+		const turnItems = itemsForTurn.get(group.turnId) ?? group.items;
 		// The diff and the plan are attached whether or not the turn has finished: a
 		// running turn's changed-file list growing, and its checklist ticking itself
 		// off, are the useful parts.

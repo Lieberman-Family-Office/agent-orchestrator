@@ -165,7 +165,7 @@ func (s *Service) endedShellTerminal(ctx context.Context, handleID string) (Shel
 // prepareAgentStart writes the agent's command before the shell starts, so a
 // shell that can run it from its first-prompt hook needs nothing typed.
 func (s *Service) prepareAgentStart(argv []string, env map[string]string, command string) (cueShellReadiness, cueCommandDelivery, error) {
-	delivery, err := prepareCueCommand(s.dataDir, argv, command)
+	delivery, err := prepareShellCommand(s.dataDir, argv, command, false)
 	if err != nil {
 		return cueShellReadiness{}, cueCommandDelivery{}, err
 	}

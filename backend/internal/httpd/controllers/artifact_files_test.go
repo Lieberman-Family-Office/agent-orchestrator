@@ -512,7 +512,7 @@ func TestDeleteArtifactFileDeletesItsVersions(t *testing.T) {
 
 type failingVersionCleanup struct{ *fakeArtifactVersions }
 
-func (f failingVersionCleanup) DeleteVersions(context.Context, domain.SessionRecord, string) error {
+func (f failingVersionCleanup) DeleteArtifact(context.Context, domain.SessionRecord, string) error {
 	return errors.New("version cleanup failed")
 }
 

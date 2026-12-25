@@ -612,6 +612,7 @@ WHERE kind = 'system' AND json_valid(detail_json)
 const (
 	providerCompletionIndexBridgeVersion   int64 = 20261022144835404
 	providerCompletionIndexUpstreamVersion int64 = 20261022144835405
+	artifactVersionsByIDVersion            int64 = 20261225053208824
 )
 
 // repairCustom0134MigrationHistory moves custom 190/191 and fork 195–197 to
@@ -629,7 +630,7 @@ func repairCustom0134MigrationHistory(db *sql.DB) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	applied := make(map[int64]int)
-	for _, version := range []int64{190, 191, 195, 196, 197, 198, 199, 200, 204, providerCompletionIndexBridgeVersion, providerCompletionIndexUpstreamVersion} {
+	for _, version := range []int64{190, 191, 195, 196, 197, 198, 199, 200, 204, providerCompletionIndexBridgeVersion, providerCompletionIndexUpstreamVersion, artifactVersionsByIDVersion} {
 		var state int
 		if err := tx.QueryRow(`SELECT COALESCE((SELECT is_applied FROM goose_db_version WHERE version_id=? ORDER BY id DESC LIMIT 1),0)`, version).Scan(&state); err != nil {
 			return err
@@ -657,11 +658,21 @@ func repairCustom0134MigrationHistory(db *sql.DB) error {
 			return errors.New("upstream migration 196 schema or identity is incomplete")
 		}
 		for kind, name := range map[string]string{"table": "session_artifact_versions", "index": "idx_session_artifact_versions_sha"} {
+			file := "0196_session_artifact_versions.sql"
 			var updates []string
 			if kind == "table" && applied[204] == 1 {
 				updates = append(updates, "0204_session_artifact_version_source.sql")
 			}
-			if err := validateMigrationObject(tx, "0196_session_artifact_versions.sql", kind, name, updates...); err != nil {
+			if applied[artifactVersionsByIDVersion] == 1 {
+				// This migration rebuilds the table from the older two and creates the index anew.
+				const rebuilt = "20261225053208824_artifact_versions_by_artifact_id.sql"
+				if kind == "table" {
+					updates = append(updates, "20261109094334974_session_artifacts.sql", rebuilt)
+				} else {
+					file = rebuilt
+				}
+			}
+			if err := validateMigrationObject(tx, file, kind, name, updates...); err != nil {
 				return err
 			}
 		}

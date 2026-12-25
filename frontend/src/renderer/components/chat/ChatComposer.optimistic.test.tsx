@@ -1,8 +1,9 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { CONTROLLED_TEXT_INSERTION_COMMAND, HISTORY_PUSH_TAG, type LexicalEditor, REDO_COMMAND, UNDO_COMMAND } from "lexical";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { parkChatComposerDelivery, prepareChatComposerDelivery, readChatSessionDraft, writeChatComposerText } from "../../lib/chat-drafts";
+import { useUiStore } from "../../stores/ui-store";
 import { clearLexicalEditor, placeLexicalCaret, typeInLexicalEditor } from "../../test/lexical";
 import { TooltipProvider } from "../ui/tooltip";
 import type { CloudSteerOutcomes, PreparedSend } from "../../lib/cloud-sent-messages";
@@ -42,6 +43,9 @@ async function startSend(onSend: ReturnType<typeof pendingSend>["onSend"], text:
 }
 
 describe("steers AO Cloud records", () => {
+	// Ctrl+Enter steers only when Enter queues.
+	beforeEach(() => useUiStore.setState({ chatFollowUpMode: "queue" }));
+
 	const setup = (sessionId: string, more: Partial<Parameters<typeof ChatComposer>[0]> = {}) => {
 		const onSteer = vi.fn().mockResolvedValue({ status: "accepted", pending: true });
 		const ui = (outcomes: CloudSteerOutcomes, historyRead = false) => (

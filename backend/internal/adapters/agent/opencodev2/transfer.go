@@ -138,7 +138,7 @@ func convertOpenCode1(ctx context.Context, binary, snapshot, id string) error {
 	for {
 		if done, _ := opencode.V1SessionConverted(ctx, snapshot, id); done {
 			cancel()
-			<-exited
+			<-exited //nolint:errcheck // cancelled above, so the exit error is expected
 			return nil
 		}
 		select {

@@ -480,6 +480,7 @@ export function sampleProjectResponse(id) {
 			kind: "single_repo",
 			defaultBranch: "main",
 			folderMissing: false,
+			revision: 0,
 		},
 	};
 }
