@@ -218,7 +218,11 @@ jobs:
   reconnect-load:
     if: inputs.windows || contains(inputs.storage_packages, './internal/service/chat')
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.windows && github.event_name == 'pull_request' && '[1,2,3,4,5,6]' || '[1]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-go-cached
@@ -229,16 +233,33 @@ jobs:
         shell: bash
         env:
           AO_RECONNECT_LOAD: '1'
+          RESTARTS: ${{ strategy.job-total == 1 && 1 || 5 }}
         run: |
-          go test -v -count=1 -timeout=16m -run '^TestLiveReconnectLoad$' ./internal/service/chat \
-            | tee "$RUNNER_TEMP/reconnect.log" | python3 ../.github/scripts/check-session-benchmarks.py --reconnect 1
+          go test -v -count="$RESTARTS" -timeout=26m -run '^TestLiveReconnectLoad$' ./internal/service/chat \
+            | tee "$RUNNER_TEMP/reconnect-${{ matrix.shard }}.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: reconnect-load
-          path: ${{ runner.temp }}/reconnect.log
+          name: reconnect-load-${{ matrix.shard }}
+          path: ${{ runner.temp }}/reconnect-${{ matrix.shard }}.log
           if-no-files-found: error
           retention-days: 7
+
+  reconnect-budget:
+    needs: reconnect-load
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: reconnect-load-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/reconnect
+      - name: Check reconnect time, growth and interactive latency
+        env:
+          RESTARTS: ${{ inputs.windows && github.event_name == 'pull_request' && 30 || 1 }}
+        run: cat "$RUNNER_TEMP"/reconnect/*.log | python3 .github/scripts/check-session-benchmarks.py --reconnect "$RESTARTS"
 
   # The suite above only ever runs on Linux, so the packages whose behaviour is
   # genuinely platform-specific have never been exercised on Windows: worktree

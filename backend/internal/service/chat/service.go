@@ -1552,8 +1552,14 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		// reports them as failed, so they must not stay open.
 		s.failOrphanedRequests(ctx, cfg.SessionID, conversation.ID, s.now())
 	}
-	// A live reconnect restores neither settled-turn notices nor open compactions.
-	s.settleStrandedActivities(ctx, cfg.SessionID, conversation.ID)
+	if liveReconnect {
+		// Display-only cleanup must not consume the deadline for replay activation.
+		repairCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		s.settleStrandedActivities(repairCtx, cfg.SessionID, conversation.ID)
+		cancel()
+	} else {
+		s.settleStrandedActivities(ctx, cfg.SessionID, conversation.ID)
+	}
 	// A fresh generation per launch, so events from the controller this one
 	// replaced can be told apart from the current one's.
 	controller := newController(

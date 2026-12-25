@@ -23,6 +23,51 @@ func (c *historyShutdownRefusingConversation) Terminate() error {
 	return c.shutdownErr
 }
 
+type retainedReplay struct {
+	*terminatingConversation
+	activated bool
+	fail      bool
+}
+
+func (*retainedReplay) ReconnectedLive() bool { return true }
+
+func (r *retainedReplay) ActivateLiveReconnect(context.Context, string) error {
+	r.activated = true
+	if r.fail {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func TestLiveReconnectDetachesOnPublicationOrActivationFailure(t *testing.T) {
+	for _, stage := range []string{"publication", "activation"} {
+		t.Run(stage, func(t *testing.T) {
+			st := openStore(t)
+			retained := &retainedReplay{terminatingConversation: &terminatingConversation{fakeConversation: newFakeConversation()}, fail: stage == "activation"}
+			svc := chatsvc.New(chatsvc.Options{Store: st, Sessions: st, Drivers: fakeRegistry{driver: fakeDriver{conv: retained}},
+				NewID: func() string { return "adopt-1" }})
+			t.Cleanup(func() { svc.StopAll(context.Background()) })
+			_, err := svc.Start(t.Context(), chatsvc.StartConfig{
+				SessionID: testSession, ProjectID: testProject, Harness: domain.HarnessCodex,
+				WorkspacePath: t.TempDir(), ProviderConversationID: retained.ProviderConversationID(),
+				ControllerReady: func(started chatsvc.StartResult) (chatsvc.ControllerCommit, error) {
+					if retained.activated || !started.LiveReconnect {
+						t.Fatal("replay opened before ownership was verified")
+					}
+					if stage == "publication" {
+						return chatsvc.ControllerCommit{}, context.DeadlineExceeded
+					}
+					return chatsvc.ControllerCommit{}, nil
+				},
+			})
+			if !errors.Is(err, ports.ErrChatRecoveryInconclusive) || !errors.Is(err, context.DeadlineExceeded) ||
+				retained.activated != retained.fail || retained.terminated.Load() || svc.HasLiveChatController(testSession) {
+				t.Fatalf("unexpected recovery outcome: activated=%v terminated=%v err=%v", retained.activated, retained.terminated.Load(), err)
+			}
+		})
+	}
+}
+
 func TestRequiredHistoryCannotAdoptTargetWhoseShutdownFailed(t *testing.T) {
 	ctx := context.Background()
 	st := openStore(t)

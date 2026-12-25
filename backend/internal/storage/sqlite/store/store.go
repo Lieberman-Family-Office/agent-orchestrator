@@ -29,7 +29,7 @@ type Store struct {
 	writeDB                *sql.DB
 	readDB                 *sql.DB
 	queueLog               *slog.Logger
-	authenticationSearches sync.Map
+	authenticationSearches *sync.Map
 	qw                     *gen.Queries // bound to the single writer connection
 	qr                     *gen.Queries // bound to the reader pool
 	writeMu                *contextMutex
@@ -229,11 +229,12 @@ func (s *Store) conversationReader(ctx context.Context) *gen.Queries {
 // NewStore wraps an opened writer + reader *sql.DB (see Open) as a Store.
 func NewStore(writeDB, readDB *sql.DB) *Store {
 	return &Store{
-		writeDB: writeDB,
-		readDB:  readDB,
-		qw:      gen.New(utcTimes{writeDB}),
-		qr:      gen.New(utcTimes{readDB}),
-		writeMu: newContextMutex(),
+		writeDB:                writeDB,
+		readDB:                 readDB,
+		qw:                     gen.New(utcTimes{writeDB}),
+		qr:                     gen.New(utcTimes{readDB}),
+		writeMu:                newContextMutex(),
+		authenticationSearches: new(sync.Map),
 	}
 }
 
