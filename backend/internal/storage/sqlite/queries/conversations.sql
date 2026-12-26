@@ -1098,7 +1098,7 @@ WHERE conversation_id = ? AND provider_turn_id = ? AND provider_turn_id <> '';
 -- name: UpdateConversationTurnArtifacts :execrows
 UPDATE conversation_turns
 SET artifacts_json = ?
-WHERE conversation_id = ? AND provider_turn_id = ?;
+WHERE conversation_id = ? AND provider_turn_id = ? AND provider_turn_id <> '';
 
 -- Overwrite the turn's plan. The provider re-sends the whole plan on every change,
 -- so the latest payload is the complete answer and there is nothing to merge.
@@ -1767,10 +1767,12 @@ WHERE id = sqlc.arg(id)
   AND state = 'queued'
   AND promotion_started_at IS NOT NULL;
 
+-- The unary + makes SQLite seek the turns by id. Without it, it reads every turn
+-- in the chat, which takes seconds under the only writer in a long one.
 -- name: MarkQueuedConversationBatchStarted :exec
 UPDATE conversation_turns
 SET started_at = COALESCE(started_at, sqlc.narg(started_at))
-WHERE conversation_id = sqlc.arg(conversation_id)
+WHERE +conversation_id = sqlc.arg(conversation_id)
   AND id IN (SELECT CAST(value AS TEXT) FROM json_each(CAST(sqlc.arg(turn_ids) AS TEXT)));
 
 -- A detached controller may have crossed the provider boundary before its
@@ -1816,9 +1818,10 @@ WHERE id = sqlc.arg(id)
   AND state = 'queued'
   AND promotion_started_at IS NOT NULL;
 
+-- The unary + keeps the seek by id when a batch holds three or more turns.
 -- name: RecordSnapshotCoverage :execrows
 UPDATE conversation_turns SET snapshot_coverage = ?, snapshot_reason = ?
-WHERE conversation_id = ? AND id IN (sqlc.slice('turn_ids'));
+WHERE +conversation_id = sqlc.arg(conversation_id) AND id IN (sqlc.slice('turn_ids'));
 
 -- Remember the exact combined input so native history replay can identify it
 -- without replacing the separate AO transcript messages.
@@ -2513,13 +2516,13 @@ LIMIT 1;
 -- pending on a failed turn, where the dock never shows it.
 -- name: SelectConversationActivityByRequest :one
 SELECT * FROM conversation_activities
-WHERE conversation_id = ? AND request_id = ?
+WHERE conversation_id = ? AND request_id = ? AND request_id <> ''
 LIMIT 1;
 
 -- name: SettleConversationActivityByRequest :exec
 UPDATE conversation_activities
 SET status = ?, summary = ?, detail_json = ?, revision = revision + 1, updated_at = ?
-WHERE conversation_id = ? AND request_id = ? AND status IN ('pending', 'running');
+WHERE conversation_id = ? AND request_id = ? AND request_id <> '' AND status IN ('pending', 'running');
 
 -- name: SelectConversationContextResetSequence :one
 SELECT CAST(COALESCE(MAX(sequence), 0) AS INTEGER) AS sequence

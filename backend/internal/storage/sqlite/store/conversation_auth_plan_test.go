@@ -153,6 +153,17 @@ func TestNativeReplayLookupsUseProviderIndexes(t *testing.T) {
 			_, err := q.ConversationActivityExistsForProviderItem(ctx, gen.ConversationActivityExistsForProviderItemParams{ConversationID: "conv", ProviderItemID: "activity"})
 			return err
 		}},
+		{"turn_artifacts", "idx_conversation_turns_provider", "provider_turn_id", func() error {
+			_, err := q.UpdateConversationTurnArtifacts(ctx, gen.UpdateConversationTurnArtifactsParams{ConversationID: "conv", ProviderTurnID: "turn"})
+			return err
+		}},
+		{"activity_request", "idx_conversation_activities_request", "request_id", func() error {
+			_, err := q.SelectConversationActivityByRequest(ctx, gen.SelectConversationActivityByRequestParams{ConversationID: "conv", RequestID: "request"})
+			return err
+		}},
+		{"settle_request", "idx_conversation_activities_request", "request_id", func() error {
+			return q.SettleConversationActivityByRequest(ctx, gen.SettleConversationActivityByRequestParams{ConversationID: "conv", RequestID: "request", UpdatedAt: time.Now()})
+		}},
 		{"message_delta", "idx_conversation_messages_provider_item", "provider_item_id", func() error {
 			return q.AppendConversationMessageDelta(ctx, gen.AppendConversationMessageDeltaParams{ConversationID: "conv", ProviderItemID: "message", Text: "delta", UpdatedAt: time.Now()})
 		}},
@@ -170,6 +181,45 @@ func TestNativeReplayLookupsUseProviderIndexes(t *testing.T) {
 				t.Fatalf("provider lookup does not seek both identity keys; want %q in:\n%s", want, plan)
 			}
 		})
+	}
+}
+
+// Delivering a batch writes to turns it already has the ids of. Finding them by
+// chat instead read every turn in it, which held the only writer for seconds.
+func TestBatchWritesSeekTurnsByID(t *testing.T) {
+	_, session, conversation, path := guardedConversationFixture(t)
+	db, err := sql.Open("sqlite", "file:"+path)
+	mustNoError(t, err)
+	defer db.Close()
+	// Enough turns that reading them all is the wrong plan once ANALYZE has counted them.
+	seedSettledTurns(t, db, conversation, session, 2000)
+	probe := &lineageProbe{db: db}
+	q := gen.New(probe)
+	for _, analyzed := range []bool{false, true} {
+		if analyzed {
+			_, err = db.Exec("ANALYZE")
+			mustNoError(t, err)
+		}
+		for _, ids := range [][]string{{"past-1"}, {"past-1", "past-2", "past-3", "past-4"}} {
+			n, err := q.RecordSnapshotCoverage(t.Context(), gen.RecordSnapshotCoverageParams{ConversationID: conversation, TurnIds: ids, SnapshotCoverage: "captured"})
+			mustNoError(t, err)
+			if n != int64(len(ids)) {
+				t.Fatalf("recorded coverage on %d turns, want %d", n, len(ids))
+			}
+			probe.requireSeek(t, "conversation_turns", "(id=?)")
+			if n, err = q.RecordSnapshotCoverage(t.Context(), gen.RecordSnapshotCoverageParams{ConversationID: "other", TurnIds: ids}); err != nil || n != 0 {
+				t.Fatalf("coverage reached another chat's turns: rows=%d err=%v", n, err)
+			}
+		}
+		mustNoError(t, q.MarkQueuedConversationBatchStarted(t.Context(), gen.MarkQueuedConversationBatchStartedParams{
+			StartedAt: sql.NullTime{Time: testNow, Valid: true}, ConversationID: conversation, TurnIds: `["past-1","past-2"]`,
+		}))
+		probe.requireSeek(t, "conversation_turns", "(id=?)")
+		var started int
+		mustNoError(t, db.QueryRow(`SELECT count(*) FROM conversation_turns WHERE started_at IS NOT NULL`).Scan(&started))
+		if started != 2 {
+			t.Fatalf("started %d turns, want 2", started)
+		}
 	}
 }
 
