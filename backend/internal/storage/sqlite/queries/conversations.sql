@@ -2149,6 +2149,41 @@ WHERE activity.conversation_id = sqlc.arg(conversation_id)
   AND (turn.id IS NULL OR (turn.rolled_back_at IS NULL AND turn.state <> 'cancelled'))
 ORDER BY activity.sequence;
 
+-- The copies a list update can change: the one just written, which is stored
+-- unmarked, and any it replaces. A long chat holds tens of thousands of marked
+-- copies, and this runs under the only writer, so it must not read those.
+-- name: SelectUnmarkedSpanningPlanCopiesOnActivePath :many
+WITH RECURSIVE active_path(branch_id, max_sequence) AS (
+    SELECT conversations.active_branch_id, CAST(NULL AS INTEGER)
+    FROM conversations
+    WHERE conversations.id = sqlc.arg(conversation_id)
+    UNION ALL
+    SELECT branch.parent_branch_id,
+           CASE
+               WHEN path.max_sequence IS NULL THEN branch.fork_after_sequence
+               WHEN branch.fork_after_sequence < path.max_sequence THEN branch.fork_after_sequence
+               ELSE path.max_sequence
+           END
+    FROM active_path AS path
+    JOIN conversation_branches AS branch ON branch.id = path.branch_id
+    WHERE branch.parent_branch_id IS NOT NULL
+)
+SELECT activity.id,
+       activity.turn_id,
+       activity.sequence,
+       activity.detail_json,
+       activity.created_at,
+       turn.completed_at AS turn_completed_at
+FROM conversation_activities AS activity INDEXED BY idx_conversation_activities_current_plan
+JOIN active_path AS path ON path.branch_id = activity.branch_id
+LEFT JOIN conversation_turns AS turn ON turn.id = activity.turn_id
+WHERE activity.conversation_id = sqlc.arg(conversation_id)
+  AND activity.kind = 'plan'
+  AND CASE WHEN json_valid(activity.detail_json) THEN json_extract(activity.detail_json, '$.spansTurns') = 1 AND json_extract(activity.detail_json, '$.superseded') IS NULL END
+  AND (path.max_sequence IS NULL OR activity.sequence <= path.max_sequence)
+  AND (turn.id IS NULL OR (turn.rolled_back_at IS NULL AND turn.state <> 'cancelled'))
+ORDER BY activity.sequence;
+
 -- name: SetConversationPlanActivitySuperseded :exec
 UPDATE conversation_activities
 SET detail_json = CASE WHEN CAST(sqlc.arg(superseded) AS BOOLEAN)

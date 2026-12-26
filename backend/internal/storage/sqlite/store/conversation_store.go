@@ -3006,20 +3006,39 @@ func (s *Store) SetTurnPlan(
 }
 
 // ReconcileSpanningPlans marks which copy of a list that spans turns is current
-// on the conversation's active path: the copy written last. Every other copy on
-// the path is superseded. Copies on other branches keep their marks until their
-// branch is active again, when this runs for that path.
+// on the conversation's active path, after one was written: the copy written
+// last. Every other copy on the path is superseded. The write stored its copy
+// unmarked, so only unmarked copies can change.
+// ponytail: a late update to a turn whose plan row is already cancelled and
+// marked leaves that turn's plan_json unmarked until the next branch switch or
+// rollback. Re-mark the written turn here if a driver ever sends one.
 func (s *Store) ReconcileSpanningPlans(ctx context.Context, conversationID string, now time.Time) error {
 	q, unlock := s.conversationWriter(ctx)
 	defer unlock()
-	return reconcileSpanningPlans(ctx, q, conversationID, now)
+	rows, err := q.SelectUnmarkedSpanningPlanCopiesOnActivePath(ctx, conversationID)
+	if err != nil {
+		return errors.Errorf("select unmarked spanning plan copies in %s: %w", conversationID, err)
+	}
+	copies := make([]gen.SelectSpanningPlanCopiesOnActivePathRow, len(rows))
+	for i, row := range rows {
+		copies[i] = gen.SelectSpanningPlanCopiesOnActivePathRow(row)
+	}
+	return markSpanningPlans(ctx, q, copies, now)
 }
 
+// reconcileSpanningPlans is ReconcileSpanningPlans for a path that changed, by a
+// branch switch or a rollback: a marked copy can be current again, so it reads
+// them all. Copies on other branches keep their marks until their branch is
+// active again.
 func reconcileSpanningPlans(ctx context.Context, q *gen.Queries, conversationID string, now time.Time) error {
 	copies, err := q.SelectSpanningPlanCopiesOnActivePath(ctx, conversationID)
 	if err != nil {
 		return errors.Errorf("select spanning plan copies in %s: %w", conversationID, err)
 	}
+	return markSpanningPlans(ctx, q, copies, now)
+}
+
+func markSpanningPlans(ctx context.Context, q *gen.Queries, copies []gen.SelectSpanningPlanCopiesOnActivePathRow, now time.Time) error {
 	current := -1
 	var currentAt time.Time
 	for index, planCopy := range copies {

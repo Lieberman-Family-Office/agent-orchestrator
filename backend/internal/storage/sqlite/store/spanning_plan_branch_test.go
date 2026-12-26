@@ -2,12 +2,15 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
 
@@ -116,6 +119,39 @@ func TestSpanningPlanIsCurrentAgainAfterAnAbandonedEditIsRepaired(t *testing.T) 
 	}
 	if planOf(t, restored, "turn-b").Superseded || planRowSuperseded(t, restored, "turn-b") {
 		t.Fatalf("after the repair, turn-b's copy is superseded; want it current")
+	}
+}
+
+// A long chat holds tens of thousands of superseded copies. A list update runs
+// under the only writer, so it must seek the unmarked copies, not read them all.
+func TestSpanningPlanUpdateSeeksOnlyUnmarkedCopies(t *testing.T) {
+	s, session, conversation, path := guardedConversationFixture(t)
+	for i := range 3 {
+		turn := fmt.Sprintf("turn-%d", i)
+		writeSpanningPlan(t, s, session, conversation, turn, "provider-"+turn, testNow.Add(time.Duration(i)*time.Minute))
+	}
+	snapshot := loadSnapshot(t, s, conversation)
+	for turn, superseded := range map[string]bool{"turn-0": true, "turn-1": true, "turn-2": false} {
+		if planOf(t, snapshot, turn).Superseded != superseded || planRowSuperseded(t, snapshot, turn) != superseded {
+			t.Errorf("%s superseded, want %v", turn, superseded)
+		}
+	}
+
+	db, err := sql.Open("sqlite", "file:"+path)
+	mustNoError(t, err)
+	defer db.Close()
+	probe := &lineageProbe{db: db}
+	for _, analyzed := range []bool{false, true} {
+		if analyzed {
+			_, err = db.Exec("ANALYZE")
+			mustNoError(t, err)
+		}
+		rows, err := gen.New(probe).SelectUnmarkedSpanningPlanCopiesOnActivePath(t.Context(), conversation)
+		mustNoError(t, err)
+		if len(rows) != 1 || rows[0].ID != "plan-turn-2" {
+			t.Fatalf("read %d copies, want only the current one: %+v", len(rows), rows)
+		}
+		probe.requireSeek(t, "activity", "idx_conversation_activities_current_plan (conversation_id=?")
 	}
 }
 

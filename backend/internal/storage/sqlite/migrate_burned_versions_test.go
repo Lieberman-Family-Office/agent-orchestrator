@@ -403,6 +403,7 @@ var shippedMigrations = map[int64]string{
 	20261224200401603: "20261224200401603_transition_message_sender_name.sql",
 	20261225053208824: "20261225053208824_artifact_versions_by_artifact_id.sql",
 	20261225044714047: "20261225044714047_detached_child_run_lookup.sql",
+	20261226002500000: "20261226002500000_current_spanning_plan_lookup.sql",
 }
 
 func TestDetachedChildRunIndexRollbackPreservesActivities(t *testing.T) {
