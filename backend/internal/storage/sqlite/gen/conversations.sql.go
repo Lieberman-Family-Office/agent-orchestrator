@@ -2647,7 +2647,7 @@ func (q *Queries) MarkConversationTurnsRolledBack(ctx context.Context, arg MarkC
 const markQueuedConversationBatchStarted = `-- name: MarkQueuedConversationBatchStarted :exec
 UPDATE conversation_turns
 SET started_at = COALESCE(started_at, ?1)
-WHERE conversation_id = ?2
+WHERE +conversation_id = ?2
   AND id IN (SELECT CAST(value AS TEXT) FROM json_each(CAST(?3 AS TEXT)))
 `
 
@@ -2657,6 +2657,8 @@ type MarkQueuedConversationBatchStartedParams struct {
 	TurnIds        string
 }
 
+// The unary + makes SQLite seek the turns by id. Without it, it reads every turn
+// in the chat, which takes seconds under the only writer in a long one.
 func (q *Queries) MarkQueuedConversationBatchStarted(ctx context.Context, arg MarkQueuedConversationBatchStartedParams) error {
 	_, err := q.db.ExecContext(ctx, markQueuedConversationBatchStarted, arg.StartedAt, arg.ConversationID, arg.TurnIds)
 	return err
@@ -2979,7 +2981,7 @@ func (q *Queries) RecomputeConversationCompactedAt(ctx context.Context, arg Reco
 
 const recordSnapshotCoverage = `-- name: RecordSnapshotCoverage :execrows
 UPDATE conversation_turns SET snapshot_coverage = ?, snapshot_reason = ?
-WHERE conversation_id = ? AND id IN (/*SLICE:turn_ids*/?)
+WHERE +conversation_id = ?3 AND id IN (/*SLICE:turn_ids*/?)
 `
 
 type RecordSnapshotCoverageParams struct {
@@ -2989,6 +2991,7 @@ type RecordSnapshotCoverageParams struct {
 	TurnIds          []string
 }
 
+// The unary + keeps the seek by id when a batch holds three or more turns.
 func (q *Queries) RecordSnapshotCoverage(ctx context.Context, arg RecordSnapshotCoverageParams) (int64, error) {
 	query := recordSnapshotCoverage
 	var queryParams []interface{}
@@ -3972,7 +3975,7 @@ func (q *Queries) SelectConversationActivityByProviderItem(ctx context.Context, 
 
 const selectConversationActivityByRequest = `-- name: SelectConversationActivityByRequest :one
 SELECT id, conversation_id, turn_id, sequence, revision, kind, status, summary, detail_json, request_id, provider_item_id, created_at, updated_at, command_output, command_output_truncated, streamed_text, streamed_text_truncated, branch_id FROM conversation_activities
-WHERE conversation_id = ? AND request_id = ?
+WHERE conversation_id = ? AND request_id = ? AND request_id <> ''
 LIMIT 1
 `
 
@@ -7413,7 +7416,7 @@ func (q *Queries) SettleConversationActivity(ctx context.Context, arg SettleConv
 const settleConversationActivityByRequest = `-- name: SettleConversationActivityByRequest :exec
 UPDATE conversation_activities
 SET status = ?, summary = ?, detail_json = ?, revision = revision + 1, updated_at = ?
-WHERE conversation_id = ? AND request_id = ? AND status IN ('pending', 'running')
+WHERE conversation_id = ? AND request_id = ? AND request_id <> '' AND status IN ('pending', 'running')
 `
 
 type SettleConversationActivityByRequestParams struct {
@@ -7895,7 +7898,7 @@ func (q *Queries) UpdateConversationThreadState(ctx context.Context, arg UpdateC
 const updateConversationTurnArtifacts = `-- name: UpdateConversationTurnArtifacts :execrows
 UPDATE conversation_turns
 SET artifacts_json = ?
-WHERE conversation_id = ? AND provider_turn_id = ?
+WHERE conversation_id = ? AND provider_turn_id = ? AND provider_turn_id <> ''
 `
 
 type UpdateConversationTurnArtifactsParams struct {
