@@ -191,7 +191,8 @@ func TestBatchWritesSeekTurnsByID(t *testing.T) {
 	db, err := sql.Open("sqlite", "file:"+path)
 	mustNoError(t, err)
 	defer db.Close()
-	seedSettledTurns(t, db, conversation, session, 20)
+	// Enough turns that reading them all is the wrong plan once ANALYZE has counted them.
+	seedSettledTurns(t, db, conversation, session, 2000)
 	probe := &lineageProbe{db: db}
 	q := gen.New(probe)
 	for _, analyzed := range []bool{false, true} {
