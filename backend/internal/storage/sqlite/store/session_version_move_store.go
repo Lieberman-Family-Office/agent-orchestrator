@@ -46,8 +46,11 @@ func (s *Store) ListSessionVersionMoves(ctx context.Context) ([]domain.SessionVe
 }
 
 // SetSessionVersionMoveStage checkpoints an existing move before process changes.
+// Every reconnect calls it, so its wait for the writer counts against their deadline.
 func (s *Store) SetSessionVersionMoveStage(ctx context.Context, id domain.SessionID, stage string) error {
-	s.writeMu.Lock()
+	if err := s.writeMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer s.writeMu.Unlock()
 	return s.qw.SetSessionVersionMoveStage(ctx, gen.SetSessionVersionMoveStageParams{SessionID: id, Stage: stage})
 }

@@ -252,6 +252,28 @@ func TestStrandedRepairDeadlineIncludesWriterWait(t *testing.T) {
 	mustNoError(t, s.SettleStrandedActivities(t.Context(), conversation, histClock))
 }
 
+// Every reconnect records this stage first. Waiting for the writer past its
+// deadline kept a recovery slot from every other agent.
+func TestVersionMoveStageDeadlineIncludesWriterWait(t *testing.T) {
+	s, session, _ := conversationFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	release := s.HoldWriterForTest()
+	done := make(chan error, 1)
+	go func() { done <- s.SetSessionVersionMoveStage(ctx, session, domain.VersionMoveStarting) }()
+	select {
+	case err := <-done:
+		release()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waiting for writer: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		release()
+		<-done
+		t.Fatal("version move stage waited for the writer past its deadline")
+	}
+}
+
 func activitiesByID(t *testing.T, s *sqlite.Store, conversation string) map[string]domain.ConversationActivity {
 	t.Helper()
 	snapshot, err := s.LoadConversationSnapshot(context.Background(), conversation)

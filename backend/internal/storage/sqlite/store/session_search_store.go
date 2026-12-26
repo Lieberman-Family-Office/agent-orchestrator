@@ -1310,8 +1310,12 @@ func sessionSearchActivities(activities []domain.ConversationActivity, messages 
 // transcript shows: the active branch's path, without rolled-back or cancelled
 // turns. Reading the raw tables instead kept discarded command output, undone
 // file changes and other branches searchable after a full reindex.
+//
+// It uses the search readers: a long chat takes seconds to read, and the app
+// has only maxReaders connections for everything else.
 func (s *Store) sessionSearchVisibleTimeline(ctx context.Context, conversationID string) ([]domain.ConversationActivity, []domain.ConversationMessage, error) {
-	activityRows, err := s.qr.SelectConversationActivities(ctx, conversationID)
+	q := gen.New(utcTimes{s.searchReader()})
+	activityRows, err := q.SelectConversationActivities(ctx, conversationID)
 	if err != nil {
 		return nil, nil, errors.Errorf("list session search activities: %w", err)
 	}
@@ -1319,9 +1323,13 @@ func (s *Store) sessionSearchVisibleTimeline(ctx context.Context, conversationID
 	for _, row := range activityRows {
 		activities = append(activities, activityToDomain(row))
 	}
-	messages, err := s.ConversationMessages(ctx, conversationID)
+	messageRows, err := q.SelectConversationMessages(ctx, conversationID)
 	if err != nil {
 		return nil, nil, errors.Errorf("list session search messages: %w", err)
+	}
+	messages := make([]domain.ConversationMessage, 0, len(messageRows))
+	for _, row := range messageRows {
+		messages = append(messages, messageToDomain(row))
 	}
 	return activities, messages, nil
 }

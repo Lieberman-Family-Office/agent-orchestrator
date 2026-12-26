@@ -7017,6 +7017,81 @@ func (q *Queries) SelectTurnLeadUserMessage(ctx context.Context, arg SelectTurnL
 	return i, err
 }
 
+const selectUnmarkedSpanningPlanCopiesOnActivePath = `-- name: SelectUnmarkedSpanningPlanCopiesOnActivePath :many
+WITH RECURSIVE active_path(branch_id, max_sequence) AS (
+    SELECT conversations.active_branch_id, CAST(NULL AS INTEGER)
+    FROM conversations
+    WHERE conversations.id = ?1
+    UNION ALL
+    SELECT branch.parent_branch_id,
+           CASE
+               WHEN path.max_sequence IS NULL THEN branch.fork_after_sequence
+               WHEN branch.fork_after_sequence < path.max_sequence THEN branch.fork_after_sequence
+               ELSE path.max_sequence
+           END
+    FROM active_path AS path
+    JOIN conversation_branches AS branch ON branch.id = path.branch_id
+    WHERE branch.parent_branch_id IS NOT NULL
+)
+SELECT activity.id,
+       activity.turn_id,
+       activity.sequence,
+       activity.detail_json,
+       activity.created_at,
+       turn.completed_at AS turn_completed_at
+FROM conversation_activities AS activity INDEXED BY idx_conversation_activities_current_plan
+JOIN active_path AS path ON path.branch_id = activity.branch_id
+LEFT JOIN conversation_turns AS turn ON turn.id = activity.turn_id
+WHERE activity.conversation_id = ?1
+  AND activity.kind = 'plan'
+  AND CASE WHEN json_valid(activity.detail_json) THEN json_extract(activity.detail_json, '$.spansTurns') = 1 AND json_extract(activity.detail_json, '$.superseded') IS NULL END
+  AND (path.max_sequence IS NULL OR activity.sequence <= path.max_sequence)
+  AND (turn.id IS NULL OR (turn.rolled_back_at IS NULL AND turn.state <> 'cancelled'))
+ORDER BY activity.sequence
+`
+
+type SelectUnmarkedSpanningPlanCopiesOnActivePathRow struct {
+	ID              string
+	TurnID          sql.NullString
+	Sequence        int64
+	DetailJson      string
+	CreatedAt       time.Time
+	TurnCompletedAt sql.NullTime
+}
+
+// The copies a list update can change: the one just written, which is stored
+// unmarked, and any it replaces. A long chat holds tens of thousands of marked
+// copies, and this runs under the only writer, so it must not read those.
+func (q *Queries) SelectUnmarkedSpanningPlanCopiesOnActivePath(ctx context.Context, conversationID string) ([]SelectUnmarkedSpanningPlanCopiesOnActivePathRow, error) {
+	rows, err := q.db.QueryContext(ctx, selectUnmarkedSpanningPlanCopiesOnActivePath, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SelectUnmarkedSpanningPlanCopiesOnActivePathRow{}
+	for rows.Next() {
+		var i SelectUnmarkedSpanningPlanCopiesOnActivePathRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TurnID,
+			&i.Sequence,
+			&i.DetailJson,
+			&i.CreatedAt,
+			&i.TurnCompletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const selectVerifiedAuthenticationTurn = `-- name: SelectVerifiedAuthenticationTurn :one
 SELECT e.id AS event_id, t.id AS turn_id, t.provider_turn_id, t.completed_at
 FROM conversations c
