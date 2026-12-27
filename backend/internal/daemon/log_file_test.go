@@ -3,10 +3,13 @@ package daemon
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func readLog(t *testing.T, path string) string {
@@ -23,7 +26,7 @@ func readLog(t *testing.T, path string) string {
 // log must land in its data dir and survive the process.
 func TestNewLoggerPersistsToDataDir(t *testing.T) {
 	dataDir := t.TempDir()
-	log, openFile := newDaemonLogger()
+	log, openFile := newDaemonLogger(io.Discard)
 	log.Info("waiting for another AO process to release the data dir")
 	openFile(dataDir)
 	log.Error("reconcile: live pass failed, skipping", "sessionID", "mer-1")
@@ -93,6 +96,35 @@ func TestRotatingLogFileKeepsOnePreviousFileWithinCap(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".2"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("daemon.log.2 exists (err=%v); rotation must keep a single previous file", err)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// Break caught: an open message box stopped the desktop app from reading the
+// daemon's stderr, the pipe filled, and every request that logged a line hung.
+func TestQueuedWriterNeverWaitsForItsReader(t *testing.T) {
+	reading := make(chan struct{})
+	var stderr, file bytes.Buffer
+	queued := newQueuedWriter(writerFunc(func(p []byte) (int, error) {
+		<-reading
+		return stderr.Write(p)
+	}))
+	lines := 3 * cap(queued.jobs)
+	for i := range lines {
+		_, _ = fmt.Fprintf(teeLogWriter{stderr: queued, file: &file}, "line %d\n", i)
+	}
+	queued.flush(10 * time.Millisecond) // gives up on a reader that is stuck
+	if got := strings.Count(file.String(), "\n"); got != lines {
+		t.Fatalf("log file has %d lines, want all %d", got, lines)
+	}
+
+	close(reading)
+	queued.flush(5 * time.Second)
+	if got := stderr.String(); !strings.HasPrefix(got, "line 0\nline 1\n") {
+		t.Fatalf("stderr = %.40q, want the queued lines in order once it is read again", got)
 	}
 }
 

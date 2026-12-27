@@ -92,8 +92,8 @@ func TestContextMutexReportsSlowHolderAfterRelease(t *testing.T) {
 	}
 }
 
-// Break caught: a report named the holder but not which part of its write was
-// slow, so a stall in the commit looked the same as one in a query.
+// Break caught: a report named the holder but not the statement that was slow,
+// which can belong to a writer that never took the lock.
 func TestContextMutexReportsStepsOfTheSlowHold(t *testing.T) {
 	mutex := newContextMutex()
 	mutex.slowHold = 50 * time.Millisecond
@@ -102,22 +102,27 @@ func TestContextMutexReportsStepsOfTheSlowHold(t *testing.T) {
 	mutex.onSlow.Store(&observe)
 
 	mutex.Lock()
-	mutex.step("earlier hold")
+	mutex.trace.Add("earlier hold", time.Now())
 	mutex.Unlock()
 
+	// The holder waits for a statement that was already running when it took the lock.
+	anHourAgo := time.Now().Add(-time.Hour)
 	mutex.Lock()
-	mutex.step("begin")
+	time.Sleep(60 * time.Millisecond)
+	mutex.trace.Add("someone else's", anHourAgo)
 	for range 2 {
-		time.Sleep(30 * time.Millisecond)
-		mutex.step("query")
+		start := time.Now()
+		time.Sleep(10 * time.Millisecond)
+		mutex.trace.Add("own", start)
 	}
 	mutex.Unlock()
 	mutex.Lock()
-	mutex.step("later hold")
+	mutex.trace.Add("later hold", time.Now())
 	mutex.Unlock()
 
-	if len(steps) != 2 || steps["query"] < 60*time.Millisecond || steps["begin"] >= steps["query"] {
-		t.Fatalf("steps = %v, want begin and the summed query time of the slow hold only", steps)
+	other := steps["someone else's"]
+	if len(steps) != 2 || steps["own"] < 20*time.Millisecond || other < 60*time.Millisecond || other > time.Minute {
+		t.Fatalf("steps = %v, want both statements, timed from the start of the slow hold", steps)
 	}
 }
 

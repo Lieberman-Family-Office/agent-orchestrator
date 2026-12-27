@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -263,7 +264,14 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
 		lifecycle.Record("daemon_exit", fields)
 	}()
 
-	log, openLogFile := newDaemonLogger()
+	stderr := newQueuedWriter(os.Stderr)
+	// main prints a fatal error to stderr after Run returns, and the desktop app
+	// takes the last line as the reason, so the log has to be out before it.
+	defer stderr.flush(time.Second)
+	log, openLogFile := newDaemonLogger(stderr)
+	// Code that logs through slog.Default or the log package would still wait on
+	// stderr, and its lines never reached daemon.log.
+	slog.SetDefault(log)
 	var browserRuntimeToken string
 	if os.Getenv(browserruntime.RuntimeTokenStdinEnv) == "1" {
 		browserRuntimeToken, err = browserruntime.ReadRuntimeToken(os.Stdin)
@@ -2615,14 +2623,14 @@ func usagePipelineWatchRoots(roots usagesvc.SourceRoots) []string {
 // added later, and, from when openFile is called, to $AO_DATA_DIR/daemon.log so
 // the log outlives the process that read it. Run opens the file only after it
 // holds the data-dir lock (see deferredLogFile).
-func newDaemonLogger() (*slog.Logger, func(dataDir string)) {
+func newDaemonLogger(stderr io.Writer) (*slog.Logger, func(dataDir string)) {
 	file := &deferredLogFile{}
 	// The level is debug, as it always was, so support keeps the detail of every
 	// readiness check and observer poll; AO_LOG_LEVEL (trace, debug, info, warn,
 	// error) overrides it. Routine reads from the desktop app's polls log at
 	// trace, below debug: they were most of the lines at rest, and each one is
 	// written here twice and copied again by the desktop app.
-	log := slog.New(slog.NewTextHandler(teeLogWriter{stderr: os.Stderr, file: file}, &slog.HandlerOptions{
+	log := slog.New(slog.NewTextHandler(teeLogWriter{stderr: stderr, file: file}, &slog.HandlerOptions{
 		Level:       logLevelFromEnv(os.Getenv("AO_LOG_LEVEL")),
 		ReplaceAttr: nameTraceLevel,
 	}))
