@@ -106,13 +106,18 @@ func newTelemetrySink(cfg config.Config, store *sqlite.Store, log *slog.Logger) 
 const writeLockHeldEvent = "ao.daemon.write_lock_held"
 
 func recordSlowWriteLocks(store *sqlite.Store, sink ports.EventSink) {
-	store.SetWriteLockObserver(func(caller string, held time.Duration) {
+	store.SetWriteLockObserver(func(caller string, held time.Duration, steps map[string]time.Duration) {
+		// Kept in the local record only: the remote allowlist does not name it.
+		stepsMS := make(map[string]int64, len(steps))
+		for name, took := range steps {
+			stepsMS[name] = took.Milliseconds()
+		}
 		sink.Emit(context.Background(), ports.TelemetryEvent{
 			Name:       writeLockHeldEvent,
 			Source:     "daemon",
 			OccurredAt: time.Now().UTC(),
 			Level:      ports.TelemetryLevelWarn,
-			Payload:    map[string]any{"caller": caller, "duration_ms": held.Milliseconds()},
+			Payload:    map[string]any{"caller": caller, "duration_ms": held.Milliseconds(), "steps_ms": stepsMS},
 		})
 	})
 }

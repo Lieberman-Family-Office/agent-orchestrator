@@ -5028,9 +5028,36 @@ func (c *Controller) hasUnexpectedRunningWorkOnStop(ctx context.Context) bool {
 // projectEvent archives one normalized provider event and applies its durable
 // projection in the same SQLite transaction.
 func (c *Controller) projectEvent(ctx context.Context, event ports.ChatEvent) (bool, bool, error) {
-	projected, err := c.archive(ctx, event, func(txCtx context.Context) error { return c.apply(txCtx, event) })
+	rootTurn := (event.Kind == ports.ChatEventTurnStarted || event.Kind == ports.ChatEventTurnCompleted) &&
+		(event.ProviderConversationID == "" || event.ProviderConversationID == c.conv.ProviderConversationID())
+	// archive holds the write lock every session shares, so whatever waits on the
+	// disk runs before it or after it.
+	var artifacts []domain.ConversationTurnArtifact
+	if event.Kind == ports.ChatEventTurnCompleted {
+		c.waitSnapshot(ctx)
+		if rootTurn {
+			artifacts = c.changedArtifacts(ctx)
+		}
+	}
+	projected, err := c.archive(ctx, event, func(txCtx context.Context) error {
+		if err := c.apply(txCtx, event); err != nil {
+			return err
+		}
+		if rootTurn && event.Kind == ports.ChatEventTurnCompleted {
+			// Best effort: a turn that ends without its artifact list still ended.
+			if err := c.recordTurnArtifacts(txCtx, event.ProviderTurnID, artifacts); err != nil {
+				c.log.Warn("turn artifacts not recorded", "session", c.sessionID, "providerTurn", event.ProviderTurnID, "error", err)
+			}
+		}
+		return nil
+	})
 	if err != nil || !projected {
 		return projected, false, err
+	}
+	if rootTurn && event.Kind == ports.ChatEventTurnStarted && event.ProviderTurnID != "" {
+		// A turn AO did not dispatch has no baseline yet, so its start is the
+		// earliest point to look.
+		c.captureArtifactBaseline(ctx, false)
 	}
 	if event.Kind == ports.ChatEventTurnCompleted && settledTurnState(event) == domain.TurnStateFailed {
 		c.reportUsageLimited(ctx, event.ProviderTurnID)
@@ -5189,10 +5216,6 @@ func (c *Controller) apply(ctx context.Context, event ports.ChatEvent) error {
 				if adoptErr != nil {
 					return errors.Errorf("adopt provider-started turn %s: %w", event.ProviderTurnID, adoptErr)
 				}
-				if rootConversation {
-					// AO did not dispatch this turn, so its start is the earliest point to look.
-					c.captureArtifactBaseline(ctx, false)
-				}
 			}
 		}
 		return nil
@@ -5231,7 +5254,6 @@ func (c *Controller) apply(ctx context.Context, event ports.ChatEvent) error {
 		return err
 
 	case ports.ChatEventTurnCompleted:
-		c.waitSnapshot(ctx)
 		message := ""
 		if event.Err != nil {
 			message = event.Err.Error()
@@ -5251,12 +5273,6 @@ func (c *Controller) apply(ctx context.Context, event ports.ChatEvent) error {
 			(event.ProviderConversationID == "" || event.ProviderConversationID == c.conv.ProviderConversationID()) {
 			if err := holds.ReleaseConversationQueueAfterTurn(ctx, c.conversation.ID, event.ProviderTurnID); err != nil {
 				return err
-			}
-		}
-		if event.ProviderConversationID == "" || event.ProviderConversationID == c.conv.ProviderConversationID() {
-			// Best effort: a turn that ends without its artifact list still ended.
-			if err := c.recordTurnArtifacts(ctx, event.ProviderTurnID); err != nil {
-				c.log.Warn("turn artifacts not recorded", "session", c.sessionID, "providerTurn", event.ProviderTurnID, "error", err)
 			}
 		}
 		if errors.Is(event.Err, ports.ErrChatAuthRequired) {

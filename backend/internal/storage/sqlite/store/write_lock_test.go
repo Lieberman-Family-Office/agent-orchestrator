@@ -61,7 +61,7 @@ func TestContextMutexReportsSlowHolderAfterRelease(t *testing.T) {
 	mutex.slowHold = 50 * time.Millisecond
 	var caller string
 	var held time.Duration
-	observe := func(c string, h time.Duration) {
+	observe := func(c string, h time.Duration, _ map[string]time.Duration) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		if err := mutex.LockContext(ctx); err != nil {
@@ -89,6 +89,35 @@ func TestContextMutexReportsSlowHolderAfterRelease(t *testing.T) {
 	release()
 	if !strings.HasPrefix(caller, "store.TestContextMutexReportsSlowHolderAfterRelease:") {
 		t.Fatalf("method value release reported caller %q", caller)
+	}
+}
+
+// Break caught: a report named the holder but not which part of its write was
+// slow, so a stall in the commit looked the same as one in a query.
+func TestContextMutexReportsStepsOfTheSlowHold(t *testing.T) {
+	mutex := newContextMutex()
+	mutex.slowHold = 50 * time.Millisecond
+	var steps map[string]time.Duration
+	observe := func(_ string, _ time.Duration, s map[string]time.Duration) { steps = s }
+	mutex.onSlow.Store(&observe)
+
+	mutex.Lock()
+	mutex.step("earlier hold")
+	mutex.Unlock()
+
+	mutex.Lock()
+	mutex.step("begin")
+	for range 2 {
+		time.Sleep(30 * time.Millisecond)
+		mutex.step("query")
+	}
+	mutex.Unlock()
+	mutex.Lock()
+	mutex.step("later hold")
+	mutex.Unlock()
+
+	if len(steps) != 2 || steps["query"] < 60*time.Millisecond || steps["begin"] >= steps["query"] {
+		t.Fatalf("steps = %v, want begin and the summed query time of the slow hold only", steps)
 	}
 }
 
