@@ -77,7 +77,7 @@ import type {
 } from "../types/conversation";
 import { sessionIsActive, type WorkspaceSummary } from "../types/workspace";
 
-import { activeTurn } from "../types/conversation";
+import { activeTurn, outlivesTurn, providerLive } from "../types/conversation";
 
 type WireSnapshot = components["schemas"]["ConversationSnapshotResponse"];
 type WireMessage = components["schemas"]["ConversationMessageResponse"];
@@ -720,6 +720,7 @@ export async function fetchPendingInteractions(sessionId: string, hostId: string
 	let first: WireSnapshot | undefined;
 	let beforeSequence: number | undefined;
 	let turnId: string | undefined;
+	let live = false;
 	for (;;) {
 		const wire = await fetchConversationWire(sessionId, hostId, { beforeSequence, limit: 500, outputLimit: 64 }, signal);
 		if (!wire?.conversationId || wire.sessionId !== sessionId || wire.mode !== "chat" || typeof wire.hasMoreBefore !== "boolean" ||
@@ -728,12 +729,15 @@ export async function fetchPendingInteractions(sessionId: string, hostId: string
 		}
 		if (!first) {
 			first = wire;
-			turnId = activeTurn(toSnapshot(wire), { controllerStopped: wire.controller === "stopped" })?.id;
+			const snapshot = toSnapshot(wire);
+			live = providerLive(snapshot);
+			turnId = activeTurn(snapshot, { controllerStopped: wire.controller === "stopped" })?.id;
 		}
 		for (const raw of wire.activities ?? []) {
 			if (raw.status !== "pending" || (raw.activityKind !== "approval" && raw.activityKind !== "user_input")) continue;
 			const item = toActivity(raw);
-			if (!(item.activityKind === "user_input" && item.detail?.persistentQuestion) && (!turnId || (item.turnId && item.turnId !== turnId))) continue;
+			const stillAnswerable = item.activityKind === "user_input" && (item.detail?.persistentQuestion || (live && outlivesTurn(item)));
+			if (!stillAnswerable && (!turnId || (item.turnId && item.turnId !== turnId))) continue;
 			pending.set(item.id, item);
 		}
 		if (!wire.hasMoreBefore) return [...pending.values()];
