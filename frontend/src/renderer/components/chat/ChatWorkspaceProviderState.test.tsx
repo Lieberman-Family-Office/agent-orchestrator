@@ -45,7 +45,7 @@ describe("background replies between prompted turns", () => {
 			latestSequence: 3,
 		};
 		render(<ChatWorkspace snapshot={snapshot} />);
-		expect(screen.getByText("The agent is waiting for your decision.")).toBeInTheDocument();
+		expect(screen.getByRole("group", { name: "Delegate the conversation HTTP layer to a new worker", description: /ao spawn .*--name http-layer/ })).toBeInTheDocument();
 	});
 
 	it.each(["running", "completed"] as const)("keeps older turnless text before the %s turn's later reply and plan", (state) => {

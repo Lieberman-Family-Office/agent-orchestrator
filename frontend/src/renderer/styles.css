@@ -4018,12 +4018,12 @@ body.is-resizing-x .session-split[data-workspace-resizing="true"] [data-slot="in
 }
 
 /* These display controls need a keyboard indicator despite global ring suppression. */
-button.automation-visibility-control:focus-visible {
+button[data-automation-visibility-control]:focus-visible {
 	outline: 2px solid var(--color-foreground) !important;
 	outline-offset: -2px !important;
 }
 @media (forced-colors: active) {
-	button.automation-visibility-control:focus-visible {
+	button[data-automation-visibility-control]:focus-visible {
 		outline-color: Highlight !important;
 	}
 }

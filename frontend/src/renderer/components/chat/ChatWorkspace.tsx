@@ -3992,7 +3992,8 @@ function AutomationMessagesToggle() {
 			aria-label={t("chat.automation.hide")}
 			aria-pressed={hidden}
 			title={t("chat.automation.hide")}
-			className="automation-visibility-control min-h-6 min-w-6 shrink-0"
+			data-automation-visibility-control=""
+			className="min-h-6 min-w-6 shrink-0"
 			onClick={() => setHidden(!hidden)}
 		>
 			{hidden ? <EyeOff aria-hidden="true" className="size-icon-sm" /> : <Eye aria-hidden="true" className="size-icon-sm" />}
@@ -7700,7 +7701,8 @@ export function Timeline({
 							<Button
 								type="button"
 								variant="link"
-								className="automation-visibility-control min-h-6 min-w-6"
+								data-automation-visibility-control=""
+								className="min-h-6 min-w-6"
 								onClick={() => {
 									scroller.current?.focus({ preventScroll: true });
 									setHideAutomationMessages(false);
