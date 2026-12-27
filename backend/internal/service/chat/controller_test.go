@@ -9739,6 +9739,32 @@ func TestAskUserReturnsTheAnswerOrSendsALateOneAsTheNextMessage(t *testing.T) {
 	})
 }
 
+func TestMoveRefusesToDiscardAHeldInterrupt(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	for _, item := range []struct{ id, target string }{{"first", ""}, {"held", "unconfirmed"}} {
+		created, err := h.st.AppendUserMessage(ctx, h.ctrl.ConversationID(), testSession, h.ctrl.Generation(), domain.ConversationMessage{
+			ID: "message-" + item.id, Text: item.id, Origin: domain.MessageOriginHuman, InterruptTargetProviderTurnID: item.target,
+		}, item.id, h.now())
+		if err != nil || !created {
+			t.Fatalf("queue %s: created=%v err=%v", item.id, created, err)
+		}
+	}
+	kept := false
+	err := h.svc.HoldChatForMove(ctx, testSession, true, func([]domain.SessionTransferMessage) error {
+		kept = true
+		return nil
+	})
+	if err == nil || kept {
+		t.Errorf("move accepted a partial queue: kept=%v err=%v", kept, err)
+	}
+	for _, id := range []string{"first", "held"} {
+		if turn, err := h.st.TurnByID(ctx, id); err != nil || turn.State != domain.TurnStateQueued {
+			t.Fatalf("move changed %s: state=%s err=%v", id, turn.State, err)
+		}
+	}
+}
+
 func TestMoveWaitsForAQuestionAndTakesTheQueueWhenStopped(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()

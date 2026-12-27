@@ -184,6 +184,12 @@ func TestAWakeThatFinishesBeforeItIsStoppedDoesNotRunAgain(t *testing.T) {
 func TestUserMessageTooLateForTheWakeRunsNextOnItsOwn(t *testing.T) {
 	r := newUserFirstRig(t, true)
 	r.provider.failWith(ports.ErrChatNoSteerableTurn)
+	created, err := r.st.AppendUserMessage(t.Context(), r.ctrl.ConversationID(), testSession, r.ctrl.Generation(), domain.ConversationMessage{
+		ID: "held-message", Text: "wait", Origin: domain.MessageOriginHuman, InterruptTargetProviderTurnID: "unconfirmed",
+	}, "held", r.now())
+	if err != nil || !created {
+		t.Fatalf("queue held interrupt: created=%v err=%v", created, err)
+	}
 
 	r.send(t, questionText, domain.MessageOriginHuman)
 	r.end(t, 1, domain.TurnStateCompleted)
@@ -584,10 +590,17 @@ func TestAMessageTheAgentTakesAsTheTurnIsBeingStoppedIsNotSentAgain(t *testing.T
 
 func TestARepeatedSteerNamesTheTurnThatTookIt(t *testing.T) {
 	r := newUserFirstRig(t, true)
-	msg := ports.ChatUserMessage{Text: questionText, ClientMessageID: "steer-1", Origin: domain.MessageOriginHuman}
+	ref := ports.ChatExcerptReference{
+		ID: "bot-reply:assistant:1", ConversationID: r.ctrl.ConversationID(), MessageID: "source-message", Revision: 3,
+		Text: "use the cache here", Snapshot: &domain.ChatExcerptSnapshot{Version: 1, RawText: "use the **cache** here", CaptureMode: "exact"},
+	}
+	msg := ports.ChatUserMessage{Text: questionText, ClientMessageID: "steer-1", Origin: domain.MessageOriginHuman, Excerpts: []ports.ChatExcerptReference{ref}}
 	first, err := r.svc.Steer(context.Background(), testSession, msg)
 	if err != nil || first.ProviderTurnID != providerTurn(1) || first.ActivityID == "" {
 		t.Fatalf("steer = %+v %v, want it in the running turn", first, err)
+	}
+	if calls := r.provider.steers(); len(calls) != 1 || !strings.Contains(calls[0].msg.Text, ref.Snapshot.RawText) {
+		t.Fatalf("V2 steer lost the reply excerpt: %+v", calls)
 	}
 	first.Replayed = true
 
