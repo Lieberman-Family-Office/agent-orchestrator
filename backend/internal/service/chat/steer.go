@@ -571,21 +571,27 @@ func deliveryUnknown(turn domain.ConversationTurn) bool {
 	return turn.State == domain.TurnStateFailed && turn.ErrorMessage == undeliveredReason
 }
 
+// Bind retries to the original selection before turning it into durable send content.
+func (c *Controller) prepareSteerSend(ctx context.Context, msg *ports.ChatUserMessage) error {
+	if len(msg.Excerpts) == 0 {
+		return nil
+	}
+	hash, err := clientPayloadHash(*msg)
+	if err != nil {
+		return err
+	}
+	msg.ClientPayloadHash = hash
+	return hydrateExcerptReferences(ctx, c, msg)
+}
+
 func (c *Controller) steerUserFirstLocked(ctx context.Context, msg ports.ChatUserMessage) (SteerOrSendResult, error) {
 	if msg.ClientMessageID != "" {
 		if result, done, err := steerOrSendReceipt(ctx, c.store, c.conversation.ID, msg, false); done {
 			return result, err
 		}
 	}
-	if len(msg.Excerpts) > 0 {
-		hash, err := clientPayloadHash(msg)
-		if err != nil {
-			return SteerOrSendResult{}, err
-		}
-		msg.ClientPayloadHash = hash
-		if err := hydrateExcerptReferences(ctx, c, &msg); err != nil {
-			return SteerOrSendResult{}, err
-		}
+	if err := c.prepareSteerSend(ctx, &msg); err != nil {
+		return SteerOrSendResult{}, err
 	}
 	turn, promoted, err := c.sendUserFirstLocked(ctx, msg)
 	return SteerOrSendResult{
@@ -824,6 +830,9 @@ func (c *Controller) steerOrSendLocked(ctx context.Context, msg ports.ChatUserMe
 		if held, err := c.queueHeld(ctx); err != nil {
 			return SteerOrSendResult{}, err
 		} else if held || c.userWaits(ctx) {
+			if err := c.prepareSteerSend(ctx, &msg); err != nil {
+				return SteerOrSendResult{}, err
+			}
 			turn, err := c.sendLocked(ctx, msg, true, nil, nil, nil)
 			return SteerOrSendResult{Turn: turn}, err
 		}
@@ -838,14 +847,13 @@ func (c *Controller) steerOrSendLocked(ctx context.Context, msg ports.ChatUserMe
 			return SteerOrSendResult{}, err
 		}
 	}
-	if c.needsEndpointRefresh() {
-		turn, err := c.sendLocked(ctx, msg, true, nil, nil, nil)
-		return SteerOrSendResult{Turn: turn}, err
+	if err := c.prepareSteerSend(ctx, &msg); err != nil {
+		return SteerOrSendResult{}, err
 	}
 
 	// A steering refusal can precede the prompt's terminal receipt. Queue until
 	// projection commits and acknowledges that receipt before starting a prompt.
-	if c.busy() {
+	if c.needsEndpointRefresh() || c.busy() {
 		turn, err := c.sendLocked(ctx, msg, true, nil, nil, nil)
 		return SteerOrSendResult{Turn: turn}, err
 	}
