@@ -93,7 +93,7 @@ func copyDatabase(ctx context.Context, db *sql.DB, target string) (err error) {
 		if wrapped, ok := raw.(tracedConn); ok {
 			raw = wrapped.sqliteConn
 		}
-		if wrapped, ok := raw.(timestampConn); ok {
+		if wrapped, ok := raw.(*timestampConn); ok {
 			raw = wrapped.sqliteConn
 		}
 		source, ok := raw.(interface {

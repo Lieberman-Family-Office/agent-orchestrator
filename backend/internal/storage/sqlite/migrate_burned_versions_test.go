@@ -378,6 +378,7 @@ var shippedMigrations = map[int64]string{
 	20261217141834809: "20261217141834809_orchestrator_digest_item_detail.sql",
 	20261217160000000: "20261217160000000_orchestrator_blocked_reports.sql",
 	20261217205044000: "20261217205044000_read_resolved_notifications.sql",
+	20261218190633118: "20261218190633118_agent_accounts_opencode.sql",
 	20261219043000000: "20261219043000000_conversation_replaced_approval_mode.sql",
 	20261219163000000: "20261219163000000_turn_finished_notifications.sql",
 	20261219170000000: "20261219170000000_notifications_revamp.sql",
@@ -401,9 +402,13 @@ var shippedMigrations = map[int64]string{
 	20261224165821249: "20261224165821249_orchestrator_open_wakes.sql",
 	20261224171214639: "20261224171214639_follow_up_turns.sql",
 	20261224200401603: "20261224200401603_transition_message_sender_name.sql",
-	20261225053208824: "20261225053208824_artifact_versions_by_artifact_id.sql",
 	20261225044714047: "20261225044714047_detached_child_run_lookup.sql",
+	20261225053208824: "20261225053208824_artifact_versions_by_artifact_id.sql",
+	20261225195901742: "20261225195901742_session_folders.sql",
+	20261225210433599: "20261225210433599_project_default_colors.sql",
 	20261226002500000: "20261226002500000_current_spanning_plan_lookup.sql",
+	20261226075709114: "20261226075709114_follow_up_requested_by.sql",
+	20261226145254391: "20261226145254391_message_sender_host.sql",
 }
 
 func TestDetachedChildRunIndexRollbackPreservesActivities(t *testing.T) {

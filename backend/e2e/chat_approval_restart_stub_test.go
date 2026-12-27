@@ -116,22 +116,7 @@ func TestFakeApprovalACP(t *testing.T) {
 }
 
 func TestInterruptSendReachesACPAndKeepsOlderQueue(t *testing.T) {
-	binDir := t.TempDir()
-	testBinary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	shim := "#!/bin/sh\ncase \"$1\" in\n  acp) exec \"$AO_E2E_TEST_BINARY\" -test.run='^TestFakeApprovalACP$' ;;\n  auth) printf '0 credentials\\n' ;;\n  --version) printf '1.0.0\\n' ;;\n  *) exit 2 ;;\nesac\n"
-	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(shim), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("OPENCODE_DATA_DIR", t.TempDir())
-	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
-	t.Setenv("AO_E2E_TEST_BINARY", testBinary)
-	t.Setenv("AO_E2E_FAKE_APPROVAL_ACP", "1")
-	callsPath := filepath.Join(t.TempDir(), "provider-calls.log")
-	t.Setenv("AO_E2E_ACP_CALLS", callsPath)
+	callsPath := useFakeApprovalAgent(t)
 	d := startDaemon(t, t.TempDir())
 	project := seedProject(t, d, "interrupt-send")
 	setPermissions(t, d, project, "default")
@@ -164,7 +149,9 @@ func TestInterruptSendReachesACPAndKeepsOlderQueue(t *testing.T) {
 	d.mustCall("POST", "/sessions/"+session+"/kill", http.StatusOK, nil, nil)
 }
 
-func setupReportACP(t *testing.T) string {
+// useFakeApprovalAgent puts an opencode shim running TestFakeApprovalACP first on PATH and
+// returns the log of the provider calls it gets.
+func useFakeApprovalAgent(t *testing.T) string {
 	t.Helper()
 	binDir := t.TempDir()
 	testBinary, err := os.Executable()
@@ -215,7 +202,7 @@ func (d *daemon) crashDaemonOnly() {
 
 func checkManualReportDelivery(t *testing.T) {
 	t.Helper()
-	callsPath := setupReportACP(t)
+	callsPath := useFakeApprovalAgent(t)
 	dataDir := t.TempDir()
 	d := startDaemon(t, dataDir)
 	project := seedProject(t, d, "manual-reports")
@@ -329,7 +316,7 @@ func checkManualReportDelivery(t *testing.T) {
 
 func TestAutoReportDeliveryReachesBusyOrchestratorAndShutsDown(t *testing.T) {
 	t.Setenv("AO_REPORT_DELIVERY", "auto")
-	callsPath := setupReportACP(t)
+	callsPath := useFakeApprovalAgent(t)
 	d := startDaemon(t, t.TempDir())
 	project := seedProject(t, d, "auto-reports")
 	setPermissions(t, d, project, "default")
@@ -386,22 +373,7 @@ func TestAutoReportDeliveryReachesBusyOrchestratorAndShutsDown(t *testing.T) {
 }
 
 func TestPendingACPApprovalSurvivesDaemonSIGKILL(t *testing.T) {
-	binDir := t.TempDir()
-	testBinary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	shim := "#!/bin/sh\ncase \"$1\" in\n  acp) exec \"$AO_E2E_TEST_BINARY\" -test.run='^TestFakeApprovalACP$' ;;\n  auth) printf '0 credentials\\n' ;;\n  --version) printf '1.0.0\\n' ;;\n  *) exit 2 ;;\nesac\n"
-	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(shim), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("OPENCODE_DATA_DIR", t.TempDir())
-	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
-	t.Setenv("AO_E2E_TEST_BINARY", testBinary)
-	t.Setenv("AO_E2E_FAKE_APPROVAL_ACP", "1")
-	callsPath := filepath.Join(t.TempDir(), "provider-calls.log")
-	t.Setenv("AO_E2E_ACP_CALLS", callsPath)
+	callsPath := useFakeApprovalAgent(t)
 
 	dataDir := t.TempDir()
 	d := startDaemon(t, dataDir)

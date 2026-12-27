@@ -269,6 +269,7 @@ export function UpdatesSection({ titleHidden }: { titleHidden?: boolean } = {}) 
 
 				{featurePr != null && (
 					<SettingsRow
+						activatesControl={false}
 						label={activeBuild
 							? t("settings.updates.onFeatureBuild", { pr: featurePr })
 							: t("settings.updates.featurePinned", { pr: featurePr })}
