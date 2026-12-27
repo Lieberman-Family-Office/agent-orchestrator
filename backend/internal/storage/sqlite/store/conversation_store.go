@@ -3359,6 +3359,7 @@ func queuedTurns(rows []gen.SelectQueuedConversationBatchRow) []domain.QueuedTur
 	return batch
 }
 
+// QueueForMove returns the entire queue in dispatch order or refuses a partial transfer.
 func (s *Store) QueueForMove(ctx context.Context, conversationID string) ([]domain.QueuedTurn, error) {
 	return s.queueForMove(ctx, s.qr, conversationID)
 }
@@ -3381,6 +3382,7 @@ func (s *Store) queueForMove(ctx context.Context, q *gen.Queries, conversationID
 	return queuedTurns(rows), nil
 }
 
+// FinishQueueMove interrupts queued turns only if they still match the saved transfer.
 func (s *Store) FinishQueueMove(ctx context.Context, conversationID string, saved []domain.QueuedTurn, now time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
