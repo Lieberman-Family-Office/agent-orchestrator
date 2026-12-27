@@ -78,6 +78,7 @@ type Store interface {
 	UpsertSessionSearchDocs(ctx context.Context, docs []domain.SessionSearchDoc) error
 	DeleteSessionSearchDocsForSource(ctx context.Context, sourceKey string) error
 	SessionSearchSourceDocs(ctx context.Context, sourceKey string) ([]domain.SessionSearchDocRef, error)
+	SessionSearchDocsByKey(ctx context.Context, sourceKey string, docKeys []string) ([]domain.SessionSearchDocRef, error)
 	SessionSearchDocFingerprint(ctx context.Context, sourceKey, docKey string, kind domain.SessionSearchKind) (int64, bool, error)
 	SessionSearchUnsupportedHarnesses(ctx context.Context) ([]string, error)
 	DeleteSessionSearchDocsByID(ctx context.Context, ids []int64) error
@@ -93,6 +94,7 @@ type Store interface {
 	ListSessionSearchConversations(ctx context.Context) ([]domain.SessionSearchConversation, error)
 	SessionSearchConversationStamps(ctx context.Context) (map[string]domain.SessionSearchConversationStamp, error)
 	SessionSearchChatContent(ctx context.Context, conversationID string) ([]domain.SessionSearchMessage, []domain.SessionSearchActivity, []string, error)
+	SessionSearchChatChanges(ctx context.Context, conversationID string, since domain.SessionSearchConversationStamp) (domain.SessionSearchChatChanges, error)
 	ResetSessionSearchIndex(ctx context.Context) error
 }
 
@@ -666,12 +668,25 @@ func (s *Service) indexChatWithStamp(ctx context.Context, conversation domain.Se
 	}
 	// The stamp is the cheap skip: if the aggregate is unchanged and the last
 	// pass succeeded, there is nothing to read.
-	if stamp != nil && hadPrevious && previous.State == domain.SessionSearchSourceActive &&
-		previous.Stamp == stampFingerprint(*stamp) {
-		return 0, nil
+	indexed := stamp != nil && hadPrevious && previous.State == domain.SessionSearchSourceActive
+	if indexed {
+		current := stampFingerprint(*stamp)
+		if previous.Stamp == current {
+			return 0, nil
+		}
+		if previous.Stamp != "" && strings.HasPrefix(current, previous.Stamp+":") {
+			// Same content, stamped before stamps ended with the structure.
+			previous.Stamp = current
+			return 0, s.store.UpsertSessionSearchSource(ctx, previous)
+		}
 	}
 	if deferChanging && stamp != nil && hadPrevious && s.deferChangingChat(conversation.ID, previous, stampFingerprint(*stamp)) {
 		return 0, nil
+	}
+	if indexed && previous.ProjectID == string(conversation.ProjectID) && previous.Harness == string(conversation.Harness) {
+		if since, ok := changedSince(previous.Stamp, *stamp); ok {
+			return s.indexChatChanges(ctx, conversation, previous, since, *stamp)
+		}
 	}
 	messages, activities, paths, err := s.store.SessionSearchChatContent(ctx, conversation.ID)
 	if err != nil {
@@ -691,8 +706,7 @@ func (s *Service) indexChatWithStamp(ctx context.Context, conversation domain.Se
 		return 0, nil
 	}
 	now := s.passTime(previous, hadPrevious)
-	docs := make([]domain.SessionSearchDoc, 0, len(messages)+len(activities)+1)
-	var highest int64
+	docs, highest := s.chatDocs(conversation, messages, activities, now)
 	// The title a person searches for is the name they see in the sidebar; the
 	// provider's thread title is the fallback when the session was never named.
 	title := truncateBytes(domain.SessionSearchTitle(conversation.DisplayName, conversation.ProviderTitle), maxTitleBytes)
@@ -721,6 +735,88 @@ func (s *Service) indexChatWithStamp(ctx context.Context, conversation domain.Se
 			IndexedAt: now,
 		})
 	}
+	// Touched paths are indexed by each file_change activity above, so one
+	// session has one path document per edit rather than a single undifferentiated
+	// list. `paths` is still part of the fingerprint: a path that disappeared from
+	// the activity list must trigger a rewrite.
+	_ = paths
+	written, err := s.writeChanged(ctx, sourceKey, docs, true)
+	if err != nil {
+		return 0, err
+	}
+	count, err := s.store.CountSessionSearchDocsForSource(ctx, sourceKey)
+	if err != nil {
+		return 0, err
+	}
+	source := domain.SessionSearchSource{
+		SourceKey:   sourceKey,
+		Kind:        domain.SessionSearchSourceChat,
+		SessionID:   string(conversation.SessionID),
+		ProjectID:   string(conversation.ProjectID),
+		Harness:     string(conversation.Harness),
+		CursorValue: highest,
+		Fingerprint: fingerprint,
+		DocCount:    count,
+		// Record the stamp this pass compared, never a locally-derived one: the
+		// sweep compares against the aggregate query's exact shape, and a stamp
+		// computed from only the rows in hand can never match it. A backfill has
+		// no stamp to record, so it stores none and the next sweep reads once,
+		// records the real one, and skips from then on.
+		Stamp:     stampValue(stamp),
+		State:     domain.SessionSearchSourceActive,
+		UpdatedAt: now,
+	}
+	if err := s.store.UpsertSessionSearchSource(ctx, source); err != nil {
+		return 0, err
+	}
+	return written, nil
+}
+
+// indexChatChanges is indexChatWithStamp for a conversation whose earlier rows
+// the index already holds: it reads and compares only the rows that may have
+// changed. Reading the whole timeline for one new message was over a gigabyte
+// for the largest chat.
+func (s *Service) indexChatChanges(ctx context.Context, conversation domain.SessionSearchConversation, source domain.SessionSearchSource, since, stamp domain.SessionSearchConversationStamp) (int, error) {
+	changes, err := s.store.SessionSearchChatChanges(ctx, conversation.ID, since)
+	if err != nil {
+		return 0, errors.Errorf("read conversation changes: %w", err)
+	}
+	now := s.passTime(source, true)
+	docs, highest := s.chatDocs(conversation, changes.Messages, changes.Activities, now)
+	keys := make([]string, 0, len(changes.MessageIDs)*maxMessageChunks+len(changes.ActivityIDs))
+	for _, id := range changes.MessageIDs {
+		for index := range maxMessageChunks {
+			keys = append(keys, chunkDocKey(id, index))
+		}
+	}
+	for _, id := range changes.ActivityIDs {
+		keys = append(keys, activityDocKey(id))
+	}
+	refs, err := s.store.SessionSearchDocsByKey(ctx, source.SourceKey, keys)
+	if err != nil {
+		return 0, err
+	}
+	written, added, removed, err := s.writeAgainst(ctx, docs, refs, true)
+	if err != nil {
+		return 0, err
+	}
+	if written+removed > 0 {
+		// Only a whole read can compute the fingerprint of what is indexed now.
+		source.Fingerprint = ""
+	}
+	source.CursorValue = max(source.CursorValue, highest)
+	source.DocCount += int64(added - removed)
+	source.Stamp = stampFingerprint(stamp)
+	source.UpdatedAt = now
+	return written, s.store.UpsertSessionSearchSource(ctx, source)
+}
+
+// chatDocs turns messages and activities into their documents, and reports the
+// highest sequence among them.
+func (s *Service) chatDocs(conversation domain.SessionSearchConversation, messages []domain.SessionSearchMessage, activities []domain.SessionSearchActivity, now time.Time) ([]domain.SessionSearchDoc, int64) {
+	sourceKey := conversationSourceKey(conversation)
+	docs := make([]domain.SessionSearchDoc, 0, len(messages)+len(activities)+1)
+	var highest int64
 	for _, message := range messages {
 		if message.Role != domain.MessageRoleUser && message.Role != domain.MessageRoleAssistant {
 			continue
@@ -760,41 +856,7 @@ func (s *Service) indexChatWithStamp(ctx context.Context, conversation domain.Se
 		docs = append(docs, doc)
 		highest = max(highest, activity.Sequence)
 	}
-	// Touched paths are indexed by each file_change activity above, so one
-	// session has one path document per edit rather than a single undifferentiated
-	// list. `paths` is still part of the fingerprint: a path that disappeared from
-	// the activity list must trigger a rewrite.
-	_ = paths
-	written, err := s.writeChanged(ctx, sourceKey, docs, true)
-	if err != nil {
-		return 0, err
-	}
-	count, err := s.store.CountSessionSearchDocsForSource(ctx, sourceKey)
-	if err != nil {
-		return 0, err
-	}
-	source := domain.SessionSearchSource{
-		SourceKey:   sourceKey,
-		Kind:        domain.SessionSearchSourceChat,
-		SessionID:   string(conversation.SessionID),
-		ProjectID:   string(conversation.ProjectID),
-		Harness:     string(conversation.Harness),
-		CursorValue: highest,
-		Fingerprint: fingerprint,
-		DocCount:    count,
-		// Record the stamp this pass compared, never a locally-derived one: the
-		// sweep compares against the aggregate query's exact shape, and a stamp
-		// computed from only the rows in hand can never match it. A backfill has
-		// no stamp to record, so it stores none and the next sweep reads once,
-		// records the real one, and skips from then on.
-		Stamp:     stampValue(stamp),
-		State:     domain.SessionSearchSourceActive,
-		UpdatedAt: now,
-	}
-	if err := s.store.UpsertSessionSearchSource(ctx, source); err != nil {
-		return 0, err
-	}
-	return written, nil
+	return docs, highest
 }
 
 // deferChangingChat reports whether a sweep should leave a changed conversation
@@ -891,7 +953,7 @@ func (s *Service) activityDoc(conversation domain.SessionSearchConversation, act
 	// agent's reply about that word. Paths live only on file changes.
 	return domain.SessionSearchDoc{
 		SourceKey: conversationSourceKey(conversation),
-		DocKey:    "activity:" + activity.ID,
+		DocKey:    activityDocKey(activity.ID),
 		SessionID: string(conversation.SessionID),
 		ProjectID: string(conversation.ProjectID),
 		Harness:   string(conversation.Harness),
@@ -969,10 +1031,41 @@ func pathsFromActivityDetail(detail string) []string {
 // source row. The sweep compares strings, so a stamp that differs in any part
 // triggers a real read.
 func stampFingerprint(stamp domain.SessionSearchConversationStamp) string {
-	witness := sha256.Sum256([]byte(stamp.Witness))
-	return fmt.Sprintf("v%d:%d:%d:%d:%d:%d:%s", indexFormatVersion,
+	return fmt.Sprintf("v%d:%d:%d:%d:%d:%d:%s:%s", indexFormatVersion,
 		stamp.MessageCount, stamp.MessageSeqMax, stamp.ActivityCount, stamp.ActivitySeqMax, stamp.UpdatedAt,
-		hex.EncodeToString(witness[:8]))
+		shortHash(stamp.Witness), stampStructure(stamp))
+}
+
+func shortHash(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:8])
+}
+
+// stampStructure identifies what decides which rows are shown and how they are
+// labelled: the witness without its last two fields, the rows' own revisions.
+func stampStructure(stamp domain.SessionSearchConversationStamp) string {
+	structure := stamp.Witness
+	for range 2 {
+		structure = structure[:max(0, strings.LastIndexByte(structure, '\x1f'))]
+	}
+	return shortHash(stamp.ConversationID + "\x1f" + structure)
+}
+
+// changedSince reads a stored stamp back as the point to read changes from. It
+// reports false when the conversation must be read whole: the stamp predates
+// the structure, the structure moved (a rollback, another branch, a rename), or
+// rows were deleted.
+func changedSince(stored string, current domain.SessionSearchConversationStamp) (domain.SessionSearchConversationStamp, bool) {
+	var since domain.SessionSearchConversationStamp
+	var version int
+	var witness, structure string
+	if _, err := fmt.Sscanf(strings.ReplaceAll(stored, ":", " "), "v%d %d %d %d %d %d %s %s", &version,
+		&since.MessageCount, &since.MessageSeqMax, &since.ActivityCount, &since.ActivitySeqMax, &since.UpdatedAt,
+		&witness, &structure); err != nil {
+		return since, false
+	}
+	return since, version == indexFormatVersion && structure == stampStructure(current) && since.UpdatedAt > 0 &&
+		current.MessageCount >= since.MessageCount && current.ActivityCount >= since.ActivityCount
 }
 
 // indexFormatVersion is the shape of the documents a Chat source produces. It
@@ -1119,6 +1212,13 @@ func (s *Service) writeChanged(ctx context.Context, sourceKey string, docs []dom
 	if err != nil {
 		return 0, err
 	}
+	written, _, _, err := s.writeAgainst(ctx, docs, refs, deleteMissing)
+	return written, err
+}
+
+// writeAgainst is writeChanged against the stored documents the caller read. It
+// also reports how many documents are new and how many it deleted.
+func (s *Service) writeAgainst(ctx context.Context, docs []domain.SessionSearchDoc, refs []domain.SessionSearchDocRef, deleteMissing bool) (written, added, removed int, err error) {
 	stored := make(map[string]domain.SessionSearchDocRef, len(refs))
 	for _, ref := range refs {
 		stored[ref.DocKey+"\x00"+string(ref.Kind)] = ref
@@ -1132,24 +1232,26 @@ func (s *Service) writeChanged(ctx context.Context, sourceKey string, docs []dom
 			if ref.Fingerprint == doc.Fingerprint() {
 				continue
 			}
+		} else {
+			added++
 		}
 		changed = append(changed, doc)
 	}
 	if err := s.writeDocs(ctx, changed); err != nil {
-		return 0, err
+		return 0, 0, 0, err
 	}
+	var missing []int64
 	if deleteMissing {
-		var removed []int64
 		for _, ref := range refs {
 			if !kept[ref.ID] {
-				removed = append(removed, ref.ID)
+				missing = append(missing, ref.ID)
 			}
 		}
-		if err := s.store.DeleteSessionSearchDocsByID(ctx, removed); err != nil {
-			return len(changed), err
+		if err := s.store.DeleteSessionSearchDocsByID(ctx, missing); err != nil {
+			return len(changed), added, 0, err
 		}
 	}
-	return len(changed), nil
+	return len(changed), added, len(missing), nil
 }
 
 // removeDeletedSessions removes the documents of sessions that were deleted.
@@ -1460,6 +1562,8 @@ func chunkOverlapStart(value string, at, overlap int) int {
 	}
 	return start
 }
+
+func activityDocKey(id string) string { return "activity:" + id }
 
 // chunkDocKey names a message's chunk: the first keeps the message's own key,
 // later ones add "#n". Match counts strip the suffix, so a long message is one

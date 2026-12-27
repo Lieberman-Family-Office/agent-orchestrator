@@ -253,6 +253,16 @@ type SessionSearchConversationStamp struct {
 	Witness string
 }
 
+// SessionSearchChatChanges is the part of a conversation that may have changed
+// since an earlier stamp. The id lists name every such row; one that is missing
+// from Messages or Activities is no longer visible.
+type SessionSearchChatChanges struct {
+	Messages    []SessionSearchMessage
+	Activities  []SessionSearchActivity
+	MessageIDs  []string
+	ActivityIDs []string
+}
+
 // SessionSearchMessage is the visible slice of one Chat message.
 type SessionSearchMessage struct {
 	ID        string

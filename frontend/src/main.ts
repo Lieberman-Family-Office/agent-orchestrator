@@ -6075,8 +6075,11 @@ void app.whenReady().then(async () => {
 	}
 	// Without a parent window, macOS runs a message box synchronously: the whole
 	// main process stops until someone answers it.
-	const showMessage = (options: Electron.MessageBoxOptions) => {
+	const showMessage = async (options: Electron.MessageBoxOptions) => {
 		const parent = mainWindow;
+		// A box on a window that is still hidden shows that window at once, before
+		// its page loads and without its saved maximized or full-screen state.
+		if (parent && !parent.isDestroyed() && !parent.isVisible()) await new Promise<void>((shown) => parent.once("show", () => shown()));
 		return parent && !parent.isDestroyed() ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options);
 	};
 	void launchQuitReceipt.windowInitialized(

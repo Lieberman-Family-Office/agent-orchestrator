@@ -2565,6 +2565,73 @@ WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
   ))
 ORDER BY conversation_activities.sequence;
 
+-- SelectConversationMessages for the given ids only.
+-- name: SelectConversationMessagesByID :many
+WITH RECURSIVE active_path(branch_id, max_sequence) AS (
+    SELECT conversations.active_branch_id, CAST(NULL AS INTEGER)
+    FROM conversations
+    WHERE conversations.id = sqlc.arg(conversation_id)
+    UNION ALL
+    SELECT branch.parent_branch_id,
+           CASE
+               WHEN path.max_sequence IS NULL THEN branch.fork_after_sequence
+               WHEN branch.fork_after_sequence < path.max_sequence THEN branch.fork_after_sequence
+               ELSE path.max_sequence
+           END
+    FROM active_path AS path
+    JOIN conversation_branches AS branch ON branch.id = path.branch_id
+    WHERE branch.parent_branch_id IS NOT NULL
+), candidates(id) AS (
+    SELECT picked.id FROM conversation_messages AS picked
+    WHERE picked.id IN (SELECT value FROM json_each(sqlc.arg(ids)))
+)
+SELECT conversation_messages.* FROM candidates
+CROSS JOIN conversation_messages ON conversation_messages.id = candidates.id
+JOIN active_path AS path ON path.branch_id = conversation_messages.branch_id
+WHERE conversation_messages.conversation_id = sqlc.arg(conversation_id)
+  AND (path.max_sequence IS NULL OR conversation_messages.sequence <= path.max_sequence)
+  AND (NOT EXISTS (
+      SELECT 1 FROM conversation_turns AS discarded
+      WHERE discarded.id = conversation_messages.turn_id
+        AND discarded.conversation_id = sqlc.arg(conversation_id)
+        AND (discarded.rolled_back_at IS NOT NULL OR discarded.state = 'cancelled'
+          OR (discarded.promoted_to_turn_id IS NOT NULL AND discarded.batched_input = 0))
+  ))
+ORDER BY conversation_messages.sequence;
+
+-- SelectConversationActivities for the given ids only.
+-- name: SelectConversationActivitiesByID :many
+WITH RECURSIVE active_path(branch_id, max_sequence) AS (
+    SELECT conversations.active_branch_id, CAST(NULL AS INTEGER)
+    FROM conversations
+    WHERE conversations.id = sqlc.arg(conversation_id)
+    UNION ALL
+    SELECT branch.parent_branch_id,
+           CASE
+               WHEN path.max_sequence IS NULL THEN branch.fork_after_sequence
+               WHEN branch.fork_after_sequence < path.max_sequence THEN branch.fork_after_sequence
+               ELSE path.max_sequence
+           END
+    FROM active_path AS path
+    JOIN conversation_branches AS branch ON branch.id = path.branch_id
+    WHERE branch.parent_branch_id IS NOT NULL
+), candidates(id) AS (
+    SELECT picked.id FROM conversation_activities AS picked
+    WHERE picked.id IN (SELECT value FROM json_each(sqlc.arg(ids)))
+)
+SELECT conversation_activities.* FROM candidates
+CROSS JOIN conversation_activities ON conversation_activities.id = candidates.id
+JOIN active_path AS path ON path.branch_id = conversation_activities.branch_id
+WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
+  AND (path.max_sequence IS NULL OR conversation_activities.sequence <= path.max_sequence)
+  AND (conversation_activities.kind = 'ao_action' OR NOT EXISTS (
+      SELECT 1 FROM conversation_turns AS discarded
+      WHERE discarded.id = conversation_activities.turn_id
+        AND discarded.conversation_id = sqlc.arg(conversation_id)
+        AND (discarded.rolled_back_at IS NOT NULL OR discarded.state = 'cancelled')
+  ))
+ORDER BY conversation_activities.sequence;
+
 -- Native replay needs complete activities only for turns it can match. Seek
 -- provider items first, then the matched turns, rather than reading every payload.
 -- name: SelectConversationReplayActivities :many

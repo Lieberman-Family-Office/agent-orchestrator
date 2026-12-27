@@ -47,11 +47,12 @@ describe("launch quit receipt", () => {
 });
 
 // Break caught: with no parent window, macOS ran the notice synchronously and
-// the main process stopped until someone clicked OK.
-it("attaches the launch notice to the main window", () => {
+// the main process stopped until someone clicked OK. Attached to a window that
+// was still hidden, it showed that window blank.
+it("attaches the launch notice to the main window once it is shown", () => {
 	const main = readFileSync(path.join(process.cwd(), "src/main.ts"), "utf8");
 	expect(main).toMatch(/previousQuit\(desktopDataDir, initialUiSettings\.locale\),\s*\(detail\) => showMessage\(/);
-	expect(main).toMatch(/const showMessage = [^;]*;\s*return parent && !parent\.isDestroyed\(\) \? dialog\.showMessageBox\(parent, options\)/);
+	expect(main).toMatch(/const showMessage = [\s\S]*?!parent\.isVisible\(\)\) await [^;]*parent\.once\("show"[^;]*;\s*return parent && !parent\.isDestroyed\(\) \? dialog\.showMessageBox\(parent, options\)/);
 });
 
 it("previews only local nonterminated sessions; missing evidence is not zero", () => {

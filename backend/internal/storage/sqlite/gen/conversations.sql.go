@@ -3833,6 +3833,87 @@ func (q *Queries) SelectConversationActivities(ctx context.Context, conversation
 	return items, nil
 }
 
+const selectConversationActivitiesByID = `-- name: SelectConversationActivitiesByID :many
+WITH RECURSIVE active_path(branch_id, max_sequence) AS (
+    SELECT conversations.active_branch_id, CAST(NULL AS INTEGER)
+    FROM conversations
+    WHERE conversations.id = ?1
+    UNION ALL
+    SELECT branch.parent_branch_id,
+           CASE
+               WHEN path.max_sequence IS NULL THEN branch.fork_after_sequence
+               WHEN branch.fork_after_sequence < path.max_sequence THEN branch.fork_after_sequence
+               ELSE path.max_sequence
+           END
+    FROM active_path AS path
+    JOIN conversation_branches AS branch ON branch.id = path.branch_id
+    WHERE branch.parent_branch_id IS NOT NULL
+), candidates(id) AS (
+    SELECT picked.id FROM conversation_activities AS picked
+    WHERE picked.id IN (SELECT value FROM json_each(?2))
+)
+SELECT conversation_activities.id, conversation_activities.conversation_id, conversation_activities.turn_id, conversation_activities.sequence, conversation_activities.revision, conversation_activities.kind, conversation_activities.status, conversation_activities.summary, conversation_activities.detail_json, conversation_activities.request_id, conversation_activities.provider_item_id, conversation_activities.created_at, conversation_activities.updated_at, conversation_activities.command_output, conversation_activities.command_output_truncated, conversation_activities.streamed_text, conversation_activities.streamed_text_truncated, conversation_activities.branch_id FROM candidates
+CROSS JOIN conversation_activities ON conversation_activities.id = candidates.id
+JOIN active_path AS path ON path.branch_id = conversation_activities.branch_id
+WHERE conversation_activities.conversation_id = ?1
+  AND (path.max_sequence IS NULL OR conversation_activities.sequence <= path.max_sequence)
+  AND (conversation_activities.kind = 'ao_action' OR NOT EXISTS (
+      SELECT 1 FROM conversation_turns AS discarded
+      WHERE discarded.id = conversation_activities.turn_id
+        AND discarded.conversation_id = ?1
+        AND (discarded.rolled_back_at IS NOT NULL OR discarded.state = 'cancelled')
+  ))
+ORDER BY conversation_activities.sequence
+`
+
+type SelectConversationActivitiesByIDParams struct {
+	ConversationID string
+	Ids            interface{}
+}
+
+// SelectConversationActivities for the given ids only.
+func (q *Queries) SelectConversationActivitiesByID(ctx context.Context, arg SelectConversationActivitiesByIDParams) ([]ConversationActivity, error) {
+	rows, err := q.db.QueryContext(ctx, selectConversationActivitiesByID, arg.ConversationID, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ConversationActivity{}
+	for rows.Next() {
+		var i ConversationActivity
+		if err := rows.Scan(
+			&i.ID,
+			&i.ConversationID,
+			&i.TurnID,
+			&i.Sequence,
+			&i.Revision,
+			&i.Kind,
+			&i.Status,
+			&i.Summary,
+			&i.DetailJson,
+			&i.RequestID,
+			&i.ProviderItemID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.CommandOutput,
+			&i.CommandOutputTruncated,
+			&i.StreamedText,
+			&i.StreamedTextTruncated,
+			&i.BranchID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const selectConversationActivitiesPage = `-- name: SelectConversationActivitiesPage :many
 WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     SELECT conversations.active_branch_id, CAST(NULL AS INTEGER)
@@ -4845,6 +4926,91 @@ ORDER BY conversation_messages.sequence
 // offset, so a multi-byte character here silently corrupts later queries.
 func (q *Queries) SelectConversationMessages(ctx context.Context, conversationID string) ([]ConversationMessage, error) {
 	rows, err := q.db.QueryContext(ctx, selectConversationMessages, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ConversationMessage{}
+	for rows.Next() {
+		var i ConversationMessage
+		if err := rows.Scan(
+			&i.ID,
+			&i.ConversationID,
+			&i.TurnID,
+			&i.Sequence,
+			&i.Revision,
+			&i.Role,
+			&i.Origin,
+			&i.Text,
+			&i.Streaming,
+			&i.ProviderItemID,
+			&i.ClientMessageID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeliveryContentJson,
+			&i.BranchID,
+			&i.ClientPayloadHash,
+			&i.SenderSessionID,
+			&i.SenderProjectID,
+			&i.SenderDisplayName,
+			&i.Continuation,
+			&i.AuthoredByUser,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const selectConversationMessagesByID = `-- name: SelectConversationMessagesByID :many
+WITH RECURSIVE active_path(branch_id, max_sequence) AS (
+    SELECT conversations.active_branch_id, CAST(NULL AS INTEGER)
+    FROM conversations
+    WHERE conversations.id = ?1
+    UNION ALL
+    SELECT branch.parent_branch_id,
+           CASE
+               WHEN path.max_sequence IS NULL THEN branch.fork_after_sequence
+               WHEN branch.fork_after_sequence < path.max_sequence THEN branch.fork_after_sequence
+               ELSE path.max_sequence
+           END
+    FROM active_path AS path
+    JOIN conversation_branches AS branch ON branch.id = path.branch_id
+    WHERE branch.parent_branch_id IS NOT NULL
+), candidates(id) AS (
+    SELECT picked.id FROM conversation_messages AS picked
+    WHERE picked.id IN (SELECT value FROM json_each(?2))
+)
+SELECT conversation_messages.id, conversation_messages.conversation_id, conversation_messages.turn_id, conversation_messages.sequence, conversation_messages.revision, conversation_messages.role, conversation_messages.origin, conversation_messages.text, conversation_messages.streaming, conversation_messages.provider_item_id, conversation_messages.client_message_id, conversation_messages.created_at, conversation_messages.updated_at, conversation_messages.delivery_content_json, conversation_messages.branch_id, conversation_messages.client_payload_hash, conversation_messages.sender_session_id, conversation_messages.sender_project_id, conversation_messages.sender_display_name, conversation_messages.continuation, conversation_messages.authored_by_user FROM candidates
+CROSS JOIN conversation_messages ON conversation_messages.id = candidates.id
+JOIN active_path AS path ON path.branch_id = conversation_messages.branch_id
+WHERE conversation_messages.conversation_id = ?1
+  AND (path.max_sequence IS NULL OR conversation_messages.sequence <= path.max_sequence)
+  AND (NOT EXISTS (
+      SELECT 1 FROM conversation_turns AS discarded
+      WHERE discarded.id = conversation_messages.turn_id
+        AND discarded.conversation_id = ?1
+        AND (discarded.rolled_back_at IS NOT NULL OR discarded.state = 'cancelled'
+          OR (discarded.promoted_to_turn_id IS NOT NULL AND discarded.batched_input = 0))
+  ))
+ORDER BY conversation_messages.sequence
+`
+
+type SelectConversationMessagesByIDParams struct {
+	ConversationID string
+	Ids            interface{}
+}
+
+// SelectConversationMessages for the given ids only.
+func (q *Queries) SelectConversationMessagesByID(ctx context.Context, arg SelectConversationMessagesByIDParams) ([]ConversationMessage, error) {
+	rows, err := q.db.QueryContext(ctx, selectConversationMessagesByID, arg.ConversationID, arg.Ids)
 	if err != nil {
 		return nil, err
 	}
