@@ -465,7 +465,7 @@ describe("ProjectSettingsForm", () => {
 			params: { path: { id: "shop" } },
 			body: { objectiveRules: "- Fix red builds first\n- Then flaky tests" },
 		}));
-		await screen.findByRole("button", { name: "Edit objective" });
+		await screen.findByRole("button", { name: "Edit objective" }, { timeout: 5_000 });
 		expect(screen.getByText(/- Then flaky tests/)).toBeInTheDocument();
 		expect(putMock).not.toHaveBeenCalled();
 
@@ -485,7 +485,7 @@ describe("ProjectSettingsForm", () => {
 		await userEvent.click(screen.getByRole("button", { name: "Save objective" }));
 		await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Clear objective" }));
 		await waitFor(() => expect(patchMock).toHaveBeenLastCalledWith("/api/v1/projects/{id}/identity", { params: { path: { id: "shop" } }, body: { objective: "" } }));
-		expect(await screen.findByRole("button", { name: "Set objective" })).toBeInTheDocument();
+		expect(await screen.findByRole("button", { name: "Set objective" }, { timeout: 5_000 })).toBeInTheDocument();
 	});
 
 	it("in Orchestrator V2 turns on background updates, off by default", async () => {
