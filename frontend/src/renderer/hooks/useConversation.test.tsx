@@ -24,6 +24,7 @@ import {
 	conversationConfigOptionsQueryKey,
 	conversationQueryKey,
 	conversationSkillsQueryKey,
+	fetchPendingInteractions,
 	isLocalConversationRefreshing,
 	refreshLocalConversationOnce,
 	refreshLocalConversationTail,
@@ -157,6 +158,22 @@ beforeEach(() => {
 	postMock.mockReset();
 	apiErrorCodeMock.mockReset().mockReturnValue(undefined);
 	apiErrorMessageMock.mockReset().mockReturnValue("failed");
+});
+
+it("keeps an unanswered ask_user in Decisions after its turn ends, but only while the provider is live", async () => {
+	const question = { turnId: "turn-1", activityKind: "user_input", status: "pending" };
+	const data = {
+		...WIRE, hasMoreBefore: false, turns: [{ id: "turn-1", state: "completed" }],
+		activities: [
+			{ ...question, id: "ask", requestId: "ao-ask-area" },
+			{ ...question, id: "expired", requestId: "turn-only" },
+			{ ...question, id: "persistent", requestId: "saved", detail: { persistentQuestion: true } },
+		],
+	};
+	getMock.mockResolvedValueOnce({ data }).mockResolvedValueOnce({ data: { ...data, controller: "stopped" } });
+	const decisions = async () => (await fetchPendingInteractions(WIRE.sessionId, undefined, new AbortController().signal)).map((item) => item.id);
+	expect(await decisions()).toEqual(["ask", "persistent"]);
+	expect(await decisions()).toEqual(["persistent"]);
 });
 
 it("renders a retained-history boundary between exchanges from the daemon snapshot", async () => {
