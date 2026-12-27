@@ -35,7 +35,7 @@ func Identities(ctx context.Context) (map[int]Identity, error) {
 			continue
 		}
 		stat, err := os.ReadFile("/proc/" + entry.Name() + "/stat")
-		if errors.Is(err, fs.ErrNotExist) {
+		if processGone(err) {
 			continue // it exited
 		}
 		if err != nil {
@@ -58,6 +58,13 @@ func Identities(ctx context.Context) (map[int]Identity, error) {
 		}
 	}
 	return out, nil
+}
+
+// processGone reports whether reading a /proc/<pid> file failed because the
+// process exited: before the open the file is missing, after it the read
+// returns ESRCH.
+func processGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
 // ownedBySelf reports whether /proc/<pid> belongs to this process's user. A
