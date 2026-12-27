@@ -129,6 +129,7 @@ func (s *Store) authenticationEvidence(ctx context.Context, conversationID, gene
 // ReconcileConversationAuthentication never infers login from a reconnect without a demand.
 func (s *Store) ReconcileConversationAuthentication(ctx context.Context, conversationID, generation, providerTurnID string, now time.Time) (*domain.ConversationAccount, error) {
 	if q, ok := ctx.Value(conversationProjectionTxKey{}).(*gen.Queries); ok {
+		defer s.writeMu.step("authentication")
 		var prepared authenticationSearch
 		if providerTurnID == "" {
 			prepared, _ = ctx.Value(authenticationPreparationKey{}).(authenticationSearch)

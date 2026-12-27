@@ -121,23 +121,31 @@ func (c *Controller) captureArtifactBaseline(ctx context.Context, replace bool) 
 	c.artifactBaseline = stamps
 }
 
-// recordTurnArtifacts stores, on the turn that just ended, the artifact files
-// it created or edited. A turn with no baseline (one AO did not see start, or a
-// daemon restart in between) records nothing rather than guessing.
-func (c *Controller) recordTurnArtifacts(ctx context.Context, providerTurnID string) error {
+// changedArtifacts lists the artifact files the turn in flight created or
+// edited. It walks the directory, so call it before taking the write lock. A
+// turn with no baseline (one AO did not see start, or a daemon restart in
+// between) lists nothing rather than guessing.
+func (c *Controller) changedArtifacts(ctx context.Context) []domain.ConversationTurnArtifact {
 	c.mu.Lock()
 	before := c.artifactBaseline
-	c.artifactBaseline = nil
 	c.mu.Unlock()
-	if before == nil || providerTurnID == "" {
+	if before == nil {
 		return nil
 	}
 	after, ok := snapshotArtifacts(ctx, c.artifactDir)
 	if !ok {
 		return nil
 	}
-	changes := turnArtifactChanges(before, after)
-	if len(changes) == 0 {
+	return turnArtifactChanges(before, after)
+}
+
+// recordTurnArtifacts stores changes on the turn that just ended and drops the
+// baseline they were compared with.
+func (c *Controller) recordTurnArtifacts(ctx context.Context, providerTurnID string, changes []domain.ConversationTurnArtifact) error {
+	c.mu.Lock()
+	c.artifactBaseline = nil
+	c.mu.Unlock()
+	if providerTurnID == "" || len(changes) == 0 {
 		return nil
 	}
 	_, err := c.store.SetTurnArtifacts(ctx, c.conversation.ID, providerTurnID, changes)

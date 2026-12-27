@@ -10,6 +10,8 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
 
@@ -89,6 +91,62 @@ func TestTurnRecordsArtifactsWrittenWithoutAProviderDiff(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("artifact %d = %+v, want %+v", i, got[i], want[i])
 		}
+	}
+}
+
+// saveBoundaryStore runs a hook on each side of the save that holds the write lock.
+type saveBoundaryStore struct {
+	*sqlite.Store
+	before, after func(method string)
+}
+
+func (s *saveBoundaryStore) ProjectProviderEvent(
+	ctx context.Context, conversationID string, session domain.SessionID,
+	generation, providerEventID, method, payloadJSON string, now time.Time,
+	project func(context.Context) error,
+) (bool, error) {
+	s.before(method)
+	projected, err := s.Store.ProjectProviderEvent(ctx, conversationID, session, generation,
+		providerEventID, method, payloadJSON, now, project)
+	s.after(method)
+	return projected, err
+}
+
+// Break caught: the artifact directory was walked inside the save, so a slow
+// disk stopped every session's writes. A file that appears after the turn's
+// start is saved, or before its end is, shows on which side the walk ran.
+func TestArtifactsAreListedOutsideTheSave(t *testing.T) {
+	var dir string
+	at := time.Date(2026, 8, 1, 9, 0, 0, 0, time.UTC)
+	h := newHarnessWithConversationAndStore(t, nil, func(s *sqlite.Store) chatsvc.Store {
+		return &saveBoundaryStore{Store: s, before: func(method string) {
+			if method == string(ports.ChatEventTurnCompleted) {
+				writeTurnArtifact(t, dir, "end-save.md", "x", at)
+			}
+		}, after: func(method string) {
+			if method == string(ports.ChatEventTurnStarted) {
+				writeTurnArtifact(t, dir, "start-save.md", "x", at)
+			}
+		}}
+	})
+	dir = artifactDirFor(t, h)
+
+	// The provider starts this turn itself. The message is saved only after the
+	// start is dealt with, so the baseline exists once it shows.
+	h.conv.emit(
+		ports.ChatEvent{Kind: ports.ChatEventTurnStarted, ProviderTurnID: "provider-turn-1"},
+		ports.ChatEvent{Kind: ports.ChatEventMessageCompleted, ProviderTurnID: "provider-turn-1", ProviderItemID: "m1", Text: "working"},
+	)
+	h.awaitSnapshot(t, func(s store.ConversationSnapshot) bool { return len(s.Messages) == 1 })
+	writeTurnArtifact(t, dir, "chart.svg", "<svg/>", at)
+	h.conv.emit(ports.ChatEvent{Kind: ports.ChatEventTurnCompleted, ProviderTurnID: "provider-turn-1", TurnState: domain.TurnStateCompleted})
+
+	snapshot := h.awaitSnapshot(t, func(s store.ConversationSnapshot) bool {
+		return len(s.Turns) == 1 && s.Turns[0].State == domain.TurnStateCompleted
+	})
+	artifacts := snapshot.Turns[0].Artifacts
+	if artifacts == nil || len(artifacts.Files) != 1 || artifacts.Files[0].Path != "chart.svg" {
+		t.Fatalf("turn artifacts = %+v, want chart.svg only", artifacts)
 	}
 }
 

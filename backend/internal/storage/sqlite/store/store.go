@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime"
 	"strings"
 	"sync"
@@ -120,8 +121,9 @@ func (s *Store) usageAllowed() bool {
 func (s *Store) SetQueueLogger(log *slog.Logger) { s.queueLog = log }
 
 // SetWriteLockObserver reports every write lock held for a second or more,
-// after it is released, with the holder's call stack.
-func (s *Store) SetWriteLockObserver(observe func(caller string, held time.Duration)) {
+// after it is released, with the holder's call stack and how long each step the
+// holder named took.
+func (s *Store) SetWriteLockObserver(observe func(caller string, held time.Duration, steps map[string]time.Duration)) {
 	s.writeMu.onSlow.Store(&observe)
 }
 
@@ -137,18 +139,21 @@ type contextMutex struct {
 	released chan struct{}
 	acquired time.Time
 	slowHold time.Duration
-	onSlow   atomic.Pointer[func(caller string, held time.Duration)]
+	onSlow   atomic.Pointer[func(caller string, held time.Duration, steps map[string]time.Duration)]
+	// steps and stepAt belong to whoever holds the lock.
+	steps  map[string]time.Duration
+	stepAt time.Time
 }
 
 func newContextMutex() *contextMutex {
-	mutex := &contextMutex{token: make(chan struct{}, 1), released: make(chan struct{}, 1), slowHold: time.Second}
+	mutex := &contextMutex{token: make(chan struct{}, 1), released: make(chan struct{}, 1), slowHold: time.Second, steps: map[string]time.Duration{}}
 	mutex.token <- struct{}{}
 	return mutex
 }
 
 func (m *contextMutex) Lock() {
 	<-m.token
-	m.acquired = time.Now()
+	m.take()
 }
 
 func (m *contextMutex) LockContext(ctx context.Context) error {
@@ -163,13 +168,31 @@ func (m *contextMutex) LockContext(ctx context.Context) error {
 			m.token <- struct{}{}
 			return err
 		}
-		m.acquired = time.Now()
+		m.take()
 		return nil
 	}
 }
 
+func (m *contextMutex) take() {
+	m.acquired = time.Now()
+	m.stepAt = m.acquired
+	clear(m.steps)
+}
+
+// step names the part of the held write that just finished, so a slow report
+// says which part was slow. Only the holder may call it.
+func (m *contextMutex) step(name string) {
+	now := time.Now()
+	m.steps[name] += now.Sub(m.stepAt)
+	m.stepAt = now
+}
+
 func (m *contextMutex) Unlock() {
 	held := time.Since(m.acquired)
+	var steps map[string]time.Duration
+	if held >= m.slowHold {
+		steps = maps.Clone(m.steps) // the next holder clears them
+	}
 	m.token <- struct{}{}
 	select {
 	case m.released <- struct{}{}:
@@ -179,7 +202,7 @@ func (m *contextMutex) Unlock() {
 		return
 	}
 	if onSlow := m.onSlow.Load(); onSlow != nil {
-		(*onSlow)(m.holder(), held)
+		(*onSlow)(m.holder(), held, steps)
 	}
 }
 
