@@ -244,6 +244,11 @@ jobs:
         run: |
           go test -v -count="$RESTARTS" -timeout=26m -run '^TestLiveReconnectLoad$' ./internal/service/chat \
             | tee "$RUNNER_TEMP/reconnect-${{ matrix.shard }}.log"
+      - name: Reattach 25 live providers after the database stalls at launch
+        working-directory: backend
+        env:
+          AO_RECONNECT_LOAD: '1'
+        run: go test -v -count=1 -timeout=10m -run '^TestLiveReconnectThroughStall$' ./internal/service/chat
       - uses: actions/upload-artifact@v4
         if: always()
         with:

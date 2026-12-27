@@ -144,13 +144,124 @@ with open(sys.argv[1], 'rb') as db:
 	}
 }
 
-func (f *reconnectFixture) service(t *testing.T, restart bool) (*chatsvc.Service, *sqlite.Store) {
-	t.Helper()
-	exe, err := os.Executable()
+// stallingStore stops answering session reads once the first claim is saved, so
+// that claim cannot be confirmed. ao.db did this for 44 s at launch on 2026-12-26.
+type stallingStore struct {
+	*sqlite.Store
+	length       time.Duration
+	once         sync.Once
+	began, ended chan struct{}
+}
+
+func (s *stallingStore) ClaimLiveChat(ctx context.Context, claim ports.LiveChatClaim, now time.Time) error {
+	err := s.Store.ClaimLiveChat(ctx, claim, now)
+	if err == nil {
+		s.once.Do(func() {
+			close(s.began)
+			time.AfterFunc(s.length, func() { close(s.ended) })
+		})
+	}
+	return err
+}
+
+func (s *stallingStore) GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	select {
+	case <-s.began:
+		select {
+		case <-s.ended:
+		case <-ctx.Done():
+			return domain.SessionRecord{}, false, fmt.Errorf("get session %s: %w", id, ctx.Err())
+		}
+	default:
+	}
+	return s.Store.GetSession(ctx, id)
+}
+
+func TestLiveReconnectThroughStall(t *testing.T) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("AO_RECONNECT_LOAD") != "1" {
+		t.Skip("GitHub-only retained-provider workload")
+	}
+	fixture := reconnectFixture{Dir: t.TempDir(), Workspace: t.TempDir(), Scale: 1}
+	t.Setenv("AO_DATA_DIR", fixture.Dir)
+	t.Setenv("AO_RUN_FILE", filepath.Join(fixture.Dir, "running.json"))
+	fixture.prepare(t)
+	// One stall ends inside the 30 s startup window, the other outlasts it.
+	for _, length := range []time.Duration{12 * time.Second, 44 * time.Second} {
+		t.Run(length.String(), func(t *testing.T) { fixture.restartThroughStall(t, length) })
+	}
+}
+
+// restartThroughStall restarts the daemon side over the same live providers and
+// requires every one to come back without a Resume.
+func (f *reconnectFixture) restartThroughStall(t *testing.T, length time.Duration) {
+	st, err := sqlite.Open(f.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	stalled := &stallingStore{Store: st, length: length, began: make(chan struct{}), ended: make(chan struct{})}
+	svc := f.serviceOver(t, true, st, stalled)
+	defer closeReconnectService(t, svc, st)
+	launcher := &reconnectLauncher{Service: svc, started: time.Now(), positions: make(map[domain.SessionID]int), queue: make([]float64, reconnectProviders)}
+	for i, h := range f.Hosts {
+		launcher.positions[h.Session] = i
+	}
+	manager := sessionmanager.New(sessionmanager.Deps{Store: stalled, Agents: launcher, Chat: launcher, DataDir: f.Dir,
+		Lifecycle: lifecycle.New(stalled, nil), ReconcileWorkers: 4, BackgroundContext: t.Context()})
+	ctx, cancel := context.WithTimeout(t.Context(), length+2*time.Minute)
+	defer cancel()
+	readiness := func() map[string][]domain.SessionID {
+		found := make(map[string][]domain.SessionID)
+		for _, h := range f.Hosts {
+			rec, ok, err := st.GetSession(t.Context(), h.Session)
+			if err != nil || !ok {
+				t.Fatalf("load session %s: %v", h.Session, err)
+			}
+			state := manager.SessionStatusReadiness(rec)
+			found[state] = append(found[state], h.Session)
+		}
+		return found
+	}
+	pass := make(chan error, 1)
+	go func() { pass <- manager.ReconcileBackground(t.Context()) }()
+	select {
+	case <-stalled.ended:
+	case <-ctx.Done():
+		t.Fatal("no claim was saved, so nothing stalled")
+	}
+	// Past the startup window every agent has been given up on, so only the
+	// background retry can bring it back.
+	if got := readiness(); length > 30*time.Second && len(got["unavailable"]) != reconnectProviders {
+		t.Fatalf("after a %s stall: %v, want all %d unavailable", length, got, reconnectProviders)
+	}
+	for got := readiness(); len(got["ready"]) != reconnectProviders; got = readiness() {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("not reconnected %s after launch: checking %v, unavailable %v", time.Since(launcher.started).Round(time.Second), got["checking"], got["unavailable"])
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	t.Logf("all %d providers reattached %s after launch in %d attempts", reconnectProviders, time.Since(launcher.started).Round(time.Second), launcher.attempts.Load())
+	if err := <-pass; err != nil {
+		t.Fatal(err)
+	}
+	f.verifyAttached(ctx, t, svc, st)
+}
+
+func (f *reconnectFixture) service(t *testing.T, restart bool) (*chatsvc.Service, *sqlite.Store) {
+	t.Helper()
 	st, err := sqlite.Open(f.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f.serviceOver(t, restart, st, st), st
+}
+
+func (f *reconnectFixture) serviceOver(t *testing.T, restart bool, st *sqlite.Store, store interface {
+	chatsvc.Store
+	chatsvc.SessionReader
+}) *chatsvc.Service {
+	t.Helper()
+	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,16 +285,16 @@ func (f *reconnectFixture) service(t *testing.T, restart bool) (*chatsvc.Service
 		},
 	}
 	var ids atomic.Uint64
-	svc := chatsvc.New(chatsvc.Options{
-		Store:    st,
+	started := time.Now().UnixNano() // Two restarts over one database must not reuse ids.
+	return chatsvc.New(chatsvc.Options{
+		Store:    store,
 		Reader:   fullSnapshotReader(st),
-		Sessions: st,
+		Sessions: store,
 		DataDir:  f.Dir,
 		Drivers:  fakeRegistry{driver: acp.New(cfg, slog.New(slog.DiscardHandler))},
 		Activity: &recordingActivity{},
-		NewID:    func() string { return fmt.Sprintf("load-%t-%d", restart, ids.Add(1)) },
+		NewID:    func() string { return fmt.Sprintf("load-%d-%d", started, ids.Add(1)) },
 	})
-	return svc, st
 }
 
 func closeReconnectService(t *testing.T, svc *chatsvc.Service, st *sqlite.Store) {

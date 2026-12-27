@@ -698,6 +698,42 @@ func TestRecoveryChecksExactPublicationAfterUncertainClaim(t *testing.T) {
 	}
 }
 
+// A stall can let a claim commit and then time out both reads that would
+// confirm it. The next attempt finds a generation it did not start from: its own.
+func TestRecoveryRecognizesItsOwnUnconfirmedClaim(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, _, _ := newLifecycleManager()
+		rec := startupChatRecord()
+		st.sessions[rec.ID] = rec
+		launcher := &claimedRecoveryLauncher{}
+		m.chat = launcher
+		attempts := 0
+		launcher.start = func(_ context.Context, cfg ChatStart) error {
+			attempts++
+			rec.Metadata.ControllerGeneration = cfg.ControllerGeneration
+			st.sessions[rec.ID] = rec
+			if attempts == 1 {
+				st.getSessionErr = context.DeadlineExceeded
+				return context.DeadlineExceeded
+			}
+			launcher.liveGeneration = cfg.ControllerGeneration
+			return nil
+		}
+		if err := m.ReconcileBackground(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		// The stall ends before the scheduler admits the next attempt.
+		m.agentOpMu.Lock()
+		st.getSessionErr = nil
+		m.agentOpMu.Unlock()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if attempts != 2 || m.SessionStatusReadiness(rec) != "ready" {
+			t.Fatalf("attempts = %d, readiness = %s, want the chat reattached", attempts, m.SessionStatusReadiness(rec))
+		}
+	})
+}
+
 func TestStartupChatCheckRetriesTransientFailure(t *testing.T) {
 	for name, cause := range map[string]error{
 		// The production failure: the check spent its deadline waiting for the writer.
