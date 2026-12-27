@@ -2,7 +2,32 @@
 
 package procmem
 
-import "testing"
+import (
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"testing"
+)
+
+// Found in CI: an unrelated process that exited between the open and the read
+// of its stat file counted as unreadable, which failed a reviewer's force-stop.
+func TestProcessExitingBeforeTheReadIsGone(t *testing.T) {
+	child := exec.Command("sleep", "600")
+	if err := child.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	stat, openErr := os.Open("/proc/" + strconv.Itoa(child.Process.Pid) + "/stat")
+	_ = child.Process.Kill()
+	_ = child.Wait()
+	if openErr != nil {
+		t.Fatalf("open stat: %v", openErr)
+	}
+	defer func() { _ = stat.Close() }()
+	if _, err := io.ReadAll(stat); !processGone(err) {
+		t.Fatalf("reading an exited process's stat = %v, want it recognized as gone", err)
+	}
+}
 
 // Parent and start time come from one /proc read; a command name with spaces
 // or parentheses must not shift the fields, and a zombie is not alive.

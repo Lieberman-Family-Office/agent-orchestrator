@@ -6378,7 +6378,7 @@ func (m *Manager) reconcileLivePass(ctx context.Context, recs []domain.SessionRe
 			continue
 		}
 		first.Add(1)
-		m.queueRecoveryLocked(ctx, rec, &first)
+		m.queueRecoveryLocked(ctx, rec, &first).keep = ctx
 	}
 	m.agentOpMu.Unlock()
 	// The first pass still waits for all initial observations. Each retry can

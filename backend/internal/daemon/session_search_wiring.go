@@ -19,9 +19,9 @@ import (
 const sessionSearchSweepInterval = 30 * time.Second
 
 // sessionSearchStartupDelay lets the daemon finish serving its first requests
-// before a backfill starts reading transcripts. On a machine with many
-// sessions, a backfill that began during boot would compete with the desktop's
-// own startup reads.
+// before a backfill starts reading transcripts. It starts once the sessions had
+// their first reconnect attempt: on a machine with many sessions, a backfill
+// during boot would compete with reconnecting agents for the disk.
 const sessionSearchStartupDelay = 5 * time.Second
 
 // sessionSearchChangingChatInterval is how often a sweep rebuilds a chat that
@@ -37,7 +37,7 @@ const sessionSearchChangingChatInterval = 3 * time.Minute
 // serves search over the sessions it can see. An index that could not be
 // opened at all leaves search off: no indexer runs, and the API answers
 // "unavailable" while every other feature works as usual.
-func startSessionSearch(ctx context.Context, store *sqlite.Store, stateDir string, logger *slog.Logger) *sessionsearch.Service {
+func startSessionSearch(ctx context.Context, store *sqlite.Store, stateDir string, reconnected <-chan struct{}, logger *slog.Logger) *sessionsearch.Service {
 	if err := store.SessionSearchUnavailable(); err != nil {
 		logger.Warn("session search is off; nothing else is affected", "reason", err)
 		return sessionsearch.New(sessionsearch.Options{Logger: logger})
@@ -55,7 +55,7 @@ func startSessionSearch(ctx context.Context, store *sqlite.Store, stateDir strin
 
 		ChangingChatInterval: sessionSearchChangingChatInterval,
 	})
-	go runSessionSearch(ctx, service, logger)
+	go runSessionSearch(ctx, service, reconnected, logger)
 	return service
 }
 
@@ -102,8 +102,13 @@ func backfill(ctx context.Context, service *sessionsearch.Service, logger *slog.
 // until ctx is cancelled. Each pass is bounded and yields, so a long backfill
 // never blocks session work. A reindex request (`ao search --reindex`) runs
 // here too, between passes, so it never overlaps one.
-func runSessionSearch(ctx context.Context, service *sessionsearch.Service, logger *slog.Logger) {
+func runSessionSearch(ctx context.Context, service *sessionsearch.Service, reconnected <-chan struct{}, logger *slog.Logger) {
 	defer sentryobs.RecoverBackground()
+	select {
+	case <-ctx.Done():
+		return
+	case <-reconnected:
+	}
 	select {
 	case <-ctx.Done():
 		return

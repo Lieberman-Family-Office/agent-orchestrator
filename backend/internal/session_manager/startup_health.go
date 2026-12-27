@@ -143,6 +143,8 @@ type recoveryCheck struct {
 	attempts          int
 	running, promoted bool
 	err               error
+	// keep is set for a startup check: later reattach attempts run under it.
+	keep context.Context
 }
 
 func canAdoptChat(rec domain.SessionRecord) bool {
@@ -174,10 +176,16 @@ func (m *Manager) manualResume(ctx context.Context, id domain.SessionID) (Restor
 	if err := ctx.Err(); err != nil {
 		return RestoreResult{}, err
 	}
-	done := m.manualRecoveries.DoChan(string(id), func() (any, error) {
+	return m.adoptChat(ctx, rec)
+}
+
+// adoptChat reattaches a chat's live provider in a fresh verification window
+// that concurrent callers share. It never launches a provider.
+func (m *Manager) adoptChat(ctx context.Context, rec domain.SessionRecord) (RestoreResult, error) {
+	done := m.manualRecoveries.DoChan(string(rec.ID), func() (any, error) {
 		recovery, cancel := context.WithTimeout(m.backgroundContext, m.statusVerificationLimit)
 		defer cancel()
-		return m.resumeAgentGuarded(recovery, id, false, nil, nil, &rec)
+		return m.resumeAgentGuarded(recovery, rec.ID, false, nil, nil, &rec)
 	})
 	select {
 	case <-ctx.Done():
@@ -191,6 +199,39 @@ func (m *Manager) manualResume(ctx context.Context, id domain.SessionID) (Restor
 			return RestoreResult{}, ports.ErrChatRecoveryInconclusive
 		}
 		return result, nil
+	}
+}
+
+const (
+	chatReattachFirstDelay = 30 * time.Second
+	chatReattachMaxDelay   = 5 * time.Minute
+)
+
+// keepReattaching retries a chat startup could not reattach in time, until it is
+// attached, stopped or refused for good. Its provider is still running, so
+// giving up left the agent unreachable until someone pressed Resume.
+func (m *Manager) keepReattaching(ctx context.Context, id domain.SessionID) {
+	for delay := chatReattachFirstDelay; ; delay = min(2*delay, chatReattachMaxDelay) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		rec, err := m.getRecord(ctx, id)
+		if errors.Is(err, ErrNotFound) {
+			return
+		}
+		if err != nil {
+			continue
+		}
+		// A resume would end an unfinished move to AO Cloud; only the user may.
+		if !canAdoptChat(rec) || rec.MoveStarted != "" || m.SessionStatusReadiness(rec) == "ready" {
+			return
+		}
+		_, err = m.adoptChat(ctx, rec)
+		if !retryableStartupChatCheck(err) && !errors.Is(err, ErrResumeInProgress) && !errors.Is(err, ErrHarnessInstallActive) {
+			return
+		}
 	}
 }
 
@@ -270,6 +311,9 @@ func (m *Manager) finishRecoveryLocked(check *recoveryCheck, err error) {
 	close(check.done)
 	if check.first != nil {
 		check.first.Done()
+	}
+	if check.keep != nil && canAdoptChat(check.rec) && retryableStartupChatCheck(err) {
+		go m.keepReattaching(check.keep, id)
 	}
 }
 

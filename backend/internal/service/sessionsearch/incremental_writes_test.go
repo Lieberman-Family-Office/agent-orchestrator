@@ -161,3 +161,73 @@ WHERE id = 'msg-3'`, testNow.Add(time.Hour)); err != nil {
 		t.Fatalf("fingerprint moved from %q to %q on a change the index cannot see", before.Fingerprint, after.Fingerprint)
 	}
 }
+
+// Found in production: one new message in a long chat re-read its whole
+// timeline, over a gigabyte for the largest. A pass now reads only the turns
+// that may have changed, and the whole chat when what is shown changed.
+func TestAPassReadsOnlyWhatChanged(t *testing.T) {
+	dir := t.TempDir()
+	store := sqlitetest.MustOpenAt(t, dir)
+	svc := sessionsearch.New(sessionsearch.Options{Store: store, Now: func() time.Time { return testNow }})
+	ctx := context.Background()
+	session := longConversation(t, store, svc)
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ao.db")+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open raw database: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := raw.Exec(query, args...); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	sweep := func() {
+		t.Helper()
+		if _, err := svc.Sweep(ctx); err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
+	}
+	found := func(word string, want int) {
+		t.Helper()
+		if got := search(t, svc, word).Results; len(got) != want {
+			t.Fatalf("%s found %d times, want %d: %s", word, len(got), want, describe(got))
+		}
+	}
+
+	// Everything so far is an hour older than the message that follows it.
+	exec(`UPDATE conversation_messages SET updated_at = ?`, testNow.Add(-time.Hour))
+	appendUserMessage(t, store, session, "conv-long", "msg-recent", "turn-recent", "look at zzrecent")
+	sweep()
+	found("zzrecent", 1)
+	found("zzbefore", 1)
+
+	// No stamp can see this edit, so the index shows whether the row was read.
+	exec(`UPDATE conversation_messages SET text = 'zzunread' WHERE id = 'msg-3'`)
+	appendUserMessage(t, store, session, "conv-long", "msg-next", "turn-next", "then zznext")
+	sweep()
+	found("zznext", 1)
+	found("zzunread", 0)
+
+	// Steering a queued message into a turn hides its own copy without touching it.
+	exec(`UPDATE conversation_turns SET state = 'completed', completed_at = ?, promoted_to_turn_id = 'turn-next' WHERE id = 'turn-queued'`, testNow)
+	addCommandActivity(t, store, "conv-long", "turn-next", "cmd-next", "go vet ./...", "zzoutput", domain.ActivityStatusCompleted)
+	sweep()
+	found("zzoutput", 1)
+	found("zzbefore", 0)
+	source, _, err := store.GetSessionSearchSource(ctx, sessionsearch.ChatSourceKey(string(session.ID)))
+	if err != nil {
+		t.Fatalf("GetSessionSearchSource: %v", err)
+	}
+	if count, err := store.CountSessionSearchDocsForSource(ctx, source.SourceKey); err != nil || count != source.DocCount {
+		t.Fatalf("recorded %d documents, the index holds %d (err %v)", source.DocCount, count, err)
+	}
+
+	// A rollback changes what is shown, so the whole chat is read again.
+	if _, err := store.RollbackTurns(ctx, "conv-long", "turn-next", testNow.Add(time.Minute)); err != nil {
+		t.Fatalf("RollbackTurns: %v", err)
+	}
+	sweep()
+	found("zznext", 0)
+	found("zzunread", 1)
+}

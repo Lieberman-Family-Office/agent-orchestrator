@@ -836,8 +836,21 @@ const sessionSearchDeleteBatch = 256
 // fingerprint), so a pass can write only what changed and delete only what
 // disappeared. It reads; it takes no write lock.
 func (s *Store) SessionSearchSourceDocs(ctx context.Context, sourceKey string) ([]domain.SessionSearchDocRef, error) {
+	return s.sessionSearchDocRefs(ctx, `source_key = ?`, sourceKey)
+}
+
+// SessionSearchDocsByKey is SessionSearchSourceDocs for the given keys only.
+func (s *Store) SessionSearchDocsByKey(ctx context.Context, sourceKey string, docKeys []string) ([]domain.SessionSearchDocRef, error) {
+	encoded, err := json.Marshal(docKeys)
+	if err != nil {
+		return nil, errors.Errorf("encode session search doc keys: %w", err)
+	}
+	return s.sessionSearchDocRefs(ctx, `source_key = ? AND doc_key IN (SELECT value FROM json_each(?))`, sourceKey, string(encoded))
+}
+
+func (s *Store) sessionSearchDocRefs(ctx context.Context, where string, args ...any) ([]domain.SessionSearchDocRef, error) {
 	rows, err := s.searchReader().QueryContext(ctx,
-		`SELECT id, doc_key, kind, fingerprint FROM session_search_docs WHERE source_key = ?`, sourceKey)
+		`SELECT id, doc_key, kind, fingerprint FROM session_search_docs WHERE `+where, args...)
 	if err != nil {
 		return nil, errors.Errorf("list session search source docs: %w", err)
 	}
@@ -1279,6 +1292,85 @@ func (s *Store) SessionSearchChatContent(ctx context.Context, conversationID str
 	return sessionSearchMessages(messages), sessionSearchActivities(activities, sorted), sessionSearchTouchedPaths(activities), nil
 }
 
+// sessionSearchOverlap is how far before the newest indexed change a partial
+// read starts. A row gets its time before its transaction gets the write lock,
+// so a later commit can carry an earlier time.
+// ponytail: an update that waits longer than this to commit is missed until the
+// chat is next read whole. Raise it if a stall ever holds writes that long.
+const sessionSearchOverlap = 10 * time.Minute
+
+// SessionSearchChatChanges is SessionSearchChatContent for the rows that may
+// have changed since an earlier stamp. It takes whole turns, because a message
+// that appears or disappears moves the anchors of its turn's activities, and the
+// turns promoted into them, whose messages the promotion hides.
+func (s *Store) SessionSearchChatChanges(ctx context.Context, conversationID string, since domain.SessionSearchConversationStamp) (domain.SessionSearchChatChanges, error) {
+	var changes domain.SessionSearchChatChanges
+	from := time.UnixMilli(since.UpdatedAt).Add(-sessionSearchOverlap).UTC().Format(time.DateTime)
+	rows, err := s.searchReader().QueryContext(ctx, `
+WITH changed AS MATERIALIZED (
+    SELECT 'message' AS kind, id, turn_id FROM conversation_messages INDEXED BY idx_conversation_messages_stamp
+    WHERE conversation_id = ?1 AND updated_at >= ?2
+    UNION
+    SELECT 'message', id, turn_id FROM conversation_messages WHERE conversation_id = ?1 AND sequence > ?3
+    UNION
+    SELECT 'activity', id, turn_id FROM conversation_activities INDEXED BY idx_conversation_activities_stamp
+    WHERE conversation_id = ?1 AND updated_at >= ?2
+    UNION
+    SELECT 'activity', id, turn_id FROM conversation_activities WHERE conversation_id = ?1 AND sequence > ?4
+), touched AS MATERIALIZED (
+    SELECT turn_id AS id FROM changed WHERE turn_id IS NOT NULL
+    UNION
+    SELECT id FROM conversation_turns WHERE promoted_to_turn_id IN (SELECT turn_id FROM changed)
+)
+SELECT kind, id FROM changed
+UNION
+SELECT 'message', id FROM conversation_messages WHERE turn_id IN (SELECT id FROM touched)
+UNION
+SELECT 'activity', id FROM conversation_activities WHERE turn_id IN (SELECT id FROM touched)`,
+		conversationID, from, since.MessageSeqMax, since.ActivitySeqMax)
+	if err != nil {
+		return changes, errors.Errorf("list session search changes: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var kind, id string
+		if err := rows.Scan(&kind, &id); err != nil {
+			return changes, errors.Errorf("scan session search change: %w", err)
+		}
+		if kind == "message" {
+			changes.MessageIDs = append(changes.MessageIDs, id)
+		} else {
+			changes.ActivityIDs = append(changes.ActivityIDs, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return changes, errors.Errorf("iterate session search changes: %w", err)
+	}
+	messageIDs, err := json.Marshal(changes.MessageIDs)
+	if err != nil {
+		return changes, errors.Errorf("encode changed message ids: %w", err)
+	}
+	activityIDs, err := json.Marshal(changes.ActivityIDs)
+	if err != nil {
+		return changes, errors.Errorf("encode changed activity ids: %w", err)
+	}
+	q := gen.New(utcTimes{s.searchReader()})
+	messageRows, err := q.SelectConversationMessagesByID(ctx, gen.SelectConversationMessagesByIDParams{ConversationID: conversationID, Ids: string(messageIDs)})
+	if err != nil {
+		return changes, errors.Errorf("read changed session search messages: %w", err)
+	}
+	messages := make([]domain.ConversationMessage, 0, len(messageRows))
+	for _, row := range messageRows {
+		messages = append(messages, messageToDomain(row))
+	}
+	activities, err := conversationActivities(q.SelectConversationActivitiesByID(ctx, gen.SelectConversationActivitiesByIDParams{ConversationID: conversationID, Ids: string(activityIDs)}))
+	if err != nil {
+		return changes, errors.Errorf("read changed session search activities: %w", err)
+	}
+	changes.Messages, changes.Activities = sessionSearchMessages(messages), sessionSearchActivities(activities, messages)
+	return changes, nil
+}
+
 // sessionSearchActivities anchors each activity at its turn's message: the last
 // one at or before it, else the turn's first. Only visible messages count, so a
 // result never points at a message the transcript cannot display.
@@ -1458,6 +1550,8 @@ SELECT c.id,
        (SELECT COUNT(*) || ':' || COALESCE(MAX(t.rolled_back_at), '') || ':' || COALESCE(MAX(t.completed_at), '')
         FROM conversation_turns t
         WHERE t.conversation_id = c.id AND (t.rolled_back_at IS NOT NULL OR t.state = 'cancelled')) || char(31) ||
+       -- The rows' own changes stay the last two fields: the indexer reads
+       -- only the changed rows when nothing before them moved.
        -- Every write to a row bumps its revision, and the newest update time is
        -- kept at full precision: the millisecond column above rounds to whole
        -- seconds, so an edit in the same second as the last pass went unseen.

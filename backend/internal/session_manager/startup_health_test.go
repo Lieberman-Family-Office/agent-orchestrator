@@ -460,6 +460,35 @@ func TestUnavailableChatResumeGetsFreshReconnectOnlyWindow(t *testing.T) {
 	})
 }
 
+// Found in production: a 44 s disk stall at launch used up every chat's 30 s
+// budget, and 21 running agents stayed disconnected until resumed by hand.
+func TestRecoveryKeepsReattachingAfterStartupGivesUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, st, rt, ws := newLifecycleManager()
+		rec := startupChatRecord()
+		st.sessions[rec.ID] = rec
+		// Startup's three attempts and the first later window all fail.
+		launcher := &flakyStartupLauncher{failures: 8, err: context.DeadlineExceeded}
+		m.chat = launcher
+		if err := m.ReconcileBackground(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if launcher.attemptCount() != 9 || m.SessionStatusReadiness(rec) != "ready" {
+			t.Fatalf("attempts = %d, readiness = %s, want the chat reattached", launcher.attemptCount(), m.SessionStatusReadiness(rec))
+		}
+		for i, attempt := range launcher.attempts {
+			if !attempt.ReconnectOnly {
+				t.Fatalf("attempt %d may launch a provider: %+v", i, attempt)
+			}
+		}
+		if rt.created != 0 || len(ws.restoreConfigs) != 0 {
+			t.Fatal("reattaching launched resources")
+		}
+	})
+}
+
 func TestRecoveryManualResumesJoinBeforeInputDrains(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, st, _, ws := newLifecycleManager()

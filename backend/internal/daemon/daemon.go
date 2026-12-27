@@ -838,6 +838,7 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
 
 	persistentHostsReconciled := make(chan struct{})
 	reviewerChatsRecovered := make(chan struct{})
+	sessionsReconciled := make(chan struct{})
 	reviewers, err := reviewer.NewResolver()
 	if err != nil {
 		stop()
@@ -1344,7 +1345,7 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
 	// Session search: a local, read-only index over past sessions. It starts
 	// its own bounded backfill and sweep, so a slow transcript read can never
 	// delay the daemon's first response.
-	sessionSearchSvc := startSessionSearch(ctx, store, cfg.StateDir, log)
+	sessionSearchSvc := startSessionSearch(ctx, store, cfg.StateDir, sessionsReconciled, log)
 	browserService := browsersvc.New(sessionSvc, browserBroker, browserAuthority)
 	browserService.UseLender(lender)
 	computerUse.UseLender(lender)
@@ -2045,6 +2046,7 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
 			if reconcileErr := sessMgr.ReconcileBackground(ctx); reconcileErr != nil {
 				log.Error("background session reconciliation on boot failed", "err", reconcileErr)
 			}
+			close(sessionsReconciled)
 			restore.done(stepSessions)
 			<-reviewerChatsRecovered
 			restore.done(stepReviewerRecovery)
