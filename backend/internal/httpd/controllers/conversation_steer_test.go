@@ -243,6 +243,7 @@ func TestSteerOrSendRouteReturnsAtomicOutcome(t *testing.T) {
 	}
 	status, body, _ := postSteerOrSend(t, svc, map[string]any{
 		"text": "correct it", "clientMessageId": "atomic-1", "senderSessionId": "worker-1",
+		"excerpts": []map[string]any{{"conversationId": "chat-1", "messageId": "m1", "revision": 2, "text": "original selection"}},
 	})
 	if status != http.StatusAccepted || body["outcome"] != "steered" || body["providerTurnId"] != "provider-turn-1" {
 		t.Fatalf("status=%d body=%v", status, body)
@@ -250,6 +251,9 @@ func TestSteerOrSendRouteReturnsAtomicOutcome(t *testing.T) {
 	if len(svc.atomicSeen) != 1 || svc.atomicSeen[0].ClientMessageID != "atomic-1" ||
 		len(svc.recoverOnly) != 1 || svc.recoverOnly[0] || svc.atomicSeen[0].SenderSessionID != "worker-1" {
 		t.Fatalf("atomic request = %+v recoverOnly=%v", svc.atomicSeen, svc.recoverOnly)
+	}
+	if refs := svc.atomicSeen[0].Excerpts; len(refs) != 1 || refs[0].MessageID != "m1" || refs[0].Revision != 2 || refs[0].Text != "original selection" {
+		t.Fatalf("steer-or-send lost the reply selection: %+v", refs)
 	}
 }
 

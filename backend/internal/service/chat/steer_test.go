@@ -421,6 +421,10 @@ func TestSteerOrSendQueuesFallbackUntilPreviousCompletion(t *testing.T) {
 	msg := ports.ChatUserMessage{
 		Text: "continue as the next turn", ClientMessageID: "atomic-race-1",
 		Origin: domain.MessageOriginHuman,
+		Excerpts: []ports.ChatExcerptReference{{
+			ID: "bot-reply:assistant:1", ConversationID: h.ctrl.ConversationID(), MessageID: "source", Revision: 1,
+			Text: "the selected line", Snapshot: &domain.ChatExcerptSnapshot{Version: 1, RawText: "the **selected** line", CaptureMode: "exact"},
+		}},
 	}
 
 	result, err := h.svc.SteerOrSend(context.Background(), testSession, msg, false)
@@ -454,8 +458,11 @@ func TestSteerOrSendQueuesFallbackUntilPreviousCompletion(t *testing.T) {
 	if !provider.acknowledged.Load() {
 		t.Fatal("fallback dispatched before the terminal receipt was acknowledged")
 	}
-	if calls := provider.sendCallCount(); calls != 2 {
-		t.Fatalf("provider send calls = %d, want initial turn plus one fallback", calls)
+	if again, err := h.svc.SteerOrSend(t.Context(), testSession, msg, false); err != nil || !again.Duplicate || again.Turn.ID != result.Turn.ID {
+		t.Fatalf("repeated fallback = %+v, %v", again, err)
+	}
+	if sent := provider.sentTexts(); len(sent) != 2 || !strings.Contains(sent[1], msg.Excerpts[0].Snapshot.RawText) {
+		t.Fatalf("want exactly one fallback with its excerpt, got %q", sent)
 	}
 }
 
