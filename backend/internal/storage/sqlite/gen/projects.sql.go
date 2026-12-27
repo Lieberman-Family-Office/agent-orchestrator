@@ -383,9 +383,10 @@ func (q *Queries) UpdateProjectSettings(ctx context.Context, arg UpdateProjectSe
 }
 
 const upsertImportedProject = `-- name: UpsertImportedProject :exec
-INSERT INTO projects (id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, root_managed)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO projects (id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, root_managed, default_color)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (id) DO UPDATE SET
+    default_color = CASE WHEN projects.default_color = '' THEN excluded.default_color ELSE projects.default_color END,
     path = excluded.path,
     repo_origin_url = excluded.repo_origin_url,
     display_name = excluded.display_name,
@@ -408,6 +409,7 @@ type UpsertImportedProjectParams struct {
 	Config        sql.NullString
 	Kind          string
 	RootManaged   int64
+	DefaultColor  string
 }
 
 func (q *Queries) UpsertImportedProject(ctx context.Context, arg UpsertImportedProjectParams) error {
@@ -421,14 +423,16 @@ func (q *Queries) UpsertImportedProject(ctx context.Context, arg UpsertImportedP
 		arg.Config,
 		arg.Kind,
 		arg.RootManaged,
+		arg.DefaultColor,
 	)
 	return err
 }
 
 const upsertProject = `-- name: UpsertProject :exec
-INSERT INTO projects (id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, root_managed)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO projects (id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, root_managed, default_color)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (id) DO UPDATE SET
+    default_color = CASE WHEN projects.default_color = '' THEN excluded.default_color ELSE projects.default_color END,
     path = excluded.path,
     repo_origin_url = excluded.repo_origin_url,
     display_name = excluded.display_name,
@@ -450,6 +454,7 @@ type UpsertProjectParams struct {
 	Config        sql.NullString
 	Kind          string
 	RootManaged   int64
+	DefaultColor  string
 }
 
 func (q *Queries) UpsertProject(ctx context.Context, arg UpsertProjectParams) error {
@@ -463,6 +468,7 @@ func (q *Queries) UpsertProject(ctx context.Context, arg UpsertProjectParams) er
 		arg.Config,
 		arg.Kind,
 		arg.RootManaged,
+		arg.DefaultColor,
 	)
 	return err
 }

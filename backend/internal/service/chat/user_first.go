@@ -43,12 +43,6 @@ func (s *Service) userFirstCheck(ctx context.Context, cfg StartConfig) func(cont
 	return func(ctx context.Context) bool { return s.v2Orchestrator(ctx, record) }
 }
 
-// steersIntoRunningTurn reports a send that would join a running turn, which waiting reports must not ride along with.
-func (s *Service) steersIntoRunningTurn(ctx context.Context, id domain.SessionID) bool {
-	controller, err := s.Controller(id)
-	return err == nil && controller.busy() && controller.putsUserFirst(ctx)
-}
-
 func (c *Controller) putsUserFirst(ctx context.Context) bool {
 	return c.userFirst != nil && c.userFirst(ctx)
 }
@@ -364,7 +358,7 @@ func (c *Controller) orderUserFirst(ctx context.Context) {
 	}
 	slices.SortStableFunc(queue, func(a, b domain.QueuedTurn) int { return rank(a) - rank(b) })
 	if after := queuedBatchIDs(queue); !slices.Equal(before, after) {
-		if err := c.store.ReorderQueuedTurns(ctx, c.conversation.ID, after); err != nil {
+		if err := c.store.ReorderQueuedBatch(ctx, c.conversation.ID, after); err != nil {
 			c.log.Warn("chat: put the user's messages first", "session", c.sessionID, "error", err)
 		}
 	}

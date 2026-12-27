@@ -3337,10 +3337,13 @@ func (s *Store) ListQueuedBatch(ctx context.Context, conversationID string, limi
 	if err != nil {
 		return nil, errors.Errorf("list queued batch: %w", err)
 	}
-	rows = queuedDispatchRows(rows)
 	if len(rows) == 0 {
 		return nil, domain.ErrNoQueuedTurn
 	}
+	return queuedTurns(queuedDispatchRows(rows)), nil
+}
+
+func queuedTurns(rows []gen.SelectQueuedConversationBatchRow) []domain.QueuedTurn {
 	batch := make([]domain.QueuedTurn, 0, len(rows))
 	for _, row := range rows {
 		batch = append(batch, domain.QueuedTurn{
@@ -3353,7 +3356,47 @@ func (s *Store) ListQueuedBatch(ctx context.Context, conversationID string, limi
 			AuthoredByUser:                row.AuthoredByUser != 0,
 		})
 	}
-	return batch, nil
+	return batch
+}
+
+func (s *Store) QueueForMove(ctx context.Context, conversationID string) ([]domain.QueuedTurn, error) {
+	return s.queueForMove(ctx, s.qr, conversationID)
+}
+
+func (s *Store) queueForMove(ctx context.Context, q *gen.Queries, conversationID string) ([]domain.QueuedTurn, error) {
+	rows, err := q.SelectQueuedConversationBatch(ctx, gen.SelectQueuedConversationBatchParams{
+		ConversationID: conversationID, AutoReportDelivery: s.autoReportDelivery, BatchLimit: -1,
+	})
+	if err != nil {
+		return nil, err
+	}
+	count, err := q.CountQueuedConversationTurns(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	// A move cannot represent a held interrupt, a reserved delivery or a suppressed report.
+	if count != int64(len(rows)) {
+		return nil, ErrQueuedTurnNotAvailable
+	}
+	return queuedTurns(rows), nil
+}
+
+func (s *Store) FinishQueueMove(ctx context.Context, conversationID string, saved []domain.QueuedTurn, now time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "finish queue move", func(q *gen.Queries) error {
+		current, err := s.queueForMove(ctx, q, conversationID)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(current, saved) {
+			return ErrQueuedTurnNotAvailable
+		}
+		_, err = q.CancelAllQueuedConversationTurns(ctx, gen.CancelAllQueuedConversationTurnsParams{
+			ConversationID: conversationID, CompletedAt: timeToNullTime(now),
+		})
+		return err
+	})
 }
 
 // Interrupt prompts remain individual priority turns; ordinary messages may batch.
@@ -3896,17 +3939,29 @@ var ErrInvalidQueuedTurnOrder = domain.ErrInvalidQueuedTurnOrder
 // ReorderQueuedTurns permutes the durable queue order by reassigning existing
 // requested_at values. The caller must pass every currently queued turn id in
 // the desired FIFO order.
-func (s *Store) ReorderQueuedTurns(
-	ctx context.Context,
-	conversationID string,
-	turnIDs []string,
-) error {
+func (s *Store) ReorderQueuedTurns(ctx context.Context, conversationID string, turnIDs []string) error {
+	return s.reorderQueuedTurns(ctx, conversationID, turnIDs, false)
+}
+
+// ReorderQueuedBatch permutes only dispatchable slots, leaving held turns in place.
+func (s *Store) ReorderQueuedBatch(ctx context.Context, conversationID string, turnIDs []string) error {
+	return s.reorderQueuedTurns(ctx, conversationID, turnIDs, true)
+}
+
+func (s *Store) reorderQueuedTurns(ctx context.Context, conversationID string, turnIDs []string, batchOnly bool) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	current, err := s.qr.SelectQueuedConversationTurnOrder(ctx, conversationID)
 	if err != nil {
 		return errors.Errorf("list queued turns for reorder: %w", err)
+	}
+	if batchOnly && len(current) > len(turnIDs) {
+		selected := make(map[string]bool, len(turnIDs))
+		for _, id := range turnIDs {
+			selected[id] = true
+		}
+		current = slices.DeleteFunc(current, func(row gen.SelectQueuedConversationTurnOrderRow) bool { return !selected[row.ID] })
 	}
 	if len(current) != len(turnIDs) {
 		return errors.Errorf("%w: got %d ids for %d queued turns", ErrInvalidQueuedTurnOrder, len(turnIDs), len(current))

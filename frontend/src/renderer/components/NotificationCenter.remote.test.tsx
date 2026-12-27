@@ -223,7 +223,7 @@ it("keeps current decisions separate from notifications across colliding hosts",
 	expect(rows.getAllByRole("button", { name: /Question.*Pick region/i })).toHaveLength(2);
 	older.focus();
 	await user.keyboard("{Enter}");
-	const card = await screen.findByRole("group", { name: "Approval request old" });
+	const card = await screen.findByRole("group", { name: "Do you want to run this command?", description: "Older fixture" });
 	await waitFor(() => expect(within(card).getByRole("button", { name: /Allow once/ })).toHaveFocus());
 	const sources = new Map<string, EventTarget>();
 	class FixtureSource extends EventTarget {
@@ -250,7 +250,7 @@ it("keeps current decisions separate from notifications across colliding hosts",
 	olderPageFails = true;
 	await user.click(approval);
 	await waitFor(() => expect(approval).toBeDisabled());
-	expect(screen.queryByRole("group", { name: "Approval request approval" })).toBeNull();
+	expect(screen.queryByRole("group", { name: "Do you want to run this command?", description: "Run fixture" })).toBeNull();
 	remoteWorkspaceFailed = true;
 	remoteSessionsReady = false;
 	view.rerender(panel());

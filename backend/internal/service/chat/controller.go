@@ -128,6 +128,9 @@ type Store interface {
 	SetQueuedComposerSwitch(ctx context.Context, conversationID, pick string) (int64, error)
 	ReleaseQueuedComposerSwitch(ctx context.Context, conversationID, pick string) error
 	ListQueuedBatch(ctx context.Context, conversationID string, limit int) ([]domain.QueuedTurn, error)
+	QueueForMove(ctx context.Context, conversationID string) ([]domain.QueuedTurn, error)
+	FinishQueueMove(ctx context.Context, conversationID string, saved []domain.QueuedTurn, now time.Time) error
+	ReorderQueuedBatch(ctx context.Context, conversationID string, turnIDs []string) error
 	ClaimQueuedBatch(ctx context.Context, conversationID string, dispatch bool, limit int, now time.Time) ([]domain.QueuedTurn, error)
 	MarkQueuedBatchStarted(ctx context.Context, conversationID string, turnIDs []string, now time.Time) error
 	CompleteQueuedBatch(ctx context.Context, conversationID string, turnIDs []string, providerTurnID, steerActivityID string, now time.Time) error

@@ -845,6 +845,7 @@ func TestPrepareTransferKeepsAChatsQuestionAndQueue(t *testing.T) {
 	rec.Mode = domain.SessionModeChat
 	rec.Activity.State = domain.ActivityWaitingInput
 	rec.Metadata.ProviderConversationID = "provider-1"
+	rec.Metadata.ControllerGeneration = "before-move"
 	store.sessions[rec.ID] = rec
 	chat := &movedChat{recordingLauncher: &recordingLauncher{}, midTurn: true, queue: []domain.SessionTransferMessage{{Text: "first", AuthoredByUser: true}, {Text: "elsewhere", ForAgent: "other-agent"}, {Text: "second", ForAgent: rec.Harness}}}
 	m.chat = chat
@@ -973,6 +974,7 @@ func TestCommitTransferRetriesTheNoteForAnotherAgent(t *testing.T) {
 	rec := store.sessions["mer-1"]
 	rec.Mode = domain.SessionModeChat
 	rec.Metadata.ProviderConversationID = "provider-1"
+	rec.Metadata.ControllerGeneration = "before-move"
 	store.sessions[rec.ID] = rec
 	waits := movedQueueRetries
 	movedQueueRetries = []time.Duration{time.Hour}

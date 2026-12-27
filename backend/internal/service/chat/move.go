@@ -213,8 +213,8 @@ func (s *Service) NoteUnsentForMove(ctx context.Context, id domain.SessionID, ke
 }
 
 func keepQueueForMove(ctx context.Context, store Store, conversationID string, messages []domain.SessionTransferMessage, keep func([]domain.SessionTransferMessage) error, now time.Time) error {
-	queued, err := store.ListQueuedBatch(ctx, conversationID, 0)
-	if err != nil && !errors.Is(err, domain.ErrNoQueuedTurn) {
+	queued, err := store.QueueForMove(ctx, conversationID)
+	if err != nil {
 		return err
 	}
 	for _, turn := range queued {
@@ -244,6 +244,5 @@ func keepQueueForMove(ctx context.Context, store Store, conversationID string, m
 	if len(queued) == 0 {
 		return nil
 	}
-	_, err = store.CancelAllQueuedTurns(ctx, conversationID, now)
-	return err
+	return store.FinishQueueMove(ctx, conversationID, queued, now)
 }

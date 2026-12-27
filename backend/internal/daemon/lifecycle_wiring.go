@@ -1015,7 +1015,7 @@ func (c chatLauncher) ChatMidTurn(ctx context.Context, id domain.SessionID) (boo
 func (c chatLauncher) HoldChatForMove(ctx context.Context, id domain.SessionID, stopTurn bool, keep func([]domain.SessionTransferMessage) error) error {
 	err := c.svc.HoldChatForMove(ctx, id, stopTurn, keep)
 	switch {
-	case errors.Is(err, chatsvc.ErrTurnRunning), errors.Is(err, chatsvc.ErrControllerHandoff) && !stopTurn:
+	case errors.Is(err, chatsvc.ErrTurnRunning), errors.Is(err, domain.ErrQueuedTurnNotAvailable), errors.Is(err, chatsvc.ErrControllerHandoff) && !stopTurn:
 		return sessionmanager.ErrTransferAgentBusy
 	case errors.Is(err, chatsvc.ErrControllerHandoff):
 		return sessionmanager.ErrInterfaceTransitionInProgress

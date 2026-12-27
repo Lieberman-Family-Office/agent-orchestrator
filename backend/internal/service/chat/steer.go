@@ -577,6 +577,16 @@ func (c *Controller) steerUserFirstLocked(ctx context.Context, msg ports.ChatUse
 			return result, err
 		}
 	}
+	if len(msg.Excerpts) > 0 {
+		hash, err := clientPayloadHash(msg)
+		if err != nil {
+			return SteerOrSendResult{}, err
+		}
+		msg.ClientPayloadHash = hash
+		if err := hydrateExcerptReferences(ctx, c, &msg); err != nil {
+			return SteerOrSendResult{}, err
+		}
+	}
 	turn, promoted, err := c.sendUserFirstLocked(ctx, msg)
 	return SteerOrSendResult{
 		Steered: promoted.ActivityID != "", Turn: turn,

@@ -1716,6 +1716,39 @@ func TestQueuedTurnPromotionReservationPreservesTheOtherQueueOrder(t *testing.T)
 	}
 }
 
+func TestQueueMoveChecksTheWholeSavedQueueBeforeCancellation(t *testing.T) {
+	s, session, conversation := conversationFixture(t)
+	ctx := t.Context()
+	if err := s.AdoptProviderTurn(ctx, conversation, session, "gen-1", "target", "provider", histClock); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SettleTurnByID(ctx, "target", domain.TurnStateInterrupted, "", histClock); err != nil {
+		t.Fatal(err)
+	}
+	appendTurn := func(id, target string) {
+		t.Helper()
+		created, err := s.AppendUserMessage(ctx, conversation, session, "gen-1", domain.ConversationMessage{
+			ID: "msg-" + id, Text: id, Origin: domain.MessageOriginHuman, InterruptTargetProviderTurnID: target,
+		}, id, histClock.Add(time.Minute))
+		if err != nil || !created {
+			t.Fatalf("append %s: created=%v err=%v", id, created, err)
+		}
+	}
+	appendTurn("ordinary", "")
+	appendTurn("priority", "provider")
+	saved, err := s.QueueForMove(ctx, conversation)
+	if err != nil || len(saved) != 2 || saved[0].TurnID != "priority" || saved[1].TurnID != "ordinary" {
+		t.Fatalf("move snapshot: %+v, %v", saved, err)
+	}
+	appendTurn("late", "")
+	if err := s.FinishQueueMove(ctx, conversation, saved, histClock); !errors.Is(err, domain.ErrQueuedTurnNotAvailable) {
+		t.Fatalf("changed queue: %v", err)
+	}
+	if got, err := s.QueueForMove(ctx, conversation); err != nil || len(got) != 3 {
+		t.Fatalf("stale move discarded messages: %+v, %v", got, err)
+	}
+}
+
 func TestReorderQueuedTurns(t *testing.T) {
 	s, session, conversation := conversationFixture(t)
 	ctx := context.Background()

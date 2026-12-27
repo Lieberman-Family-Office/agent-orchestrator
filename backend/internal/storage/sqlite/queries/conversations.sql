@@ -1911,12 +1911,16 @@ WHERE conversation_messages.conversation_id = ?
         AND conversation_turns.promotion_started_at IS NULL
   );
 
+-- name: CountQueuedConversationTurns :one
+SELECT count(*) FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
+WHERE conversation_id = ? AND state IN ('queued', 'running') AND state = 'queued';
+
 -- Current queue order for reorder validation and timestamp permutation.
 -- name: SelectQueuedConversationTurnOrder :many
 SELECT id, requested_at
-FROM conversation_turns
+FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
 WHERE conversation_id = ?
-  AND state = 'queued'
+  AND state IN ('queued', 'running') AND state = 'queued'
   AND promotion_started_at IS NULL
 ORDER BY requested_at, rowid;
 

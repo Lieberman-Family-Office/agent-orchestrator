@@ -758,6 +758,18 @@ func (q *Queries) ConversationActivityExistsForProviderItem(ctx context.Context,
 	return exists, err
 }
 
+const countQueuedConversationTurns = `-- name: CountQueuedConversationTurns :one
+SELECT count(*) FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
+WHERE conversation_id = ? AND state IN ('queued', 'running') AND state = 'queued'
+`
+
+func (q *Queries) CountQueuedConversationTurns(ctx context.Context, conversationID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countQueuedConversationTurns, conversationID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const detachPersistentConversationQuestion = `-- name: DetachPersistentConversationQuestion :execrows
 UPDATE conversation_activities
 SET detail_json = json_patch(detail_json, '{"providerPending":false}'),
@@ -6982,9 +6994,9 @@ func (q *Queries) SelectQueuedConversationMessage(ctx context.Context, arg Selec
 
 const selectQueuedConversationTurnOrder = `-- name: SelectQueuedConversationTurnOrder :many
 SELECT id, requested_at
-FROM conversation_turns
+FROM conversation_turns INDEXED BY idx_conversation_turns_active_state
 WHERE conversation_id = ?
-  AND state = 'queued'
+  AND state IN ('queued', 'running') AND state = 'queued'
   AND promotion_started_at IS NULL
 ORDER BY requested_at, rowid
 `

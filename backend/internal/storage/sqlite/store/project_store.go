@@ -24,10 +24,7 @@ func (s *Store) UpsertProject(ctx context.Context, r domain.ProjectRecord) error
 		if err != nil {
 			return err
 		}
-		if err := upsertProject(ctx, q, r, config); err != nil {
-			return err
-		}
-		return saveDefaultColorsWith(ctx, q, r)
+		return upsertProject(ctx, q, r, config)
 	})
 }
 
@@ -36,29 +33,34 @@ func (s *Store) UpsertProject(ctx context.Context, r domain.ProjectRecord) error
 func (s *Store) SaveProjectDefaultColors(ctx context.Context) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.inTx(ctx, "save project default colors", func(q *gen.Queries) error { return saveDefaultColors(ctx, q) })
+	return s.inTx(ctx, "save project default colors", func(q *gen.Queries) error { return saveDefaultColors(ctx, q, nil) })
 }
 
-// saveDefaultColorsWith keeps the default color r brings, as an imported project does, then saves the missing ones.
-func saveDefaultColorsWith(ctx context.Context, q *gen.Queries, r domain.ProjectRecord) error {
-	if r.DefaultColor != "" {
-		if err := q.SetProjectDefaultColorIfUnset(ctx, gen.SetProjectDefaultColorIfUnsetParams{DefaultColor: r.DefaultColor, ID: domain.ProjectID(r.ID)}); err != nil {
-			return err
-		}
-	}
-	return saveDefaultColors(ctx, q)
-}
-
-func saveDefaultColors(ctx context.Context, q *gen.Queries) error {
+// Include a new project's color in its initial write so the revision trigger only fires once per update.
+func saveDefaultColors(ctx context.Context, q *gen.Queries, incoming *domain.ProjectRecord) error {
 	rows, err := q.ListProjects(ctx)
 	if err != nil {
 		return err
 	}
-	projects := make([]domain.ProjectRecord, 0, len(rows))
+	projects := make([]domain.ProjectRecord, 0, len(rows)+1)
 	for _, row := range rows {
+		if incoming != nil && string(row.ID) == incoming.ID {
+			if row.DefaultColor != "" {
+				incoming.DefaultColor = row.DefaultColor
+			}
+			continue
+		}
 		projects = append(projects, projectRowFromGen(row))
 	}
+	if incoming != nil && incoming.ArchivedAt.IsZero() {
+		projects = append(projects, *incoming)
+		slices.SortFunc(projects, func(a, b domain.ProjectRecord) int { return strings.Compare(a.ID, b.ID) })
+	}
 	for id, color := range domain.NewOrchestratorDefaultColors(projects) {
+		if incoming != nil && id == incoming.ID {
+			incoming.DefaultColor = color
+			continue
+		}
 		if err := q.SetProjectDefaultColorIfUnset(ctx, gen.SetProjectDefaultColorIfUnsetParams{DefaultColor: color, ID: domain.ProjectID(id)}); err != nil {
 			return err
 		}
@@ -120,10 +122,7 @@ func (s *Store) writeWorkspaceProject(ctx context.Context, label string, r domai
 				return err
 			}
 		}
-		if err := bumpIdentityRevisionIfReposChanged(ctx, q, id, before); err != nil {
-			return err
-		}
-		return saveDefaultColorsWith(ctx, q, r)
+		return bumpIdentityRevisionIfReposChanged(ctx, q, id, before)
 	})
 }
 
@@ -177,6 +176,9 @@ func unmarshalWorkspaceRepoSetup(raw string) domain.WorkspaceRepoSetup {
 }
 
 func upsertProject(ctx context.Context, q *gen.Queries, r domain.ProjectRecord, config sql.NullString) error {
+	if err := saveDefaultColors(ctx, q, &r); err != nil {
+		return err
+	}
 	kind := r.Kind.WithDefault()
 	return q.UpsertProject(ctx, gen.UpsertProjectParams{
 		ID:            domain.ProjectID(r.ID),
@@ -188,6 +190,7 @@ func upsertProject(ctx context.Context, q *gen.Queries, r domain.ProjectRecord, 
 		Config:        config,
 		Kind:          string(kind),
 		RootManaged:   boolInt(r.RootManaged),
+		DefaultColor:  r.DefaultColor,
 	})
 }
 
@@ -231,6 +234,9 @@ func importProject(ctx context.Context, q *gen.Queries, r domain.ProjectRecord, 
 		return errors.Errorf("check imported project path conflict: %w", err)
 	}
 
+	if err := saveDefaultColors(ctx, q, &r); err != nil {
+		return err
+	}
 	kind := r.Kind.WithDefault()
 	return q.UpsertImportedProject(ctx, gen.UpsertImportedProjectParams{
 		ID:            domain.ProjectID(r.ID),
@@ -242,6 +248,7 @@ func importProject(ctx context.Context, q *gen.Queries, r domain.ProjectRecord, 
 		Config:        config,
 		Kind:          string(kind),
 		RootManaged:   boolInt(r.RootManaged),
+		DefaultColor:  r.DefaultColor,
 	})
 }
 
