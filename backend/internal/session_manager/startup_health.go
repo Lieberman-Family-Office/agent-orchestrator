@@ -145,6 +145,9 @@ type recoveryCheck struct {
 	err               error
 	// keep is set for a startup check: later reattach attempts run under it.
 	keep context.Context
+	// claim is the generation the last attempt tried to save. Only the running
+	// attempt uses it.
+	claim string
 }
 
 func canAdoptChat(rec domain.SessionRecord) bool {
@@ -389,7 +392,7 @@ func (m *Manager) runRecovery(check *recoveryCheck) {
 	rec := check.rec
 	var err error
 	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {
-		rec, err = m.recoverChatAttempt(check.ctx, rec)
+		rec, err = m.recoverChatAttempt(check)
 	} else {
 		ctx, cancel := context.WithTimeout(check.ctx, m.statusVerificationLimit)
 		err = m.checkSessionHealth(ctx, rec)
@@ -438,7 +441,8 @@ func sameRecoveryOwner(a, b domain.SessionRecord) bool {
 		b.ProvisionState.WithDefault() == domain.SessionProvisionReady
 }
 
-func (m *Manager) recoverChatAttempt(ctx context.Context, before domain.SessionRecord) (domain.SessionRecord, error) {
+func (m *Manager) recoverChatAttempt(check *recoveryCheck) (domain.SessionRecord, error) {
+	ctx, before := check.ctx, check.rec
 	deadline, _ := ctx.Deadline()
 	// Preserve time to verify a claim even when its own attempt expires.
 	remaining := time.Until(deadline) - min(time.Second, m.statusVerificationLimit/10)
@@ -451,10 +455,15 @@ func (m *Manager) recoverChatAttempt(ctx context.Context, before domain.SessionR
 	if err != nil {
 		return before, err
 	}
+	if check.claim != "" && rec.Metadata.ControllerGeneration == check.claim {
+		// The last attempt saved its claim but ran out of time to confirm it.
+		before.Metadata.ControllerGeneration = check.claim
+	}
 	if !sameRecoveryOwner(before, rec) || rec.Activity.State == domain.ActivityExited && before.Activity.State != domain.ActivityExited {
 		return rec, ErrResumeInProgress
 	}
 	generation := m.newLaunchID()
+	check.claim = generation
 	err = m.checkHealthWithGeneration(attempt, rec, generation)
 	cancel()
 	if err != nil && !retryableStartupChatCheck(err) {
