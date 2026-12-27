@@ -44,6 +44,12 @@ func TestCueReadinessFromInteractiveWindowsShell(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer ready.cleanup()
+			// AO polls this file, so the shell must be able to write it mid-read.
+			reader, err := os.Open(ready.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
 			command := "printf '%s' 'left\tright' > output"
 			want := "left\tright"
 			if choice == "powershell" || choice == "pwsh" {
