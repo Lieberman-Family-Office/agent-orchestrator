@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createDesktopQuitController, hideWindowsForQuit, type HideableWindow } from "./desktop-quit";
 
+import { readFileSync } from "node:fs";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -43,6 +44,14 @@ describe("launch quit receipt", () => {
 		expect(read).toHaveBeenCalledOnce();
 		expect(show).not.toHaveBeenCalled();
 	});
+});
+
+// Break caught: with no parent window, macOS ran the notice synchronously and
+// the main process stopped until someone clicked OK.
+it("attaches the launch notice to the main window", () => {
+	const main = readFileSync(path.join(process.cwd(), "src/main.ts"), "utf8");
+	expect(main).toMatch(/previousQuit\(desktopDataDir, initialUiSettings\.locale\),\s*\(detail\) => showMessage\(/);
+	expect(main).toMatch(/const showMessage = [^;]*;\s*return parent && !parent\.isDestroyed\(\) \? dialog\.showMessageBox\(parent, options\)/);
 });
 
 it("previews only local nonterminated sessions; missing evidence is not zero", () => {

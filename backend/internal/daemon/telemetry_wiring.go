@@ -110,7 +110,9 @@ func recordSlowWriteLocks(store *sqlite.Store, sink ports.EventSink) {
 		// Kept in the local record only: the remote allowlist does not name it.
 		stepsMS := make(map[string]int64, len(steps))
 		for name, took := range steps {
-			stepsMS[name] = took.Milliseconds()
+			if ms := took.Milliseconds(); ms > 0 {
+				stepsMS[name] = ms
+			}
 		}
 		sink.Emit(context.Background(), ports.TelemetryEvent{
 			Name:       writeLockHeldEvent,

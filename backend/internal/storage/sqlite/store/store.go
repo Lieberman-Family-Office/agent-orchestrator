@@ -121,10 +121,51 @@ func (s *Store) usageAllowed() bool {
 func (s *Store) SetQueueLogger(log *slog.Logger) { s.queueLog = log }
 
 // SetWriteLockObserver reports every write lock held for a second or more,
-// after it is released, with the holder's call stack and how long each step the
-// holder named took.
+// after it is released, with the holder's call stack and the time each statement
+// spent on the write connection meanwhile (WriteTrace).
 func (s *Store) SetWriteLockObserver(observe func(caller string, held time.Duration, steps map[string]time.Duration)) {
 	s.writeMu.onSlow.Store(&observe)
+}
+
+// SetWriteTrace installs the trace the writer's connection reports to. Call it
+// before the store is used.
+func (s *Store) SetWriteTrace(trace *WriteTrace) { s.writeMu.trace = trace }
+
+// WriteTrace adds up the time each statement spent on the write connection
+// during the current hold of the write lock. Some writers use that connection
+// without the lock, so it also shows a statement the holder had to wait for.
+type WriteTrace struct {
+	mu    sync.Mutex
+	since time.Time
+	spent map[string]time.Duration
+}
+
+// NewWriteTrace returns an empty trace.
+func NewWriteTrace() *WriteTrace { return &WriteTrace{spent: map[string]time.Duration{}} }
+
+// Add records a statement that ran from start until now. Time before the current
+// hold began is left out.
+func (t *WriteTrace) Add(name string, start time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if start.Before(t.since) {
+		start = t.since
+	}
+	t.spent[name] += time.Since(start)
+}
+
+// Steps returns the time per statement so far.
+func (t *WriteTrace) Steps() map[string]time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return maps.Clone(t.spent)
+}
+
+func (t *WriteTrace) reset(since time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.since = since
+	clear(t.spent)
 }
 
 // WriteReleased receives after a write lock is released, which is after the
@@ -140,13 +181,11 @@ type contextMutex struct {
 	acquired time.Time
 	slowHold time.Duration
 	onSlow   atomic.Pointer[func(caller string, held time.Duration, steps map[string]time.Duration)]
-	// steps and stepAt belong to whoever holds the lock.
-	steps  map[string]time.Duration
-	stepAt time.Time
+	trace    *WriteTrace
 }
 
 func newContextMutex() *contextMutex {
-	mutex := &contextMutex{token: make(chan struct{}, 1), released: make(chan struct{}, 1), slowHold: time.Second, steps: map[string]time.Duration{}}
+	mutex := &contextMutex{token: make(chan struct{}, 1), released: make(chan struct{}, 1), slowHold: time.Second, trace: NewWriteTrace()}
 	mutex.token <- struct{}{}
 	return mutex
 }
@@ -175,23 +214,14 @@ func (m *contextMutex) LockContext(ctx context.Context) error {
 
 func (m *contextMutex) take() {
 	m.acquired = time.Now()
-	m.stepAt = m.acquired
-	clear(m.steps)
-}
-
-// step names the part of the held write that just finished, so a slow report
-// says which part was slow. Only the holder may call it.
-func (m *contextMutex) step(name string) {
-	now := time.Now()
-	m.steps[name] += now.Sub(m.stepAt)
-	m.stepAt = now
+	m.trace.reset(m.acquired)
 }
 
 func (m *contextMutex) Unlock() {
 	held := time.Since(m.acquired)
 	var steps map[string]time.Duration
 	if held >= m.slowHold {
-		steps = maps.Clone(m.steps) // the next holder clears them
+		steps = m.trace.Steps() // the next holder clears them
 	}
 	m.token <- struct{}{}
 	select {

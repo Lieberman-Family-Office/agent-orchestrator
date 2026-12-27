@@ -179,7 +179,8 @@ func openWithTimestampOptions(dataDir string, opts timestampOpenOptions) (*Store
 	}
 	dsn := databaseURI(dataDir) + pragmas
 
-	writeDB, err := sql.Open(opts.driver, dsn)
+	trace := sqlitestore.NewWriteTrace()
+	writeDB, err := openTracedWriter(opts.driver, dsn, trace)
 	if err != nil {
 		return nil, errors.Errorf("open sqlite writer: %w", err)
 	}
@@ -235,6 +236,7 @@ func openWithTimestampOptions(dataDir string, opts timestampOpenOptions) (*Store
 		_ = writeDB.Close()
 		return nil, err
 	}
+	store.SetWriteTrace(trace)
 	store.StartCheckpoints(checkpointDB)
 	store.StartTimestampRepair(func(ctx context.Context) error {
 		if opts.repairDone != nil {

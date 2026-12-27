@@ -2012,7 +2012,6 @@ func (s *Store) SettleTurnWithFailureCode(
 ) error {
 	q, unlock := s.conversationWriter(ctx)
 	defer unlock()
-	defer s.writeMu.step("settle_turn")
 
 	turn, err := q.SelectConversationTurnByProviderID(ctx,
 		gen.SelectConversationTurnByProviderIDParams{
@@ -3291,7 +3290,6 @@ func (s *Store) ReleaseConversationQueue(ctx context.Context, conversationID str
 func (s *Store) ReleaseConversationQueueAfterTurn(ctx context.Context, conversationID, providerTurnID string) error {
 	q, unlock := s.conversationWriter(ctx)
 	defer unlock()
-	defer s.writeMu.step("release_queue")
 	turn, err := q.SelectConversationTurnByProviderID(ctx, gen.SelectConversationTurnByProviderIDParams{
 		ConversationID: conversationID, ProviderTurnID: providerTurnID,
 	})
@@ -4327,7 +4325,6 @@ func (s *Store) SetTurnArtifacts(
 	}
 	q, unlock := s.conversationWriter(ctx)
 	defer unlock()
-	defer s.writeMu.step("turn_artifacts")
 	rows, err := q.UpdateConversationTurnArtifacts(ctx, gen.UpdateConversationTurnArtifactsParams{
 		ArtifactsJson:  encoded,
 		ConversationID: conversationID,
@@ -4538,22 +4535,15 @@ func (s *Store) projectProviderEvent(
 		return false, errors.Errorf("begin provider event projection: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	s.writeMu.step("begin")
 	q := s.txQueries(tx)
 	projected, err := projectProviderEventTx(
 		ctx, q, utcTimes{tx}, conversationID, session, reviewID, generation,
-		providerEventID, method, payloadJSON, now, func(txCtx context.Context) error {
-			s.writeMu.step("archive")
-			return project(txCtx)
-		},
+		providerEventID, method, payloadJSON, now, project,
 	)
-	s.writeMu.step("project")
 	if err != nil {
 		return false, err
 	}
-	err = tx.Commit()
-	s.writeMu.step("commit")
-	if err != nil {
+	if err := tx.Commit(); err != nil {
 		return false, errors.Errorf("commit provider event %s: %w", method, err)
 	}
 	return projected, nil

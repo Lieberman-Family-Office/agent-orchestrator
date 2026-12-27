@@ -1,9 +1,11 @@
 package daemon
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"sync"
+	"time"
 )
 
 const (
@@ -111,6 +113,50 @@ func (d *deferredLogFile) attach(file io.Writer) {
 	d.mu.Lock()
 	d.file = file
 	d.mu.Unlock()
+}
+
+// queuedWriter writes to out from its own goroutine, so a reader that stops
+// reading never blocks the daemon. The desktop app reads stderr through a pipe,
+// and an open message box can stop it: the pipe filled, and every request that
+// logged a line then waited for someone to close the box.
+// ponytail: a full queue drops the stderr copy; daemon.log still has the line.
+type queuedWriter struct {
+	out  io.Writer
+	jobs chan func()
+}
+
+func newQueuedWriter(out io.Writer) *queuedWriter {
+	w := &queuedWriter{out: out, jobs: make(chan func(), 1024)}
+	go func() {
+		for job := range w.jobs {
+			job()
+		}
+	}()
+	return w
+}
+
+func (w *queuedWriter) Write(p []byte) (int, error) {
+	record := bytes.Clone(p) // slog reuses its buffer
+	select {
+	case w.jobs <- func() { _, _ = w.out.Write(record) }:
+	default:
+	}
+	return len(p), nil
+}
+
+// flush waits up to limit for everything queued so far to be written.
+func (w *queuedWriter) flush(limit time.Duration) {
+	done := make(chan struct{})
+	timeout := time.After(limit)
+	select {
+	case w.jobs <- func() { close(done) }:
+	case <-timeout:
+		return
+	}
+	select {
+	case <-done:
+	case <-timeout:
+	}
 }
 
 // teeLogWriter writes every record to stderr and the log file. A failing file

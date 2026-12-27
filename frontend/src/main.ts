@@ -6073,9 +6073,15 @@ void app.whenReady().then(async () => {
 				}))
 			.catch((err) => console.warn("desktop version floor check failed:", err));
 	}
+	// Without a parent window, macOS runs a message box synchronously: the whole
+	// main process stops until someone answers it.
+	const showMessage = (options: Electron.MessageBoxOptions) => {
+		const parent = mainWindow;
+		return parent && !parent.isDestroyed() ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options);
+	};
 	void launchQuitReceipt.windowInitialized(
 		() => previousQuit(desktopDataDir, initialUiSettings.locale),
-		(detail) => dialog.showMessageBox({ type: "info", message: trayCatalogs[initialUiSettings.locale]["tray.quitReceipt"], detail }),
+		(detail) => showMessage({ type: "info", message: trayCatalogs[initialUiSettings.locale]["tray.quitReceipt"], detail }),
 	);
 	// A pre-fix bundle cannot be patched retroactively. After the maintained
 	// /Applications build runs, offer to retire older AO copies that can still
@@ -6088,10 +6094,6 @@ void app.whenReady().then(async () => {
 	if (!firstRunAtLaunch) {
 		void import("./main/stale-app-copies")
 			.then(({ formatStaleAppCopies, retireStaleMacAppCopies }) => {
-				const showMessage = (options: Electron.MessageBoxOptions) => {
-					const parent = mainWindow;
-					return parent && !parent.isDestroyed() ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options);
-				};
 				return retireStaleMacAppCopies({
 					platform: process.platform,
 					isPackaged: app.isPackaged,

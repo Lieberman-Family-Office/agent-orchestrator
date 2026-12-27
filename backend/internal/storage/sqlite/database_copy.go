@@ -90,6 +90,9 @@ func copyDatabase(ctx context.Context, db *sql.DB, target string) (err error) {
 	}
 	defer func() { _ = conn.Close() }()
 	if err := conn.Raw(func(raw any) error {
+		if wrapped, ok := raw.(tracedConn); ok {
+			raw = wrapped.sqliteConn
+		}
 		if wrapped, ok := raw.(timestampConn); ok {
 			raw = wrapped.sqliteConn
 		}
