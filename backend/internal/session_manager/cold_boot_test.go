@@ -82,6 +82,35 @@ func (c *coldBootChat) RelaySessionChatTurn(_ context.Context, id domain.Session
 	return "turn-" + string(id), nil
 }
 
+type coldQueueStore struct{ *fakeStore }
+
+func (s coldQueueStore) NextQueuedTurn(context.Context, string) (domain.QueuedTurn, error) {
+	return domain.QueuedTurn{TurnID: "waiting"}, nil
+}
+
+func TestColdBootAfterFailedUpgradeDrainsOnce(t *testing.T) {
+	chat := &recordingLauncher{providerConversationID: "thread-existing"}
+	m, st, _ := newChatManager(t, chat)
+	seedChatResumeSession(st, domain.ActivityExited)
+	rec := st.sessions["mer-1"]
+	now := time.Now()
+	rec.StaleBinary = &domain.SessionStaleBinary{Version: "new", SwitchFailedAt: &now}
+	st.sessions[rec.ID] = rec
+	st.conversations[rec.ID] = domain.ConversationRecord{ID: "saved", SessionID: rec.ID}
+	m.store = coldQueueStore{st}
+	if err := m.noteResumeAfterQuit(rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := m.ResumeAfterQuit(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(chat.drained) != 1 || chat.drained[0] != rec.ID || len(chat.relayed) != 0 {
+		t.Fatalf("want one drain without a continuation, got drains=%v prompts=%v", chat.drained, chat.relayed)
+	}
+}
+
 func TestColdBootRestarts25ChatsWithoutSurvivingProviders(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

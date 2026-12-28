@@ -5331,7 +5331,8 @@ func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, r
 	}
 	result, err = m.resumeAgentRecordWithPolicy(ctx, "resume agent", rec,
 		requireNativeHistory || (rec.StaleBinary != nil && rec.StaleBinary.SwitchFailedAt != nil))
-	if err == nil && m.chat != nil && domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat &&
+	// Cold recovery owns the drain and decides whether a continuation is still needed.
+	if err == nil && !ports.IsColdStart(ctx) && m.chat != nil && domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat &&
 		rec.StaleBinary != nil && rec.StaleBinary.SwitchFailedAt != nil {
 		// A failed move to a new release kept the user's queued messages for
 		// this start; deliver them now, as a wake would.

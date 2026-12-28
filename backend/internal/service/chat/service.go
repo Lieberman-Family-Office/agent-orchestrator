@@ -1596,9 +1596,11 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	// First-start intake and queues owned by a wake or switch survive by design.
 	// On the same provider branch, intake still waiting behind a usage limit also
 	// survives so the replacement can use the normal queue release path.
+	// A failed upgrade also marks a cold start as a wake. Its queue still
+	// needs delivery checks before the restart sweep can drain it.
 	if !liveReconnect && cfg.ProviderHandoff == nil &&
 		owner.Kind != domain.ConversationOwnerReview &&
-		!queuedBeforeFirstController && !preserveUndispatchedQueue {
+		(coldStart || (!queuedBeforeFirstController && !preserveUndispatchedQueue)) {
 		if err := s.settleOrphanedWork(ctx, cfg.SessionID, conversation.ID, resumingActiveBranch && !freshReplacement); err != nil {
 			return nil, errors.Join(err, cleanupUnpublishedConversation(conv, false))
 		}
