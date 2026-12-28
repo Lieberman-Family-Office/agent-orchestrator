@@ -177,6 +177,60 @@ func (s *stallingStore) GetSession(ctx context.Context, id domain.SessionID) (do
 	return s.Store.GetSession(ctx, id)
 }
 
+func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
+	for _, method := range []string{"plain", "steer-or-send"} {
+		t.Run(method, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			st := openStore(t)
+			provider := newSteerRecorder()
+			rec, found, err := st.GetSession(ctx, testSession)
+			if err != nil || !found {
+				t.Fatalf("read session: %v", err)
+			}
+			rec.Metadata.ProviderConversationID = provider.ProviderConversationID()
+			rec.Activity.State = domain.ActivityIdle
+			if err := st.UpdateSession(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+			var ids atomic.Int64
+			svc := chatsvc.New(chatsvc.Options{Store: st, Sessions: st, Reader: fullSnapshotReader(st),
+				Drivers: fakeRegistry{driver: fakeDriver{conv: provider}}, NewID: func() string { return fmt.Sprint(ids.Add(1)) }})
+			defer svc.StopAll(context.Background())
+			launcher := &reconnectLauncher{Service: svc}
+			mgr := sessionmanager.New(sessionmanager.Deps{Store: st, Agents: launcher, Chat: launcher,
+				Lifecycle: lifecycle.New(st, nil), DataDir: t.TempDir(), BackgroundContext: ctx})
+			if err := mgr.ReconcileStartupSafety(ctx); err != nil {
+				t.Fatal(err)
+			}
+			sent := make(chan error, 1)
+			go func() {
+				if method == "plain" {
+					sent <- mgr.Send(ctx, testSession, "early", nil)
+					return
+				}
+				_, err := svc.SteerOrSend(ctx, testSession, ports.ChatUserMessage{Text: "early", ClientMessageID: "once"}, false)
+				sent <- err
+			}()
+			select {
+			case err := <-sent:
+				t.Fatalf("send returned before startup could attach the controller: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			if _, err := svc.Start(ctx, chatsvc.StartConfig{SessionID: testSession, ProjectID: testProject,
+				Harness: domain.HarnessCodex, WorkspacePath: t.TempDir(), ProviderConversationID: rec.Metadata.ProviderConversationID}); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.ReconcileBackground(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-sent; err != nil || provider.sendCallCount() != 1 {
+				t.Fatalf("early send: %v, provider calls: %d, want one", err, provider.sendCallCount())
+			}
+		})
+	}
+}
+
 func TestLiveReconnectThroughStall(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("AO_RECONNECT_LOAD") != "1" {
 		t.Skip("GitHub-only retained-provider workload")

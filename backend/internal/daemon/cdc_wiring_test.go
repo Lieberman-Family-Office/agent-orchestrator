@@ -1,10 +1,49 @@
 package daemon
 
 import (
+	"context"
+	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
+
+func TestLiveCDCDoesNotPruneBeforeSessionRecovery(t *testing.T) {
+	st := sqlitetest.MustOpen(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	now := time.Now().UTC()
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "proj", Path: t.TempDir(), RegisteredAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-2 * cdc.DefaultRetention)
+	row, err := st.CreateSession(ctx, domain.SessionRecord{ProjectID: "proj", Kind: domain.KindWorker,
+		Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: old}, CreatedAt: old, UpdatedAt: old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipe, err := startCDC(ctx, st, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); _ = pipe.Stop() }()
+	changed := pipe.sessionChanges()
+	row.UpdatedAt, row.Activity.State = now, domain.ActivityActive
+	if err := st.UpdateSession(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-changed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recovery blocked live CDC")
+	}
+	if events, err := st.EventsAfter(ctx, 0, 10); err != nil || len(events) != 2 {
+		t.Fatalf("before recovery: got %d events, want both the old and live row: %v", len(events), err)
+	}
+}
 
 // sessionChanges wakes a resting loop for each session created or updated,
 // coalesced, and ignores every other event.

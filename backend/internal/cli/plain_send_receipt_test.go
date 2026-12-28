@@ -29,6 +29,8 @@ func TestPlainSendReceipt(t *testing.T) {
 		{"reflected diagnostic code", `{"code":"synthetic-canary","requestId":"content","message":"synthetic-canary-content"}`, "unknown", 409},
 		{"reflected request ID", `{"code":"SESSION_COMPOSER_BUSY","requestId":"synthetic-canary"}`, "refused", 409},
 		{"operation in progress", `{"code":"SESSION_OPERATION_IN_PROGRESS"}`, "refused", 409},
+		{"controller not ready", `{"code":"CHAT_CONTROLLER_NOT_READY"}`, "refused", 409},
+		{"controller server error", `{"code":"CHAT_CONTROLLER_NOT_READY"}`, "unknown", 500},
 		{"wrong session", `{"ok":true,"sessionId":"s2","state":"accepted"}`, "unknown", 200},
 		{"missing session", `{"ok":true,"state":"accepted"}`, "unknown", 200},
 		{"missing ok", `{"sessionId":"s1","state":"accepted"}`, "unknown", 200},
