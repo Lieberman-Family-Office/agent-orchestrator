@@ -55,7 +55,7 @@ case "$1" in
   else
    printf '%s\n' '{"loggedIn":false,"apiProvider":"firstParty"}'
   fi ;;
- --version) printf '2.1.12 (Claude Code)\n' ;;
+ --version) printf '2.1.327 (Claude Code)\n' ;;
  *) exit 2 ;;
 esac
 `,

@@ -18,10 +18,8 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import {
 	Dialog,
 	DialogContent,
-	DialogHeader,
 	DialogTitle,
 	settingsDialogBodyClass,
-	settingsDialogContentClass,
 	settingsDialogHeaderClass,
 } from "./ui/dialog";
 import { SettingsOptionMenu } from "./settings/SettingsOptionMenu";
@@ -381,15 +379,15 @@ export function CreateCueDialog({ projectId, open, onOpenChange, onClosed }: {
 	const [busy, setBusy] = useState(false);
 	return (
 		<Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
-			<DialogContent showCloseButton={false} aria-describedby={undefined} className={settingsDialogContentClass}
+			<DialogContent showCloseButton={false} aria-describedby={undefined} size="settings"
 				onCloseAutoFocus={(event) => {
 					if (!onClosed) return;
 					event.preventDefault();
 					onClosed();
 				}}>
-				<DialogHeader className={settingsDialogHeaderClass}>
-					<DialogTitle className="settings-dialog-title">{t("cues.newCue")}</DialogTitle>
-				</DialogHeader>
+				<div className={settingsDialogHeaderClass}>
+					<DialogTitle>{t("cues.newCue")}</DialogTitle>
+				</div>
 				{open ? <div className={settingsDialogBodyClass}>
 					<CuesSettings projectId={projectId} createOnly onBusyChange={setBusy}
 						onCreated={() => onOpenChange(false)} onCancel={() => onOpenChange(false)} />

@@ -100,6 +100,9 @@ vi.mock("../hooks/useWorkspaceQuery", () => ({
 		loadedSessionHostIds: remoteSessionsReady ? ["host-a", "host-b"] : ["host-b"], refetch: vi.fn(),
 	}),
 	workspaceQueryKey: ["workspaces"],
+	workspaceQueryKeyForHost: (hostId?: string) => (hostId ? ["remote-workspaces", hostId] : ["workspaces"]),
+	cloudSessionsQueryKey: ["cloud-sessions"],
+	cachedRemoteWorkspaces: () => undefined,
 }));
 vi.mock("../hooks/useCloudNotifications", () => ({
 	useCloudNotifications: () => ({ data: { items: [], unreadCount: 0 }, unreadCount: 0, isLoading: false, markAllRead: vi.fn() }),
@@ -158,6 +161,7 @@ it("combines unread counts while keeping equal notification and session IDs tied
 	expect(mocks.navigate).toHaveBeenCalledWith({
 		to: "/host/$hostId/project/$projectId/session/$sessionId",
 		params: { hostId: "host-b", projectId: "same-project", sessionId: "same-session" },
+		state: { inputNotification: { sessionId: "remote:host-b:same-session", nonce: expect.any(String) } },
 	});
 
 	await user.click(screen.getByRole("button", { name: "3 unread notifications" }));
@@ -219,7 +223,7 @@ it("keeps current decisions separate from notifications across colliding hosts",
 	expect(rows.getAllByRole("button", { name: /Question.*Pick region/i })).toHaveLength(2);
 	older.focus();
 	await user.keyboard("{Enter}");
-	const card = await screen.findByRole("group", { name: "Approval request old" });
+	const card = await screen.findByRole("group", { name: "Do you want to run this command?", description: "Older fixture" });
 	await waitFor(() => expect(within(card).getByRole("button", { name: /Allow once/ })).toHaveFocus());
 	const sources = new Map<string, EventTarget>();
 	class FixtureSource extends EventTarget {
@@ -246,7 +250,7 @@ it("keeps current decisions separate from notifications across colliding hosts",
 	olderPageFails = true;
 	await user.click(approval);
 	await waitFor(() => expect(approval).toBeDisabled());
-	expect(screen.queryByRole("group", { name: "Approval request approval" })).toBeNull();
+	expect(screen.queryByRole("group", { name: "Do you want to run this command?", description: "Run fixture" })).toBeNull();
 	remoteWorkspaceFailed = true;
 	remoteSessionsReady = false;
 	view.rerender(panel());
@@ -462,6 +466,7 @@ it("shows only new remote OS notifications and opens their host-qualified sessio
 	expect(mocks.navigate).toHaveBeenCalledWith({
 		to: "/host/$hostId/project/$projectId/session/$sessionId",
 		params: { hostId: "host-b", projectId: "same-project", sessionId: "new-session" },
+		state: { inputNotification: { sessionId: "remote:host-b:new-session", nonce: expect.any(String) } },
 	});
 });
 

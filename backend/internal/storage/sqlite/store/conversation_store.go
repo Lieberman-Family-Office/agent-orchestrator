@@ -1639,6 +1639,9 @@ func (s *Store) appendUserMessage(
 			SenderSessionID:     msg.SenderSessionID,
 			SenderProjectID:     msg.SenderProjectID,
 			SenderDisplayName:   msg.SenderDisplayName,
+			SenderHostID:        msg.SenderHost.HostID,
+			SenderHostSessionID: msg.SenderHost.SessionID,
+			SenderHostProjectID: msg.SenderHost.ProjectID,
 			CreatedAt:           now,
 			UpdatedAt:           now,
 		}); err != nil {
@@ -2242,6 +2245,9 @@ func (s *Store) SettleOrphanedTurns(ctx context.Context, session domain.SessionI
 		}); err != nil {
 		return errors.Errorf("settle orphaned activities for %s: %w", session, err)
 	}
+	if err := returnSessionHeldSteers(ctx, q, session, now); err != nil {
+		return err
+	}
 	if err := q.SettleOrphanedConversationTurns(ctx,
 		gen.SettleOrphanedConversationTurnsParams{
 			CompletedAt:        sql.NullTime{Time: now, Valid: true},
@@ -2484,6 +2490,9 @@ func cleanupOwnedControllerWork(
 			if err != nil {
 				return false, err
 			}
+		}
+		if err := returnSessionHeldSteers(ctx, q, session, now); err != nil {
+			return false, err
 		}
 		if err := q.SettleStoppedControllerTurns(ctx,
 			gen.SettleStoppedControllerTurnsParams{
@@ -3207,6 +3216,7 @@ func (s *Store) NextQueuedTurn(ctx context.Context, conversationID string) (doma
 		SenderSessionID:               row.SenderSessionID,
 		SenderProjectID:               row.SenderProjectID,
 		SenderDisplayName:             row.SenderDisplayName,
+		SenderHost:                    senderHostOf(row.SenderHostID, row.SenderHostSessionID, row.SenderHostProjectID),
 		ProviderSwitchJSON:            row.ProviderSwitchJson,
 		InterruptTargetProviderTurnID: row.InterruptTargetProviderTurnID,
 		AuthoredByUser:                row.AuthoredByUser != 0,
@@ -3327,10 +3337,13 @@ func (s *Store) ListQueuedBatch(ctx context.Context, conversationID string, limi
 	if err != nil {
 		return nil, errors.Errorf("list queued batch: %w", err)
 	}
-	rows = queuedDispatchRows(rows)
 	if len(rows) == 0 {
 		return nil, domain.ErrNoQueuedTurn
 	}
+	return queuedTurns(queuedDispatchRows(rows)), nil
+}
+
+func queuedTurns(rows []gen.SelectQueuedConversationBatchRow) []domain.QueuedTurn {
 	batch := make([]domain.QueuedTurn, 0, len(rows))
 	for _, row := range rows {
 		batch = append(batch, domain.QueuedTurn{
@@ -3338,11 +3351,54 @@ func (s *Store) ListQueuedBatch(ctx context.Context, conversationID string, limi
 			Origin: row.Origin, DeliveryContentJSON: row.DeliveryContentJson,
 			SenderSessionID: row.SenderSessionID, SenderProjectID: row.SenderProjectID,
 			SenderDisplayName: row.SenderDisplayName, ProviderSwitchJSON: row.ProviderSwitchJson,
+			SenderHost:                    senderHostOf(row.SenderHostID, row.SenderHostSessionID, row.SenderHostProjectID),
 			InterruptTargetProviderTurnID: row.InterruptTargetProviderTurnID,
 			AuthoredByUser:                row.AuthoredByUser != 0,
 		})
 	}
-	return batch, nil
+	return batch
+}
+
+// QueueForMove returns the entire queue in dispatch order or refuses a partial transfer.
+func (s *Store) QueueForMove(ctx context.Context, conversationID string) ([]domain.QueuedTurn, error) {
+	return s.queueForMove(ctx, s.qr, conversationID)
+}
+
+func (s *Store) queueForMove(ctx context.Context, q *gen.Queries, conversationID string) ([]domain.QueuedTurn, error) {
+	rows, err := q.SelectQueuedConversationBatch(ctx, gen.SelectQueuedConversationBatchParams{
+		ConversationID: conversationID, AutoReportDelivery: s.autoReportDelivery, BatchLimit: -1,
+	})
+	if err != nil {
+		return nil, err
+	}
+	count, err := q.CountQueuedConversationTurns(ctx, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	// A move cannot represent a held interrupt, a reserved delivery or a suppressed report.
+	if count != int64(len(rows)) {
+		return nil, ErrQueuedTurnNotAvailable
+	}
+	return queuedTurns(rows), nil
+}
+
+// FinishQueueMove interrupts queued turns only if they still match the saved transfer.
+func (s *Store) FinishQueueMove(ctx context.Context, conversationID string, saved []domain.QueuedTurn, now time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "finish queue move", func(q *gen.Queries) error {
+		current, err := s.queueForMove(ctx, q, conversationID)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(current, saved) {
+			return ErrQueuedTurnNotAvailable
+		}
+		_, err = q.CancelAllQueuedConversationTurns(ctx, gen.CancelAllQueuedConversationTurnsParams{
+			ConversationID: conversationID, CompletedAt: timeToNullTime(now),
+		})
+		return err
+	})
 }
 
 // Interrupt prompts remain individual priority turns; ordinary messages may batch.
@@ -3388,6 +3444,7 @@ func (s *Store) ClaimQueuedBatch(ctx context.Context, conversationID string, dis
 				Origin: row.Origin, DeliveryContentJSON: row.DeliveryContentJson,
 				SenderSessionID: row.SenderSessionID, SenderProjectID: row.SenderProjectID,
 				SenderDisplayName: row.SenderDisplayName, AuthoredByUser: row.AuthoredByUser != 0,
+				SenderHost:                    senderHostOf(row.SenderHostID, row.SenderHostSessionID, row.SenderHostProjectID),
 				InterruptTargetProviderTurnID: row.InterruptTargetProviderTurnID,
 			})
 		}
@@ -3539,6 +3596,7 @@ func (s *Store) ReserveQueuedTurnForPromotion(
 		Origin: row.Origin, AuthoredByUser: row.AuthoredByUser != 0,
 		DeliveryContentJSON: row.DeliveryContentJson,
 		SenderDisplayName:   row.SenderDisplayName,
+		SenderHost:          senderHostOf(row.SenderHostID, row.SenderHostSessionID, row.SenderHostProjectID),
 	}, nil
 }
 
@@ -3598,6 +3656,200 @@ func (s *Store) CompleteQueuedTurnPromotion(
 		}
 		return nil
 	})
+}
+
+// SteerHold reads what keeps the user's messages from the agent in a running turn.
+func (s *Store) SteerHold(ctx context.Context, conversationID, turnID string) (domain.SteerHold, error) {
+	return steerHold(ctx, s.qr, conversationID, turnID)
+}
+
+func steerHold(ctx context.Context, q *gen.Queries, conversationID, turnID string) (domain.SteerHold, error) {
+	steers, err := q.SelectTurnUserSteers(ctx, gen.SelectTurnUserSteersParams{
+		ConversationID: conversationID, TurnID: nullableString(turnID),
+	})
+	if err != nil {
+		return domain.SteerHold{}, errors.Errorf("read user steers of turn %s: %w", turnID, err)
+	}
+	tools, err := q.SelectTurnToolTimes(ctx, nullableString(turnID))
+	if err != nil {
+		return domain.SteerHold{}, errors.Errorf("read tools of turn %s: %w", turnID, err)
+	}
+	asks, err := q.TurnAsksUser(ctx, nullableString(turnID))
+	if err != nil {
+		return domain.SteerHold{}, errors.Errorf("read questions of turn %s: %w", turnID, err)
+	}
+	replies, err := q.SelectTurnReplyTimes(ctx, nullableString(turnID))
+	if err != nil {
+		return domain.SteerHold{}, errors.Errorf("read replies of turn %s: %w", turnID, err)
+	}
+	hold := domain.SteerHold{Asking: asks != 0}
+	for _, tool := range tools {
+		if activityOpen(tool.Status) {
+			hold.Tools = append(hold.Tools, tool.ID)
+		}
+	}
+	for _, steer := range steers {
+		if steer.SourceTurnID == "" || steer.Taken != 0 || steerTaken(steer, tools, replies) {
+			hold.Joined = true
+		} else {
+			hold.Untaken = append(hold.Untaken, steer.SourceTurnID)
+		}
+	}
+	return hold, nil
+}
+
+func activityOpen(status domain.ActivityStatus) bool {
+	return status == domain.ActivityStatusPending || status == domain.ActivityStatusRunning
+}
+
+// steerTaken reports whether the agent has started a new step since the steer, which is when it reads one: all the
+// tool calls it was waiting on ended, or it ended one reply and began another. Text alone proves nothing, since the
+// agent may have been writing it already.
+func steerTaken(steer gen.SelectTurnUserSteersRow, tools []gen.SelectTurnToolTimesRow, replies []gen.SelectTurnReplyTimesRow) bool {
+	sent, err := time.Parse(time.RFC3339Nano, steer.SentAt)
+	if err != nil {
+		sent = steer.CreatedAt
+	}
+	for _, ended := range tools {
+		if activityOpen(ended.Status) || ended.UpdatedAt.Before(sent) {
+			continue
+		}
+		if !slices.ContainsFunc(tools, func(tool gen.SelectTurnToolTimesRow) bool {
+			return activityOpen(tool.Status) && tool.CreatedAt.Before(ended.UpdatedAt)
+		}) {
+			return true
+		}
+	}
+	for i, reply := range replies {
+		if i > 0 && !reply.CreatedAt.Before(sent) && replies[i-1].Streaming == 0 && !replies[i-1].UpdatedAt.Before(sent) {
+			return true
+		}
+	}
+	return false
+}
+
+// HoldUntakenSteers marks the user's messages the agent has not taken, before the turn is stopped for them: stopping
+// it ends its tool calls, after which nothing shows which messages it never took.
+func (s *Store) HoldUntakenSteers(ctx context.Context, conversationID, turnID string, now time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "hold untaken steers", func(q *gen.Queries) error {
+		hold, err := steerHold(ctx, q, conversationID, turnID)
+		if err != nil || len(hold.Untaken) == 0 {
+			return err
+		}
+		steers, err := q.SelectTurnUserSteers(ctx, gen.SelectTurnUserSteersParams{
+			ConversationID: conversationID, TurnID: nullableString(turnID),
+		})
+		if err != nil {
+			return errors.Errorf("read user steers of turn %s: %w", turnID, err)
+		}
+		for _, steer := range steers {
+			if !slices.Contains(hold.Untaken, steer.SourceTurnID) {
+				continue
+			}
+			if err := q.MarkConversationSteerHeld(ctx, gen.MarkConversationSteerHeldParams{ID: steer.ID, UpdatedAt: now}); err != nil {
+				return errors.Errorf("mark steer %s held: %w", steer.ID, err)
+			}
+		}
+		return nil
+	})
+}
+
+// UndoTurnStop drops a running turn's queued redelivery and releases the messages held for it, when the turn goes on
+// after all. It reports false once the turn has ended, which settles both.
+func (s *Store) UndoTurnStop(ctx context.Context, conversationID, turnID string, now time.Time) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	undone := false
+	err := s.inTx(ctx, "undo turn stop", func(q *gen.Queries) error {
+		turn, err := q.SelectConversationTurnByID(ctx, turnID)
+		if err != nil {
+			return errors.Errorf("read turn %s: %w", turnID, err)
+		}
+		if turn.State != domain.TurnStateRunning {
+			return nil
+		}
+		if err := q.DropQueuedConversationRetry(ctx, gen.DropQueuedConversationRetryParams{
+			CompletedAt: sql.NullTime{Time: now, Valid: true}, ConversationID: conversationID, RetryOfTurnID: nullableString(turnID),
+		}); err != nil {
+			return errors.Errorf("drop redelivery of turn %s: %w", turnID, err)
+		}
+		if err := q.ReleaseHeldConversationSteers(ctx, gen.ReleaseHeldConversationSteersParams{
+			UpdatedAt: now, ConversationID: conversationID, TurnID: nullableString(turnID),
+		}); err != nil {
+			return errors.Errorf("release steers held by turn %s: %w", turnID, err)
+		}
+		undone = true
+		return nil
+	})
+	return undone, err
+}
+
+// PromotedTurnSteer returns the provider turn a queued message was steered into and the steer's activity.
+func (s *Store) PromotedTurnSteer(ctx context.Context, conversationID, sourceTurnID string) (providerTurnID, activityID string, found bool, err error) {
+	row, err := s.qr.SelectPromotedTurnSteer(ctx, gen.SelectPromotedTurnSteerParams{
+		ConversationID: conversationID, SourceTurnID: sourceTurnID,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, errors.Errorf("read steer of turn %s: %w", sourceTurnID, err)
+	}
+	return row.ProviderTurnID, row.ID, true, nil
+}
+
+// ReturnHeldSteers queues again the user's messages that a stopped turn never took. The message and its
+// steer row change together, so a snapshot never shows both or neither.
+func (s *Store) ReturnHeldSteers(ctx context.Context, conversationID, turnID string, now time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "return held steers", func(q *gen.Queries) error {
+		return returnHeldSteers(ctx, q, conversationID, turnID, now)
+	})
+}
+
+func returnHeldSteers(ctx context.Context, q *gen.Queries, conversationID, turnID string, now time.Time) error {
+	steers, err := q.SelectTurnUserSteers(ctx, gen.SelectTurnUserSteersParams{
+		ConversationID: conversationID, TurnID: nullableString(turnID),
+	})
+	if err != nil {
+		return errors.Errorf("read user steers of turn %s: %w", turnID, err)
+	}
+	for _, steer := range steers {
+		if steer.Held == 0 {
+			continue
+		}
+		rows, err := q.RequeuePromotedConversationTurn(ctx, gen.RequeuePromotedConversationTurnParams{
+			ID: steer.SourceTurnID, ConversationID: conversationID, TurnID: nullableString(turnID),
+		})
+		if err != nil {
+			return errors.Errorf("queue turn %s again: %w", steer.SourceTurnID, err)
+		}
+		if rows == 0 {
+			continue
+		}
+		if err := q.MarkConversationSteerReturned(ctx, gen.MarkConversationSteerReturnedParams{ID: steer.ID, UpdatedAt: now}); err != nil {
+			return errors.Errorf("mark steer %s returned: %w", steer.ID, err)
+		}
+	}
+	return nil
+}
+
+// returnSessionHeldSteers gives back the user's messages that a dead controller had not yet returned, before its
+// queue is settled, so they end like every other message it never delivered.
+func returnSessionHeldSteers(ctx context.Context, q *gen.Queries, session domain.SessionID, now time.Time) error {
+	turns, err := q.ListTurnsWithHeldSteers(ctx, session)
+	if err != nil {
+		return errors.Errorf("list turns holding user messages for %s: %w", session, err)
+	}
+	for _, turn := range turns {
+		if err := returnHeldSteers(ctx, q, turn.ConversationID, turn.ID, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CancelQueuedTurns stops work through the cutoff, preserving a switch away from a named harness.
@@ -3689,17 +3941,29 @@ var ErrInvalidQueuedTurnOrder = domain.ErrInvalidQueuedTurnOrder
 // ReorderQueuedTurns permutes the durable queue order by reassigning existing
 // requested_at values. The caller must pass every currently queued turn id in
 // the desired FIFO order.
-func (s *Store) ReorderQueuedTurns(
-	ctx context.Context,
-	conversationID string,
-	turnIDs []string,
-) error {
+func (s *Store) ReorderQueuedTurns(ctx context.Context, conversationID string, turnIDs []string) error {
+	return s.reorderQueuedTurns(ctx, conversationID, turnIDs, false)
+}
+
+// ReorderQueuedBatch permutes only dispatchable slots, leaving held turns in place.
+func (s *Store) ReorderQueuedBatch(ctx context.Context, conversationID string, turnIDs []string) error {
+	return s.reorderQueuedTurns(ctx, conversationID, turnIDs, true)
+}
+
+func (s *Store) reorderQueuedTurns(ctx context.Context, conversationID string, turnIDs []string, batchOnly bool) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	current, err := s.qr.SelectQueuedConversationTurnOrder(ctx, conversationID)
 	if err != nil {
 		return errors.Errorf("list queued turns for reorder: %w", err)
+	}
+	if batchOnly && len(current) > len(turnIDs) {
+		selected := make(map[string]bool, len(turnIDs))
+		for _, id := range turnIDs {
+			selected[id] = true
+		}
+		current = slices.DeleteFunc(current, func(row gen.SelectQueuedConversationTurnOrderRow) bool { return !selected[row.ID] })
 	}
 	if len(current) != len(turnIDs) {
 		return errors.Errorf("%w: got %d ids for %d queued turns", ErrInvalidQueuedTurnOrder, len(turnIDs), len(current))
@@ -6009,6 +6273,10 @@ func turnToDomain(row gen.ConversationTurn) domain.ConversationTurn {
 	return turn
 }
 
+func senderHostOf(hostID, sessionID, projectID string) domain.SenderHost {
+	return domain.SenderHost{HostID: hostID, SessionID: sessionID, ProjectID: projectID}
+}
+
 func messageToDomain(row gen.ConversationMessage) domain.ConversationMessage {
 	msg := domain.ConversationMessage{
 		ID:                  row.ID,
@@ -6028,6 +6296,7 @@ func messageToDomain(row gen.ConversationMessage) domain.ConversationMessage {
 		SenderSessionID:     row.SenderSessionID,
 		SenderProjectID:     row.SenderProjectID,
 		SenderDisplayName:   row.SenderDisplayName,
+		SenderHost:          senderHostOf(row.SenderHostID, row.SenderHostSessionID, row.SenderHostProjectID),
 		CreatedAt:           row.CreatedAt,
 		UpdatedAt:           row.UpdatedAt,
 	}
@@ -6105,8 +6374,40 @@ type retryProviderInputItem struct {
 // re-dispatching it as a new turn. The content is loaded from AO's own rows
 // rather than from a client request that could be stale or substituted.
 func (s *Store) RetryPrompt(ctx context.Context, conversationID, turnID string) (domain.RetryPrompt, error) {
+	return s.turnPrompt(ctx, conversationID, turnID, domain.TurnStateFailed)
+}
+
+// RunningTurnPrompt is RetryPrompt for a turn still running, without the user's messages it has not taken.
+func (s *Store) RunningTurnPrompt(ctx context.Context, conversationID, turnID string) (domain.RetryPrompt, error) {
+	return s.turnPrompt(ctx, conversationID, turnID, domain.TurnStateRunning)
+}
+
+// UserSteeredTurn reports whether the user's own message joined the turn while it ran, or one it was sent again from.
+func (s *Store) UserSteeredTurn(ctx context.Context, turnID string) (bool, error) {
+	for seen := map[string]bool{}; turnID != "" && !seen[turnID]; {
+		seen[turnID] = true
+		sequence, err := s.qr.SelectTurnFirstUserSteerSequence(ctx, nullableString(turnID))
+		if err != nil {
+			return false, errors.Errorf("read user steer of turn %s: %w", turnID, err)
+		}
+		if sequence > 0 {
+			return true, nil
+		}
+		turn, err := s.TurnByID(ctx, turnID)
+		if errors.Is(err, domain.ErrNoConversationTurn) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		turnID = turn.RetryOfTurnID
+	}
+	return false, nil
+}
+
+func (s *Store) turnPrompt(ctx context.Context, conversationID, turnID string, state domain.TurnState) (domain.RetryPrompt, error) {
 	row, err := s.qr.SelectRetryableConversationPrompt(ctx, gen.SelectRetryableConversationPromptParams{
-		ID: turnID, ConversationID: conversationID,
+		ID: turnID, ConversationID: conversationID, State: state,
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.RetryPrompt{}, errors.Errorf("%w: %s", domain.ErrNoConversationTurn, turnID)
@@ -6134,6 +6435,20 @@ func (s *Store) RetryPrompt(ctx context.Context, conversationID, turnID string) 
 	}
 	steers := make([]steerRetryInput, 0, len(activityDetails))
 	steeredSourceIDs := make(map[string]bool)
+	returning := make(map[string]bool)
+	if state == domain.TurnStateRunning {
+		userSteers, err := s.qr.SelectTurnUserSteers(ctx, gen.SelectTurnUserSteersParams{
+			ConversationID: conversationID, TurnID: nullableString(turnID),
+		})
+		if err != nil {
+			return domain.RetryPrompt{}, errors.Errorf("read user steers of turn %s: %w", turnID, err)
+		}
+		for _, steer := range userSteers {
+			if steer.Held != 0 {
+				returning[steer.SourceTurnID] = true
+			}
+		}
+	}
 	initialText := prompt.Text
 	initialWasRendered := prompt.ProviderInputText != ""
 	if initialWasRendered {
@@ -6153,6 +6468,9 @@ func (s *Store) RetryPrompt(ctx context.Context, conversationID, turnID string) 
 		if steer.ProviderInputCaptured {
 			for _, id := range steer.ProviderInputSourceTurnIDs {
 				steeredSourceIDs[id] = true
+			}
+			if slices.ContainsFunc(steer.ProviderInputSourceTurnIDs, func(id string) bool { return returning[id] }) {
+				continue
 			}
 		}
 		steers = append(steers, steer)

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -25,6 +26,46 @@ func (s *Store) UpsertProject(ctx context.Context, r domain.ProjectRecord) error
 		}
 		return upsertProject(ctx, q, r, config)
 	})
+}
+
+// SaveProjectDefaultColors saves a default color for every active project that has neither a chosen nor a saved one,
+// so projects from before default colors were saved keep the color they showed.
+func (s *Store) SaveProjectDefaultColors(ctx context.Context) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "save project default colors", func(q *gen.Queries) error { return saveDefaultColors(ctx, q, nil) })
+}
+
+// Include a new project's color in its initial write so the revision trigger only fires once per update.
+func saveDefaultColors(ctx context.Context, q *gen.Queries, incoming *domain.ProjectRecord) error {
+	rows, err := q.ListProjects(ctx)
+	if err != nil {
+		return err
+	}
+	projects := make([]domain.ProjectRecord, 0, len(rows)+1)
+	for _, row := range rows {
+		if incoming != nil && string(row.ID) == incoming.ID {
+			if row.DefaultColor != "" {
+				incoming.DefaultColor = row.DefaultColor
+			}
+			continue
+		}
+		projects = append(projects, projectRowFromGen(row))
+	}
+	if incoming != nil && incoming.ArchivedAt.IsZero() {
+		projects = append(projects, *incoming)
+		slices.SortFunc(projects, func(a, b domain.ProjectRecord) int { return strings.Compare(a.ID, b.ID) })
+	}
+	for id, color := range domain.NewOrchestratorDefaultColors(projects) {
+		if incoming != nil && id == incoming.ID {
+			incoming.DefaultColor = color
+			continue
+		}
+		if err := q.SetProjectDefaultColorIfUnset(ctx, gen.SetProjectDefaultColorIfUnsetParams{DefaultColor: color, ID: domain.ProjectID(id)}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // configForUpsert encodes r's config for its row: over the stored one when the
@@ -135,6 +176,9 @@ func unmarshalWorkspaceRepoSetup(raw string) domain.WorkspaceRepoSetup {
 }
 
 func upsertProject(ctx context.Context, q *gen.Queries, r domain.ProjectRecord, config sql.NullString) error {
+	if err := saveDefaultColors(ctx, q, &r); err != nil {
+		return err
+	}
 	kind := r.Kind.WithDefault()
 	return q.UpsertProject(ctx, gen.UpsertProjectParams{
 		ID:            domain.ProjectID(r.ID),
@@ -146,6 +190,7 @@ func upsertProject(ctx context.Context, q *gen.Queries, r domain.ProjectRecord, 
 		Config:        config,
 		Kind:          string(kind),
 		RootManaged:   boolInt(r.RootManaged),
+		DefaultColor:  r.DefaultColor,
 	})
 }
 
@@ -189,6 +234,9 @@ func importProject(ctx context.Context, q *gen.Queries, r domain.ProjectRecord, 
 		return errors.Errorf("check imported project path conflict: %w", err)
 	}
 
+	if err := saveDefaultColors(ctx, q, &r); err != nil {
+		return err
+	}
 	kind := r.Kind.WithDefault()
 	return q.UpsertImportedProject(ctx, gen.UpsertImportedProjectParams{
 		ID:            domain.ProjectID(r.ID),
@@ -200,6 +248,7 @@ func importProject(ctx context.Context, q *gen.Queries, r domain.ProjectRecord, 
 		Config:        config,
 		Kind:          string(kind),
 		RootManaged:   boolInt(r.RootManaged),
+		DefaultColor:  r.DefaultColor,
 	})
 }
 
@@ -230,12 +279,28 @@ func (s *Store) FindProjectByPath(ctx context.Context, path string) (domain.Proj
 // ListProjects returns active projects ordered by id.
 func (s *Store) ListProjects(ctx context.Context) ([]domain.ProjectRecord, error) {
 	rows, err := s.qr.ListProjects(ctx)
+	if err != nil && strings.Contains(err.Error(), "no such column: default_color") {
+		rows, err = s.listProjectsBeforeDefaultColor(ctx)
+	}
 	if err != nil {
 		return nil, errors.Errorf("list projects: %w", err)
 	}
 	out := make([]domain.ProjectRecord, 0, len(rows))
 	for _, p := range rows {
 		out = append(out, projectRowFromGen(p))
+	}
+	return out, nil
+}
+
+// listProjectsBeforeDefaultColor reads a source data dir an older AO migrated, as a developer import does.
+func (s *Store) listProjectsBeforeDefaultColor(ctx context.Context) ([]gen.Project, error) {
+	rows, err := s.qr.ListProjectsBeforeDefaultColor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]gen.Project, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, gen.Project(row))
 	}
 	return out, nil
 }
@@ -427,6 +492,7 @@ func projectRowFromGen(p gen.Project) domain.ProjectRecord {
 		RootManaged:      p.RootManaged != 0,
 		OrchestratorID:   p.OrchestratorID,
 		IdentityRevision: p.IdentityRevision,
+		DefaultColor:     p.DefaultColor,
 		Config:           unmarshalProjectConfig(p.Config),
 		ConfigRevision:   projectConfigRevision(p.Config),
 	}

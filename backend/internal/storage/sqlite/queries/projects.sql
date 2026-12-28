@@ -1,7 +1,8 @@
 -- name: UpsertProject :exec
-INSERT INTO projects (id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, root_managed)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO projects (id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, root_managed, default_color)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (id) DO UPDATE SET
+    default_color = CASE WHEN projects.default_color = '' THEN excluded.default_color ELSE projects.default_color END,
     path = excluded.path,
     repo_origin_url = excluded.repo_origin_url,
     display_name = excluded.display_name,
@@ -13,9 +14,10 @@ ON CONFLICT (id) DO UPDATE SET
         ELSE excluded.root_managed END;
 
 -- name: UpsertImportedProject :exec
-INSERT INTO projects (id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, root_managed)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO projects (id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, root_managed, default_color)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (id) DO UPDATE SET
+    default_color = CASE WHEN projects.default_color = '' THEN excluded.default_color ELSE projects.default_color END,
     path = excluded.path,
     repo_origin_url = excluded.repo_origin_url,
     display_name = excluded.display_name,
@@ -28,24 +30,29 @@ ON CONFLICT (id) DO UPDATE SET
         ELSE excluded.root_managed END;
 
 -- name: GetProject :one
-SELECT id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, revision, root_managed, orchestrator_id, identity_revision
+SELECT id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, revision, root_managed, orchestrator_id, identity_revision, default_color
 FROM projects WHERE id = ?;
 
 -- name: ListProjects :many
-SELECT id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, revision, root_managed, orchestrator_id, identity_revision
+SELECT id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, revision, root_managed, orchestrator_id, identity_revision, default_color
+FROM projects WHERE archived_at IS NULL ORDER BY id;
+
+-- A data dir an older AO migrated, read without migrating it, has no default_color yet.
+-- name: ListProjectsBeforeDefaultColor :many
+SELECT id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, revision, root_managed, orchestrator_id, identity_revision, CAST('' AS TEXT) AS default_color
 FROM projects WHERE archived_at IS NULL ORDER BY id;
 
 -- Archived projects keep their session prefix: their old branches and
 -- worktrees were named after it, so a new project must not reuse it.
 -- name: ListArchivedProjects :many
-SELECT id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, revision, root_managed, orchestrator_id, identity_revision
+SELECT id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, revision, root_managed, orchestrator_id, identity_revision, default_color
 FROM projects WHERE archived_at IS NOT NULL ORDER BY id;
 
 -- name: CountProjectsIncludingArchived :one
 SELECT COUNT(*) FROM projects;
 
 -- name: FindProjectByPath :one
-SELECT id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, revision, root_managed, orchestrator_id, identity_revision
+SELECT id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind, revision, root_managed, orchestrator_id, identity_revision, default_color
 FROM projects WHERE path = ? AND archived_at IS NULL;
 
 -- name: UpdateProjectSettings :execrows
@@ -79,3 +86,7 @@ WHERE id = sqlc.arg(id) AND orchestrator_id = '';
 
 -- name: BumpProjectIdentityRevision :execrows
 UPDATE projects SET identity_revision = identity_revision + 1 WHERE id = ?;
+
+-- name: SetProjectDefaultColorIfUnset :exec
+UPDATE projects SET default_color = sqlc.arg(default_color)
+WHERE id = sqlc.arg(id) AND default_color = '';
