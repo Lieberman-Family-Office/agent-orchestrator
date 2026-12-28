@@ -40,6 +40,9 @@ func TestLiveCDCDoesNotPruneBeforeSessionRecovery(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("recovery blocked live CDC")
 	}
+	if pipe.retentionDone != nil {
+		t.Fatal("retention started before session recovery")
+	}
 	if events, err := st.EventsAfter(ctx, 0, 10); err != nil || len(events) != 2 {
 		t.Fatalf("before recovery: got %d events, want both the old and live row: %v", len(events), err)
 	}
