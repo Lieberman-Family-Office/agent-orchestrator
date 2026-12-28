@@ -233,6 +233,9 @@ func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
 				abandon()
 			case "changed-provider":
 				provider.providerConversationID = "other-thread"
+				if err := st.RebindUnansweredBranchProvider(ctx, conversation.ID, conversation.ActiveBranchID, rec.Metadata.ProviderConversationID, provider.ProviderConversationID()); err != nil {
+					t.Fatal(err)
+				}
 				rec.Metadata.ProviderConversationID = provider.ProviderConversationID()
 				if err := st.UpdateSession(ctx, rec); err != nil {
 					t.Fatal(err)

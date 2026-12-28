@@ -1204,9 +1204,14 @@ func (m *Manager) CommitTransfer(ctx context.Context, id domain.SessionID, trans
 		}
 		if orchestrator, ok, err := m.activeOrchestratorSessionID(ctx, rec.ProjectID); err == nil && ok && orchestrator != id {
 			note := fmt.Sprintf("Worker %s moved to %s and continues there as session %s. It cannot be messaged from here. Do not respawn its work.", id, moved.Label, moved.SessionID)
-			if err := m.Send(ctx, orchestrator, note, nil); err != nil {
-				m.logger.Warn("transfer: could not tell the orchestrator", "sessionID", id, "orchestrator", orchestrator, "error", err)
-			}
+			// Startup retries this cleanup before it can reconnect the orchestrator.
+			m.runInBackground(func() {
+				notifyCtx, stop := context.WithTimeout(m.backgroundContext, 2*time.Minute)
+				defer stop()
+				if err := m.Send(notifyCtx, orchestrator, note, nil); err != nil {
+					m.logger.Warn("transfer: could not tell the orchestrator", "sessionID", id, "orchestrator", orchestrator, "error", err)
+				}
+			})
 		}
 	}
 	if rec.Kind != domain.KindOrchestrator {

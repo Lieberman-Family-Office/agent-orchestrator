@@ -130,7 +130,8 @@ type Service struct {
 	draftCleared       func(domain.SessionID)
 	wakeMu             sync.Mutex
 	waking             map[domain.SessionID]int
-	sendHolds          map[domain.SessionID]chan struct{}
+	sendHoldMu         sync.Mutex
+	sendHolds          map[domain.SessionID]*sendHold
 	wakeRuns           map[domain.SessionID]*wakeRun
 	backgroundWakes    map[domain.SessionID]*backgroundWake
 	autoResumeMu       sync.Mutex
@@ -478,7 +479,7 @@ func New(opts Options) *Service {
 		probeLocks:             make(map[domain.AgentHarness]*sync.Mutex),
 		probed:                 make(map[domain.AgentHarness]ports.ChatCapabilities),
 		waking:                 make(map[domain.SessionID]int),
-		sendHolds:              map[domain.SessionID]chan struct{}{},
+		sendHolds:              make(map[domain.SessionID]*sendHold),
 		wakeRuns:               make(map[domain.SessionID]*wakeRun),
 		backgroundWakes:        make(map[domain.SessionID]*backgroundWake),
 		promptSuggestionSlots:  make(chan struct{}, 2),

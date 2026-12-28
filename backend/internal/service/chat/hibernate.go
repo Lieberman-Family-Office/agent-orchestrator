@@ -6,10 +6,12 @@ import (
 	"path"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/opencodeidentity"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -738,7 +740,12 @@ const (
 
 func (s *Service) admitController(ctx context.Context, id domain.SessionID, admission controllerAdmission) (*Controller, func(), error) {
 	gate := s.controllerGate(domain.SessionConversationOwner(id))
+	var original *domain.SessionRecord
+	var conversation domain.ConversationRecord
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		if !gate.tryLock() {
 			if controller, err := s.Controller(id); err == nil {
 				controller.mu.Lock()
@@ -757,9 +764,19 @@ func (s *Service) admitController(ctx context.Context, id domain.SessionID, admi
 			gate.unlock()
 			return nil, nil, err
 		}
+		if original != nil && !sameHeldChat(*original, rec) {
+			gate.unlock()
+			return nil, nil, ErrControllerHandoff
+		}
 		if rec.HibernatedAt == nil {
 			controller, err := s.Controller(id)
 			if err == nil {
+				if original != nil && (controller.ConversationID() != conversation.ID ||
+					controller.conversation.ActiveBranchID != conversation.ActiveBranchID || controller.harness != rec.Harness ||
+					controller.ProviderConversationID() != rec.Metadata.ProviderConversationID || controller.Generation() != rec.Metadata.ControllerGeneration) {
+					gate.unlock()
+					return nil, nil, ErrControllerHandoff
+				}
 				controller.mu.Lock()
 				hibernating := controller.handoff == controllerHandoffHibernate
 				stopped := controller.state == ports.ChatControllerStopped
@@ -799,6 +816,17 @@ func (s *Service) admitController(ctx context.Context, id domain.SessionID, admi
 				}
 			}
 			if held := s.sendHold(id); held != nil {
+				if original == nil && rec.Metadata.ProviderConversationID != "" {
+					conversation, err = s.store.ConversationForSession(ctx, id)
+					if err != nil {
+						gate.unlock()
+						if errors.Is(err, domain.ErrNoConversation) {
+							return nil, nil, ErrNoController
+						}
+						return nil, nil, err
+					}
+					original = &rec
+				}
 				gate.unlock()
 				select {
 				case <-held:
@@ -822,26 +850,51 @@ func (s *Service) admitController(ctx context.Context, id domain.SessionID, admi
 	}
 }
 
-// HoldSends makes messages for id wait for its controller until release.
-func (s *Service) HoldSends(id domain.SessionID) (release func()) {
-	held := make(chan struct{})
-	s.wakeMu.Lock()
-	s.sendHolds[id] = held
-	s.wakeMu.Unlock()
-	return func() {
-		s.wakeMu.Lock()
-		if s.sendHolds[id] == held {
-			delete(s.sendHolds, id)
-		}
-		s.wakeMu.Unlock()
-		close(held)
+// Reattachment rotates the generation. An OpenCode upgrade tags the same native thread.
+func sameHeldChat(before, now domain.SessionRecord) bool {
+	if !now.CreatedAt.Equal(before.CreatedAt) || now.ProjectID != before.ProjectID || now.Kind != before.Kind ||
+		now.IsTerminated || now.HibernatedAt != nil || now.MoveStarted != "" || now.MovedTo != nil {
+		return false
 	}
+	if before.Harness == domain.HarnessOpenCode && now.Harness == domain.HarnessOpenCodeV2 {
+		return now.Metadata.ProviderConversationID == opencodeidentity.Encode(now.Harness, before.Metadata.ProviderConversationID)
+	}
+	return now.Harness == before.Harness && now.Metadata.ProviderConversationID == before.Metadata.ProviderConversationID
 }
 
-func (s *Service) sendHold(id domain.SessionID) chan struct{} {
-	s.wakeMu.Lock()
-	defer s.wakeMu.Unlock()
-	return s.sendHolds[id]
+type sendHold struct {
+	done chan struct{}
+	refs int
+}
+
+// HoldSends makes messages for id wait until all concurrent holds end.
+func (s *Service) HoldSends(id domain.SessionID) func() {
+	s.sendHoldMu.Lock()
+	held := s.sendHolds[id]
+	if held == nil {
+		held = &sendHold{done: make(chan struct{})}
+		s.sendHolds[id] = held
+	}
+	held.refs++
+	s.sendHoldMu.Unlock()
+	return sync.OnceFunc(func() {
+		s.sendHoldMu.Lock()
+		defer s.sendHoldMu.Unlock()
+		held.refs--
+		if held.refs == 0 {
+			delete(s.sendHolds, id)
+			close(held.done)
+		}
+	})
+}
+
+func (s *Service) sendHold(id domain.SessionID) <-chan struct{} {
+	s.sendHoldMu.Lock()
+	defer s.sendHoldMu.Unlock()
+	if held := s.sendHolds[id]; held != nil {
+		return held.done
+	}
+	return nil
 }
 
 // ErrChatWakeTimedOut reports a wake that ran out of time on every attempt.
