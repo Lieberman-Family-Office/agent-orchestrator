@@ -511,6 +511,32 @@ func TestReceiveTransferRecordsTheWorktreeBeforeApplyingTheWork(t *testing.T) {
 	}
 }
 
+func TestTransferCleanupCanFinishBeforeOrchestratorReconnects(t *testing.T) {
+	m, store, _, _ := newMoveManager(t)
+	chat := &recordingLauncher{}
+	m.chat = chat
+	store.sessions["mer-orch"] = domain.SessionRecord{ID: "mer-orch", ProjectID: "mer", Kind: domain.KindOrchestrator, Mode: domain.SessionModeChat}
+	if _, err := m.PrepareTransfer(ctx, "mer-1", "trstartup", toB, false); err != nil {
+		t.Fatal(err)
+	}
+	var pending []func()
+	m.runBackground = func(work func()) { pending = append(pending, work) }
+	dest := toB
+	dest.SessionID = "web-9"
+	if _, err := m.CommitTransfer(ctx, "mer-1", "trstartup", dest); err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.relayed) != 0 || transferLeft(t, m, "trstartup") {
+		t.Fatal("cleanup must finish without waiting for the orchestrator")
+	}
+	for _, work := range pending {
+		work()
+	}
+	if len(chat.relayed) != 1 || !strings.Contains(chat.relayed[0], "web-9") {
+		t.Fatalf("expected one deferred move notice, got %q", chat.relayed)
+	}
+}
+
 func TestTransferCleanupWaitsForShellAndRetriesOnStartup(t *testing.T) {
 	m, store, ws, _ := newMoveManager(t)
 	rec := store.sessions["mer-1"]

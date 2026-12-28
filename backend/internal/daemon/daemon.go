@@ -2071,6 +2071,7 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
 			// A restore cut short by shutdown is not a startup measurement.
 			if ctx.Err() == nil {
 				emitStartupSteps(telemetrySink, daemonStartupReconciledEvent, restore, daemonReconcileTotal)
+				cdcPipe.startRetention(ctx, store, log)
 			}
 		}()
 		go func() {

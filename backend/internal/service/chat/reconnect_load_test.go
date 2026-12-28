@@ -177,6 +177,124 @@ func (s *stallingStore) GetSession(ctx context.Context, id domain.SessionID) (do
 	return s.Store.GetSession(ctx, id)
 }
 
+type startupSendStore struct {
+	*sqlite.Store
+	read chan struct{}
+	once sync.Once
+}
+
+func (s *startupSendStore) ConversationForSession(ctx context.Context, id domain.SessionID) (domain.ConversationRecord, error) {
+	conversation, err := s.Store.ConversationForSession(ctx, id)
+	s.once.Do(func() { close(s.read) })
+	return conversation, err
+}
+
+func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
+	for _, method := range []string{"plain", "steer-or-send", "changed-provider", "changed-branch", "canceled", "overlap", "same-thread-upgrade"} {
+		t.Run(method, func(t *testing.T) {
+			st := openStore(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			provider := newSteerRecorder()
+			rec, found, err := st.GetSession(ctx, testSession)
+			if err != nil || !found {
+				t.Fatalf("read session: %v", err)
+			}
+			if method == "same-thread-upgrade" {
+				rec.Harness = domain.HarnessOpenCode
+			}
+			rec.Metadata.ProviderConversationID = provider.ProviderConversationID()
+			rec.Metadata.WorkspacePath, rec.Metadata.Branch = t.TempDir(), "main"
+			rec.Activity.State = domain.ActivityIdle
+			if err := st.UpdateSession(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+			conversation, err := st.CreateConversation(ctx, "original", domain.ConversationScopeSession, testProject, testSession, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids atomic.Int64
+			observed := &startupSendStore{Store: st, read: make(chan struct{})}
+			svc := chatsvc.New(chatsvc.Options{Store: observed, Sessions: st, Reader: fullSnapshotReader(st),
+				Drivers: fakeRegistry{driver: fakeDriver{conv: provider}}, NewID: func() string { return fmt.Sprint(ids.Add(1)) }})
+			defer svc.StopAll(context.Background())
+			launcher := &reconnectLauncher{Service: svc}
+			mgr := sessionmanager.New(sessionmanager.Deps{Store: st, Agents: launcher, Chat: launcher,
+				Lifecycle: lifecycle.New(st, nil), DataDir: t.TempDir(), BackgroundContext: ctx})
+			if err := mgr.ReconcileStartupSafety(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if method == "overlap" {
+				release := svc.HoldSends(testSession)
+				release()
+			}
+			request, abandon := context.WithCancel(ctx)
+			defer abandon()
+			sent := make(chan error, 1)
+			go func() {
+				if method == "plain" || method == "changed-provider" {
+					sent <- mgr.Send(request, testSession, "early", nil)
+					return
+				}
+				_, err := svc.SteerOrSend(request, testSession, ports.ChatUserMessage{Text: "early", ClientMessageID: "once"}, false)
+				sent <- err
+			}()
+			select {
+			case err := <-sent:
+				t.Fatalf("send returned before startup could attach the controller: %v", err)
+			case <-observed.read:
+			case <-ctx.Done():
+				t.Fatal("send never read its original conversation")
+			}
+			switch method {
+			case "canceled":
+				abandon()
+			case "same-thread-upgrade":
+				provider.providerConversationID = "ao-harness:opencode-v2:" + rec.Metadata.ProviderConversationID
+				if err := st.MoveSessionHarness(ctx, rec, domain.HarnessOpenCodeV2, rec.Metadata.ProviderConversationID, provider.ProviderConversationID()); err != nil {
+					t.Fatal(err)
+				}
+				rec.Harness, rec.Metadata.ProviderConversationID = domain.HarnessOpenCodeV2, provider.ProviderConversationID()
+			case "changed-provider":
+				provider.providerConversationID = "other-thread"
+				if err := st.RebindUnansweredBranchProvider(ctx, conversation.ID, conversation.ActiveBranchID, rec.Metadata.ProviderConversationID, provider.ProviderConversationID()); err != nil {
+					t.Fatal(err)
+				}
+				rec.Metadata.ProviderConversationID = provider.ProviderConversationID()
+				if err := st.UpdateSession(ctx, rec); err != nil {
+					t.Fatal(err)
+				}
+			case "changed-branch":
+				branch := domain.ConversationBranch{ID: "other", ConversationID: conversation.ID, SessionID: testSession,
+					ParentBranchID: conversation.ActiveBranchID, ProviderConversationID: rec.Metadata.ProviderConversationID,
+					ProviderScopeID: "other-scope", CreatedAt: time.Now()}
+				if err := st.CreateAndActivateConversationBranch(ctx, testSession, branch, "other-generation", time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := svc.Start(ctx, chatsvc.StartConfig{SessionID: testSession, ProjectID: testProject,
+				Harness: rec.Harness, WorkspacePath: rec.Metadata.WorkspacePath, ProviderConversationID: rec.Metadata.ProviderConversationID}); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.ReconcileBackground(ctx); err != nil {
+				t.Fatal(err)
+			}
+			err = <-sent
+			if method == "canceled" || strings.HasPrefix(method, "changed-") {
+				want := chatsvc.ErrControllerHandoff
+				if method == "canceled" {
+					want = context.Canceled
+				}
+				if !errors.Is(err, want) || provider.sendCallCount() != 0 {
+					t.Fatalf("expected %v and no dispatch: %v, calls=%d", want, err, provider.sendCallCount())
+				}
+			} else if err != nil || provider.sendCallCount() != 1 {
+				t.Fatalf("early send: %v, provider calls: %d, want one", err, provider.sendCallCount())
+			}
+		})
+	}
+}
+
 func TestLiveReconnectThroughStall(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("AO_RECONNECT_LOAD") != "1" {
 		t.Skip("GitHub-only retained-provider workload")

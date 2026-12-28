@@ -75,6 +75,14 @@ func (h AgentHarness) ChatOnly() bool {
 	return h == HarnessUnreal || h == HarnessDockerAgent || h == HarnessAnthropicNative
 }
 
+// OpenCodeConversationID binds a native thread to the OpenCode version that owns it.
+func OpenCodeConversationID(harness AgentHarness, providerID string) string {
+	if providerID == "" {
+		return ""
+	}
+	return "ao-harness:" + string(harness) + ":" + providerID
+}
+
 // OtherOpenCode is the other OpenCode version's harness, or "" for any other agent.
 func OtherOpenCode(h AgentHarness) AgentHarness {
 	switch h {

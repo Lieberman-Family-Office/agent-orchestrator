@@ -425,7 +425,7 @@ func (c *commandContext) plainSend(ctx context.Context, path, session string, re
 		// Some 409s follow a successful pane write. Treat only known pre-write rejections as refusals.
 		code := responseErr.ErrorBody.Code
 		switch code {
-		case "SESSION_OPERATION_IN_PROGRESS":
+		case "SESSION_OPERATION_IN_PROGRESS", "CHAT_CONTROLLER_NOT_READY":
 			if responseErr.StatusCode == http.StatusConflict {
 				state, detail = "refused", "not resent"
 			}
