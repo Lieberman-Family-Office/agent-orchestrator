@@ -540,6 +540,7 @@ type Manager struct {
 	// a preparation opened in this daemon after the listener is live.
 	startupTaskPreparations []domain.SessionRecord
 	startupHealthCutoff     time.Time
+	startupSendHolds        map[domain.SessionID]func()
 	// Only pre-listener provisioning writes that failed may be retried after
 	// bind; scanning then would also sweep tasks created by this daemon.
 	startupProvisioningRetries []domain.SessionRecord
@@ -6294,9 +6295,13 @@ func (m *Manager) ReconcileStartupSafety(ctx context.Context) error {
 	if err != nil {
 		m.logger.Warn("reconcile: interrupted startup work could not be listed", "error", err)
 	} else {
+		holder, _ := m.chat.(ChatSendHolder)
+		m.startupSendHolds = make(map[domain.SessionID]func())
 		for _, rec := range recs {
 			if rec.IsTaskPreparation {
 				m.startupTaskPreparations = append(m.startupTaskPreparations, rec)
+			} else if holder != nil && canAdoptChat(rec) && rec.MoveStarted == "" && rec.MovedTo == nil {
+				m.startupSendHolds[rec.ID] = holder.HoldSends(rec.ID)
 			}
 		}
 	}
@@ -6358,10 +6363,17 @@ func (m *Manager) ReconcileBackground(ctx context.Context) (resultErr error) {
 	}
 	m.startupProvisioningRetries = nil
 	recs, err := m.store.ListAllSessions(ctx)
+	if err == nil {
+		m.reconcileLivePass(ctx, recs)
+	}
+	// Release skipped sessions before the transition outbox tries to deliver to them.
+	for _, release := range m.startupSendHolds {
+		release()
+	}
+	m.startupSendHolds = nil
 	if err != nil {
 		return errors.Errorf("reconcile: list sessions: %w", err)
 	}
-	m.reconcileLivePass(ctx, recs)
 	for _, rec := range recs {
 		if !rec.IsTerminated {
 			continue
@@ -6398,7 +6410,10 @@ func (m *Manager) reconcileLivePass(ctx context.Context, recs []domain.SessionRe
 			continue
 		}
 		first.Add(1)
-		m.queueRecoveryLocked(ctx, rec, &first).keep = ctx
+		check := m.queueRecoveryLocked(ctx, rec, &first)
+		check.keep = ctx
+		check.releaseSends = m.startupSendHolds[rec.ID]
+		delete(m.startupSendHolds, rec.ID)
 	}
 	m.agentOpMu.Unlock()
 	// The first pass still waits for all initial observations. Each retry can

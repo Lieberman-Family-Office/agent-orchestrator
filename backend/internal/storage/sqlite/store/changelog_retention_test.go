@@ -150,7 +150,7 @@ func TestChangeLogRetentionPrunesToMaxRowsInBatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		if rec.Activity.State == domain.ActivityActive {
 			rec.Activity.State = domain.ActivityIdle
 		} else {
@@ -162,18 +162,16 @@ func TestChangeLogRetentionPrunesToMaxRowsInBatches(t *testing.T) {
 		}
 	}
 
-	removed, err := s.PruneChangeLogToMaxRows(ctx, 3, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if removed != 2 {
-		t.Fatalf("first batch removed = %d, want 2", removed)
+	for _, want := range []int64{2, 1, 0} {
+		if removed, err := s.PruneChangeLogToMaxRows(ctx, 3, 2); err != nil || removed != want {
+			t.Fatalf("prune removed %d, want %d: %v", removed, want, err)
+		}
 	}
 	events, err := s.EventsAfter(ctx, 0, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 3 || events[0].Seq != 3 {
-		t.Fatalf("remaining events = %#v, want seq 3-5", events)
+	if len(events) != 3 || events[0].Seq != 4 || events[2].Seq != 6 {
+		t.Fatalf("remaining events = %#v, want seq 4-6", events)
 	}
 }

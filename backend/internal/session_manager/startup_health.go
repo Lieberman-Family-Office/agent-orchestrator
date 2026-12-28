@@ -137,6 +137,7 @@ type recoveryCheck struct {
 	cancel            context.CancelFunc
 	first             *sync.WaitGroup
 	releaseHarness    func()
+	releaseSends      func()
 	done              chan struct{}
 	order             uint64
 	queued, due       time.Time
@@ -311,6 +312,9 @@ func (m *Manager) finishRecoveryLocked(check *recoveryCheck, err error) {
 	delete(m.agentOperations, id)
 	m.recordRecoveryResult(check.rec, err)
 	m.resumeDeferredInterfaceRecoveryLocked(id)
+	if check.releaseSends != nil {
+		check.releaseSends()
+	}
 	close(check.done)
 	if check.first != nil {
 		check.first.Done()

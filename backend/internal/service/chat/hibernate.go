@@ -830,7 +830,9 @@ func (s *Service) HoldSends(id domain.SessionID) (release func()) {
 	s.wakeMu.Unlock()
 	return func() {
 		s.wakeMu.Lock()
-		delete(s.sendHolds, id)
+		if s.sendHolds[id] == held {
+			delete(s.sendHolds, id)
+		}
 		s.wakeMu.Unlock()
 		close(held)
 	}

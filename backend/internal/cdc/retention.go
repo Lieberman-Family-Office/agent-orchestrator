@@ -10,9 +10,8 @@ const (
 	// DefaultRetention keeps enough history for normal SSE reconnects without
 	// allowing the durable feed to grow forever.
 	DefaultRetention = 7 * 24 * time.Hour
-	// DefaultRetentionInterval is long enough to avoid competing with normal
-	// writes while still recovering a database that already exceeded the cap.
-	DefaultRetentionInterval = 15 * time.Minute
+	// Smaller passes at the same rate: 80,000 excess rows per 15 minutes.
+	DefaultRetentionInterval = 90 * time.Second
 )
 
 const (
@@ -22,7 +21,7 @@ const (
 	DefaultMaxRows int64 = 100_000
 	// DefaultRetentionBatch bounds each delete transaction so cleanup cannot
 	// monopolize SQLite's single writer connection.
-	DefaultRetentionBatch         int64 = 10_000
+	DefaultRetentionBatch         int64 = 1_000
 	defaultRetentionBatchesPerRun int   = 8
 )
 
@@ -130,6 +129,13 @@ func (j *RetentionJanitor) RunOnce(ctx context.Context) error {
 		total += removed
 		if removed == 0 {
 			break
+		}
+		if i+1 < j.maxBatches {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+			}
 		}
 	}
 	if total > 0 {

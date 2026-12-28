@@ -180,15 +180,16 @@ func (s *stallingStore) GetSession(ctx context.Context, id domain.SessionID) (do
 func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
 	for _, method := range []string{"plain", "steer-or-send"} {
 		t.Run(method, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
 			st := openStore(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
 			provider := newSteerRecorder()
 			rec, found, err := st.GetSession(ctx, testSession)
 			if err != nil || !found {
 				t.Fatalf("read session: %v", err)
 			}
 			rec.Metadata.ProviderConversationID = provider.ProviderConversationID()
+			rec.Metadata.WorkspacePath, rec.Metadata.Branch = t.TempDir(), "main"
 			rec.Activity.State = domain.ActivityIdle
 			if err := st.UpdateSession(ctx, rec); err != nil {
 				t.Fatal(err)
@@ -218,7 +219,7 @@ func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
 			case <-time.After(100 * time.Millisecond):
 			}
 			if _, err := svc.Start(ctx, chatsvc.StartConfig{SessionID: testSession, ProjectID: testProject,
-				Harness: domain.HarnessCodex, WorkspacePath: t.TempDir(), ProviderConversationID: rec.Metadata.ProviderConversationID}); err != nil {
+				Harness: domain.HarnessCodex, WorkspacePath: rec.Metadata.WorkspacePath, ProviderConversationID: rec.Metadata.ProviderConversationID}); err != nil {
 				t.Fatal(err)
 			}
 			if err := mgr.ReconcileBackground(ctx); err != nil {

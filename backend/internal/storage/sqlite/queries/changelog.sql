@@ -23,8 +23,9 @@ DELETE FROM change_log
 WHERE seq IN (
     SELECT cl.seq
     FROM change_log AS cl
+    WHERE cl.seq <= (SELECT seq FROM change_log ORDER BY seq DESC LIMIT 1 OFFSET sqlc.arg(max_rows))
     ORDER BY cl.seq ASC
-    LIMIT MIN(sqlc.arg(batch_limit), MAX(0, (SELECT COUNT(*) FROM change_log) - sqlc.arg(max_rows)))
+    LIMIT sqlc.arg(batch_limit)
 );
 
 -- NOTE: `DELETE FROM change_log WHERE session_id = ?` is intentionally NOT

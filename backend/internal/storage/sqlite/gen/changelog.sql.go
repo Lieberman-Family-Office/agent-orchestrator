@@ -50,18 +50,19 @@ DELETE FROM change_log
 WHERE seq IN (
     SELECT cl.seq
     FROM change_log AS cl
+    WHERE cl.seq <= (SELECT seq FROM change_log ORDER BY seq DESC LIMIT 1 OFFSET ?1)
     ORDER BY cl.seq ASC
-    LIMIT MIN(?1, MAX(0, (SELECT COUNT(*) FROM change_log) - ?2))
+    LIMIT ?2
 )
 `
 
 type PruneChangeLogToMaxRowsParams struct {
-	BatchLimit interface{}
-	MaxRows    interface{}
+	MaxRows    int64
+	BatchLimit int64
 }
 
 func (q *Queries) PruneChangeLogToMaxRows(ctx context.Context, arg PruneChangeLogToMaxRowsParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, pruneChangeLogToMaxRows, arg.BatchLimit, arg.MaxRows)
+	result, err := q.db.ExecContext(ctx, pruneChangeLogToMaxRows, arg.MaxRows, arg.BatchLimit)
 	if err != nil {
 		return 0, err
 	}

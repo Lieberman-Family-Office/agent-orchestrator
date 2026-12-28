@@ -13,7 +13,7 @@ import (
 
 func TestLiveCDCDoesNotPruneBeforeSessionRecovery(t *testing.T) {
 	st := sqlitetest.MustOpen(t)
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	now := time.Now().UTC()
 	if err := st.UpsertProject(ctx, domain.ProjectRecord{ID: "proj", Path: t.TempDir(), RegisteredAt: now}); err != nil {
@@ -45,6 +45,21 @@ func TestLiveCDCDoesNotPruneBeforeSessionRecovery(t *testing.T) {
 	}
 	if events, err := st.EventsAfter(ctx, 0, 10); err != nil || len(events) != 2 {
 		t.Fatalf("before recovery: got %d events, want both the old and live row: %v", len(events), err)
+	}
+	pipe.startRetention(ctx, st, slog.New(slog.DiscardHandler))
+	for {
+		events, err := st.EventsAfter(ctx, 0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) == 1 && events[0].Type == cdc.EventSessionUpdated {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("retention did not remove only the expired row after recovery")
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 

@@ -33,13 +33,15 @@ func startCDC(ctx context.Context, store *sqlite.Store, logger *slog.Logger) (*c
 	if err := poller.SeekToHead(ctx); err != nil {
 		return nil, err
 	}
-	janitor := cdc.NewRetentionJanitor(store, cdc.RetentionConfig{Logger: logger})
 	return &cdcPipeline{
-		Broadcaster:   bcast,
-		urgentWake:    urgentWake,
-		done:          poller.Start(ctx),
-		retentionDone: janitor.Start(ctx),
+		Broadcaster: bcast,
+		urgentWake:  urgentWake,
+		done:        poller.Start(ctx),
 	}, nil
+}
+
+func (p *cdcPipeline) startRetention(ctx context.Context, store *sqlite.Store, logger *slog.Logger) {
+	p.retentionDone = cdc.NewRetentionJanitor(store, cdc.RetentionConfig{Logger: logger}).Start(ctx)
 }
 
 func (p *cdcPipeline) NotifyUrgentWrite() {
