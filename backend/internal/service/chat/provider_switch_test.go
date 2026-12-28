@@ -2594,6 +2594,24 @@ func TestColdStartRequiresOwnedClaudeHistory(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.wantSuccess {
+				if err := h.st.SettleTurnByID(ctx, "saved", domain.TurnStateCompleted, "", h.clock); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.st.SetSessionVersionSwitchFailed(ctx, testSession, "new", h.clock); err != nil {
+					t.Fatal(err)
+				}
+				for _, id := range []string{"uncertain", "unsent"} {
+					created, err := h.st.AppendUserMessage(ctx, h.ctrl.ConversationID(), testSession, rec.Metadata.ControllerGeneration,
+						domain.ConversationMessage{ID: "msg-" + id, ClientMessageID: id, Text: id, Origin: domain.MessageOriginHuman}, id, h.clock)
+					if err != nil || !created {
+						t.Fatalf("queue %s: created=%v err=%v", id, created, err)
+					}
+				}
+				if err := h.st.RecordProviderInput(ctx, "uncertain", "uncertain"); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.cold {
 				ctx = ports.WithColdStart(ctx)
 			}
@@ -2614,6 +2632,12 @@ func TestColdStartRequiresOwnedClaudeHistory(t *testing.T) {
 			})
 			if resumed.FreshIfMissing || !resumed.RequireHistory || resumed.AllowResumeWithoutReplay != (tc.cold && tc.answered) || (err == nil) != tc.wantSuccess {
 				t.Fatalf("fresh=%v required=%v allow=%v err=%v", resumed.FreshIfMissing, resumed.RequireHistory, resumed.AllowResumeWithoutReplay, err)
+			}
+			if tc.wantSuccess {
+				queue, err := h.st.ListQueuedBatch(ctx, h.ctrl.ConversationID(), 0)
+				if err != nil || len(queue) != 1 || queue[0].ClientMessageID != "unsent" {
+					t.Fatalf("cold restart after a failed upgrade: queue=%+v err=%v", queue, err)
+				}
 			}
 		})
 	}
