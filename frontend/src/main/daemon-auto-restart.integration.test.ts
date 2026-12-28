@@ -279,7 +279,7 @@ describe("main.ts desktop quit daemon cleanup", () => {
 		h.quit();
 		await vi.advanceTimersByTimeAsync(0);
 		expect(h.quitTelemetry.finish).toHaveBeenCalledWith("quit");
-		expect(h.fetch).toHaveBeenCalledTimes(2);
+		expect(h.fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(["/internal/telemetry/usage-flush"]);
 		expect(h.shutdownDaemonForDesktopQuit).toHaveBeenCalledOnce();
 	});
 
