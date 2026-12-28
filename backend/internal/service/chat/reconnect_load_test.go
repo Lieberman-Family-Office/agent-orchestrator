@@ -178,7 +178,7 @@ func (s *stallingStore) GetSession(ctx context.Context, id domain.SessionID) (do
 }
 
 func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
-	for _, method := range []string{"plain", "steer-or-send"} {
+	for _, method := range []string{"plain", "steer-or-send", "changed-provider", "changed-branch", "canceled", "overlap"} {
 		t.Run(method, func(t *testing.T) {
 			st := openStore(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -194,6 +194,10 @@ func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
 			if err := st.UpdateSession(ctx, rec); err != nil {
 				t.Fatal(err)
 			}
+			conversation, err := st.CreateConversation(ctx, "original", domain.ConversationScopeSession, testProject, testSession, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
 			var ids atomic.Int64
 			svc := chatsvc.New(chatsvc.Options{Store: st, Sessions: st, Reader: fullSnapshotReader(st),
 				Drivers: fakeRegistry{driver: fakeDriver{conv: provider}}, NewID: func() string { return fmt.Sprint(ids.Add(1)) }})
@@ -204,19 +208,42 @@ func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
 			if err := mgr.ReconcileStartupSafety(ctx); err != nil {
 				t.Fatal(err)
 			}
+			if method == "overlap" {
+				release := svc.HoldSends(testSession)
+				release()
+			}
+			request, abandon := context.WithCancel(ctx)
+			defer abandon()
 			sent := make(chan error, 1)
 			go func() {
-				if method == "plain" {
-					sent <- mgr.Send(ctx, testSession, "early", nil)
+				if method == "plain" || method == "changed-provider" {
+					sent <- mgr.Send(request, testSession, "early", nil)
 					return
 				}
-				_, err := svc.SteerOrSend(ctx, testSession, ports.ChatUserMessage{Text: "early", ClientMessageID: "once"}, false)
+				_, err := svc.SteerOrSend(request, testSession, ports.ChatUserMessage{Text: "early", ClientMessageID: "once"}, false)
 				sent <- err
 			}()
 			select {
 			case err := <-sent:
 				t.Fatalf("send returned before startup could attach the controller: %v", err)
 			case <-time.After(100 * time.Millisecond):
+			}
+			switch method {
+			case "canceled":
+				abandon()
+			case "changed-provider":
+				provider.providerConversationID = "other-thread"
+				rec.Metadata.ProviderConversationID = provider.ProviderConversationID()
+				if err := st.UpdateSession(ctx, rec); err != nil {
+					t.Fatal(err)
+				}
+			case "changed-branch":
+				branch := domain.ConversationBranch{ID: "other", ConversationID: conversation.ID, SessionID: testSession,
+					ParentBranchID: conversation.ActiveBranchID, ProviderConversationID: rec.Metadata.ProviderConversationID,
+					ProviderScopeID: "other-scope", CreatedAt: time.Now()}
+				if err := st.CreateAndActivateConversationBranch(ctx, testSession, branch, "other-generation", time.Now()); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if _, err := svc.Start(ctx, chatsvc.StartConfig{SessionID: testSession, ProjectID: testProject,
 				Harness: domain.HarnessCodex, WorkspacePath: rec.Metadata.WorkspacePath, ProviderConversationID: rec.Metadata.ProviderConversationID}); err != nil {
@@ -225,7 +252,16 @@ func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
 			if err := mgr.ReconcileBackground(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if err := <-sent; err != nil || provider.sendCallCount() != 1 {
+			err = <-sent
+			if method == "canceled" || strings.HasPrefix(method, "changed-") {
+				want := chatsvc.ErrControllerHandoff
+				if method == "canceled" {
+					want = context.Canceled
+				}
+				if !errors.Is(err, want) || provider.sendCallCount() != 0 {
+					t.Fatalf("expected %v and no dispatch: %v, calls=%d", want, err, provider.sendCallCount())
+				}
+			} else if err != nil || provider.sendCallCount() != 1 {
 				t.Fatalf("early send: %v, provider calls: %d, want one", err, provider.sendCallCount())
 			}
 		})

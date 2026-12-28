@@ -10,7 +10,7 @@ const (
 	// DefaultRetention keeps enough history for normal SSE reconnects without
 	// allowing the durable feed to grow forever.
 	DefaultRetention = 7 * 24 * time.Hour
-	// Smaller passes at the same rate: 80,000 excess rows per 15 minutes.
+	// DefaultRetentionInterval keeps the deletion budget at 80,000 excess rows per 15 minutes.
 	DefaultRetentionInterval = 90 * time.Second
 )
 
