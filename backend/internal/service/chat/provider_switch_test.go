@@ -2566,13 +2566,14 @@ func TestColdStartRequiresOwnedClaudeHistory(t *testing.T) {
 	for _, tc := range []struct {
 		name                                   string
 		cold, oversized, answered, replacement bool
-		wantSuccess                            bool
+		failedUpgrade, wantSuccess             bool
 	}{
-		{"saved Claude turn", true, true, true, false, true},
-		{"ordinary strict resume", false, true, true, false, false},
-		{"unavailable replay without size proof", true, false, true, false, false},
-		{"unanswered switch", true, true, false, false, false},
-		{"different provider handle", true, true, true, true, false},
+		{"saved Claude turn", true, true, true, false, false, true},
+		{"failed upgrade with queued messages", true, true, true, false, true, true},
+		{"ordinary strict resume", false, true, true, false, false, false},
+		{"unavailable replay without size proof", true, false, true, false, false, false},
+		{"unanswered switch", true, true, false, false, false, false},
+		{"different provider handle", true, true, true, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, _ := newEditHarness(t, false)
@@ -2594,7 +2595,7 @@ func TestColdStartRequiresOwnedClaudeHistory(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tc.wantSuccess {
+			if tc.failedUpgrade {
 				if err := h.st.SettleTurnByID(ctx, "saved", domain.TurnStateCompleted, "", h.clock); err != nil {
 					t.Fatal(err)
 				}
@@ -2633,7 +2634,7 @@ func TestColdStartRequiresOwnedClaudeHistory(t *testing.T) {
 			if resumed.FreshIfMissing || !resumed.RequireHistory || resumed.AllowResumeWithoutReplay != (tc.cold && tc.answered) || (err == nil) != tc.wantSuccess {
 				t.Fatalf("fresh=%v required=%v allow=%v err=%v", resumed.FreshIfMissing, resumed.RequireHistory, resumed.AllowResumeWithoutReplay, err)
 			}
-			if tc.wantSuccess {
+			if tc.failedUpgrade {
 				queue, err := h.st.ListQueuedBatch(ctx, h.ctrl.ConversationID(), 0)
 				if err != nil || len(queue) != 1 || queue[0].ClientMessageID != "unsent" {
 					t.Fatalf("cold restart after a failed upgrade: queue=%+v err=%v", queue, err)
