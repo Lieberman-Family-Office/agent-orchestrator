@@ -15,10 +15,7 @@ const prefix = "ao-harness:"
 // Encode records the harness beside an otherwise opaque provider conversation
 // ID. The ACP transport continues to use the raw ID internally.
 func Encode(harness domain.AgentHarness, providerID string) string {
-	if providerID == "" {
-		return ""
-	}
-	return prefix + string(harness) + ":" + providerID
+	return domain.OpenCodeConversationID(harness, providerID)
 }
 
 // Decode verifies the durable harness identity and returns the provider's raw

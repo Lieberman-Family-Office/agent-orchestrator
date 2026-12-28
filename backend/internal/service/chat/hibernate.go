@@ -11,7 +11,6 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/opencodeidentity"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -857,7 +856,7 @@ func sameHeldChat(before, now domain.SessionRecord) bool {
 		return false
 	}
 	if before.Harness == domain.HarnessOpenCode && now.Harness == domain.HarnessOpenCodeV2 {
-		return now.Metadata.ProviderConversationID == opencodeidentity.Encode(now.Harness, before.Metadata.ProviderConversationID)
+		return now.Metadata.ProviderConversationID == domain.OpenCodeConversationID(now.Harness, before.Metadata.ProviderConversationID)
 	}
 	return now.Harness == before.Harness && now.Metadata.ProviderConversationID == before.Metadata.ProviderConversationID
 }

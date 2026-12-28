@@ -177,8 +177,20 @@ func (s *stallingStore) GetSession(ctx context.Context, id domain.SessionID) (do
 	return s.Store.GetSession(ctx, id)
 }
 
+type startupSendStore struct {
+	*sqlite.Store
+	read chan struct{}
+	once sync.Once
+}
+
+func (s *startupSendStore) ConversationForSession(ctx context.Context, id domain.SessionID) (domain.ConversationRecord, error) {
+	conversation, err := s.Store.ConversationForSession(ctx, id)
+	s.once.Do(func() { close(s.read) })
+	return conversation, err
+}
+
 func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
-	for _, method := range []string{"plain", "steer-or-send", "changed-provider", "changed-branch", "canceled", "overlap"} {
+	for _, method := range []string{"plain", "steer-or-send", "changed-provider", "changed-branch", "canceled", "overlap", "same-thread-upgrade"} {
 		t.Run(method, func(t *testing.T) {
 			st := openStore(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -187,6 +199,9 @@ func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
 			rec, found, err := st.GetSession(ctx, testSession)
 			if err != nil || !found {
 				t.Fatalf("read session: %v", err)
+			}
+			if method == "same-thread-upgrade" {
+				rec.Harness = domain.HarnessOpenCode
 			}
 			rec.Metadata.ProviderConversationID = provider.ProviderConversationID()
 			rec.Metadata.WorkspacePath, rec.Metadata.Branch = t.TempDir(), "main"
@@ -199,7 +214,8 @@ func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
 				t.Fatal(err)
 			}
 			var ids atomic.Int64
-			svc := chatsvc.New(chatsvc.Options{Store: st, Sessions: st, Reader: fullSnapshotReader(st),
+			observed := &startupSendStore{Store: st, read: make(chan struct{})}
+			svc := chatsvc.New(chatsvc.Options{Store: observed, Sessions: st, Reader: fullSnapshotReader(st),
 				Drivers: fakeRegistry{driver: fakeDriver{conv: provider}}, NewID: func() string { return fmt.Sprint(ids.Add(1)) }})
 			defer svc.StopAll(context.Background())
 			launcher := &reconnectLauncher{Service: svc}
@@ -226,11 +242,19 @@ func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
 			select {
 			case err := <-sent:
 				t.Fatalf("send returned before startup could attach the controller: %v", err)
-			case <-time.After(100 * time.Millisecond):
+			case <-observed.read:
+			case <-ctx.Done():
+				t.Fatal("send never read its original conversation")
 			}
 			switch method {
 			case "canceled":
 				abandon()
+			case "same-thread-upgrade":
+				provider.providerConversationID = "ao-harness:opencode-v2:" + rec.Metadata.ProviderConversationID
+				if err := st.MoveSessionHarness(ctx, rec, domain.HarnessOpenCodeV2, rec.Metadata.ProviderConversationID, provider.ProviderConversationID()); err != nil {
+					t.Fatal(err)
+				}
+				rec.Harness, rec.Metadata.ProviderConversationID = domain.HarnessOpenCodeV2, provider.ProviderConversationID()
 			case "changed-provider":
 				provider.providerConversationID = "other-thread"
 				if err := st.RebindUnansweredBranchProvider(ctx, conversation.ID, conversation.ActiveBranchID, rec.Metadata.ProviderConversationID, provider.ProviderConversationID()); err != nil {
@@ -249,7 +273,7 @@ func TestSendsDuringStartupWaitForTheOriginalChat(t *testing.T) {
 				}
 			}
 			if _, err := svc.Start(ctx, chatsvc.StartConfig{SessionID: testSession, ProjectID: testProject,
-				Harness: domain.HarnessCodex, WorkspacePath: rec.Metadata.WorkspacePath, ProviderConversationID: rec.Metadata.ProviderConversationID}); err != nil {
+				Harness: rec.Harness, WorkspacePath: rec.Metadata.WorkspacePath, ProviderConversationID: rec.Metadata.ProviderConversationID}); err != nil {
 				t.Fatal(err)
 			}
 			if err := mgr.ReconcileBackground(ctx); err != nil {
