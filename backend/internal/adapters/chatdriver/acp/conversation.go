@@ -465,6 +465,8 @@ type conversation struct {
 	closeOnce    sync.Once
 	closing      chan struct{}
 
+	resumedOversized bool
+
 	historyMu     sync.Mutex
 	history       *historyCapture
 	historyEvents []ports.ChatEvent
@@ -728,6 +730,8 @@ func (c *conversation) ProviderRetained() bool {
 // ReconnectedLive distinguishes the same initialized ACP connection from a
 // replacement process recovered with session/load or session/resume.
 func (c *conversation) ReconnectedLive() bool { return c.proc.reconnected }
+
+func (c *conversation) ResumedOversizedHistory() bool { return c.resumedOversized }
 
 // ValidateLiveReconnect checks prompt ownership without releasing the journal or acknowledging a result.
 func (c *conversation) ValidateLiveReconnect(providerTurnID string) (string, error) {

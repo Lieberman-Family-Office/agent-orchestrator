@@ -2,6 +2,7 @@ package sessionmanager
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -362,6 +363,19 @@ func TestCrashLeavesStaleTurnsAndStoppedSessionsAlone(t *testing.T) {
 		"stale turn": func(rec *domain.SessionRecord) {
 			rec.Activity = domain.Activity{State: domain.ActivityActive, LastActivityAt: time.Now().Add(-interruptedFor - time.Hour)}
 		},
+		"hibernated worker": func(rec *domain.SessionRecord) {
+			now := time.Now()
+			rec.Activity.State, rec.HibernatedAt = domain.ActivityIdle, &now
+		},
+		"archived worker": func(rec *domain.SessionRecord) {
+			rec.Activity.State, rec.IsTerminated = domain.ActivityIdle, true
+		},
+		"unopened import": func(rec *domain.SessionRecord) {
+			rec.Activity.State, rec.Metadata.ImportSource = domain.ActivityIdle, &domain.SessionImportSource{}
+		},
+		"moving worker": func(rec *domain.SessionRecord) {
+			rec.Activity.State, rec.MoveStarted = domain.ActivityIdle, "pending"
+		},
 		"stopped worker": func(rec *domain.SessionRecord) {
 			rec.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: time.Now().Add(-time.Hour)}
 		},
@@ -389,25 +403,30 @@ func TestCrashLeavesStaleTurnsAndStoppedSessionsAlone(t *testing.T) {
 	}
 }
 
-// An orchestrator that was idle when the daemon stopped is started again,
-// without a message: coordination resumes before any report wakes it.
-func TestIdleOrchestratorIsStartedAfterARestart(t *testing.T) {
+func TestIdleAgentIsStartedAfterARestart(t *testing.T) {
+	for _, kind := range []domain.SessionKind{domain.KindWorker, domain.KindOrchestrator} {
+		t.Run(string(kind), func(t *testing.T) { checkIdleRestart(t, kind) })
+	}
+}
+
+func checkIdleRestart(t *testing.T, kind domain.SessionKind) {
+	t.Helper()
 	m, st, messenger := crashedResumeManager(t, func(rec *domain.SessionRecord) {
-		rec.Kind = domain.KindOrchestrator
+		rec.Kind = kind
 		rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now().Add(-6 * time.Hour)}
 	})
 	if err := m.NoteInterruptedWork(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if resumeMarked(t, m, "mer-1") || !startMarked(t, m, "mer-1") {
-		t.Fatal("an idle orchestrator must be marked to start, not to resume a turn")
+		t.Fatal("an idle agent must start without resuming a turn")
 	}
 	agentsFoundGone(st)
 	if err := m.ResumeAfterQuit(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := st.sessions["mer-1"].Activity.State; got != domain.ActivityIdle {
-		t.Fatalf("orchestrator is %q, want it started", got)
+		t.Fatalf("agent is %q, want it started", got)
 	}
 	if startMarked(t, m, "mer-1") || len(messenger.msgs) != 0 {
 		t.Fatalf("marker kept or messages sent: %q", messenger.msgs)
@@ -521,6 +540,22 @@ func TestResumeAfterQuitDoesNotResendAnUnconfirmedAsk(t *testing.T) {
 	}
 	if len(messenger.msgs) != 1 || resumeMarked(t, m, "mer-1") {
 		t.Fatalf("msgs = %q, marker = %v; want one ask and the marker gone", messenger.msgs, resumeMarked(t, m, "mer-1"))
+	}
+}
+
+func TestStopCancelsPendingColdRestart(t *testing.T) {
+	m, st, _ := crashedResumeManager(t, func(rec *domain.SessionRecord) {
+		rec.Activity.State = domain.ActivityIdle
+	})
+	if err := m.NoteInterruptedWork(ctx); err != nil {
+		t.Fatal(err)
+	}
+	agentsFoundGone(st)
+	if _, err := m.ExitAgent(ctx, "mer-1"); !errors.Is(err, ErrAgentExited) {
+		t.Fatalf("exit: %v", err)
+	}
+	if err := m.ResumeAfterQuit(ctx); err != nil || st.sessions["mer-1"].Activity.State != domain.ActivityExited || startMarked(t, m, "mer-1") {
+		t.Fatalf("the sweep undid an explicit stop: %v", err)
 	}
 }
 

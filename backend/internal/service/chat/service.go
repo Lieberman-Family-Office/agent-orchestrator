@@ -728,19 +728,22 @@ func (s *Service) settleStrandedActivities(ctx context.Context, session domain.S
 
 // settleOrphanedWork closes out anything a previous controller left behind.
 //
-// Best-effort by design: a failure here must not stop a session from coming back,
-// because a session the user cannot reopen is worse than a stale row. Both
-// failures are logged rather than swallowed.
-func (s *Service) settleOrphanedWork(ctx context.Context, session domain.SessionID, conversationID string, sameProviderBranch bool) {
+// Manual recovery remains best effort. Automatic restart must reconcile
+// uncertain deliveries before it can drain the surviving queue.
+func (s *Service) settleOrphanedWork(ctx context.Context, session domain.SessionID, conversationID string, sameProviderBranch bool) error {
 	now := s.now()
 	resumedConversationID := ""
 	if sameProviderBranch {
 		resumedConversationID = conversationID
 	}
 	if err := s.store.SettleOrphanedTurns(ctx, session, resumedConversationID, now); err != nil {
+		if ports.IsColdStart(ctx) {
+			return errors.Errorf("settle cold-start turns: %w", err)
+		}
 		s.log.Error("chat start: settle orphaned turns", "session", session, "error", err)
 	}
 	s.failOrphanedRequests(ctx, session, conversationID, now)
+	return nil
 }
 
 // failOrphanedRequests closes the approvals and questions a previous controller
@@ -1350,13 +1353,24 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	defer release()
 	var conv ports.ChatConversation
 	hostID := providerHostID(cfg)
+	coldStart := ports.IsColdStart(ctx) && cfg.HistoryMode == ports.ChatHistoryRequired
+	if coldStart && (cfg.ProviderConversationID == "" || cfg.ProviderConversationID != sessionRecord.Metadata.ProviderConversationID || restoredProviderOwner) {
+		return nil, ports.ErrChatRecoveryInconclusive
+	}
+	allowOversized := false
 	freshIfMissing := cfg.FreshIfProviderConversationMissing
 	nativeSuggestions := s.providerWritesSuggestions(ctx, cfg)
 	if cfg.ProviderConversationID != "" {
 		// A target that has not answered yet still needs its standing context, though
 		// the source's turns come before it.
 		unanswered := s.branchUnanswered(ctx, cfg.SessionID, conversation.ID, activeBranch)
-		freshIfMissing = freshIfMissing || unanswered
+		freshIfMissing = !coldStart && (freshIfMissing || unanswered)
+		hasPriorTurns := conversation.LatestSequence > 0 && !unanswered && !s.everyTurnRolledBack(ctx, conversation.ID)
+		ordinaryResume := cfg.ProviderHandoff == nil && cfg.ProviderSwitch == nil && !cfg.ForkFirstStart && !freshIfMissing && conversation.LatestSequence > 0
+		allowOversized = coldStart && ordinaryResume && cfg.Harness == domain.HarnessClaudeCode && resumingActiveBranch &&
+			owner.Kind == domain.ConversationOwnerSession && !cfg.ReconnectOnly && !importingHistory && hasPriorTurns &&
+			activeBranch.ProviderConversationID == cfg.ProviderConversationID && !sessionRecord.Metadata.ConversationCheckpointState.Trusted() &&
+			len(replayCheckpoint.hardMismatches) == 0 && nativeEvidence == ""
 		if cfg.Harness == domain.HarnessCodex {
 			if err := admit(); err != nil {
 				return nil, err
@@ -1364,11 +1378,11 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		}
 		hostStart := time.Now()
 		conv, err = resume(ctx, ports.ChatResumeConfig{
-			AllowResumeWithoutReplay: cfg.HistoryMode == ports.ChatHistoryImport && cfg.ProviderHandoff == nil && cfg.ProviderSwitch == nil && !cfg.ForkFirstStart && !freshIfMissing && conversation.LatestSequence > 0,
+			AllowResumeWithoutReplay: allowOversized || (cfg.HistoryMode == ports.ChatHistoryImport && ordinaryResume),
 			SessionID:                hostID,
 			ProviderConversationID:   cfg.ProviderConversationID,
 			FreshIfMissing:           freshIfMissing,
-			HasPriorTurns:            conversation.LatestSequence > 0 && !unanswered && !s.everyTurnRolledBack(ctx, conversation.ID),
+			HasPriorTurns:            hasPriorTurns,
 			DataDir:                  cfg.DataDir,
 			WorkspacePath:            cfg.WorkspacePath,
 			Env:                      cfg.Env,
@@ -1444,6 +1458,13 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		cleanupErr := cleanupUnpublishedConversation(conv, false)
 		return nil, errors.Join(errors.Errorf("%w: native-history handoff cannot adopt an existing live provider; a fresh observation is required",
 			ports.ErrChatRecoveryInconclusive), cleanupErr)
+	}
+	if resumed, ok := conv.(interface{ ResumedOversizedHistory() bool }); allowOversized && ok && resumed.ResumedOversizedHistory() {
+		owned, readErr := s.store.HasOwnedProviderTurn(ctx, conversation.ID, activeBranch.ID, cfg.SessionID)
+		if readErr != nil || !owned {
+			return nil, errors.Join(ports.ErrChatRecoveryInconclusive, readErr, cleanupUnpublishedConversation(conv, false))
+		}
+		cfg.HistoryMode = ports.ChatHistoryDeferred
 	}
 	if cfg.ProviderConversationID != "" {
 		// Resume owns live-host adoption before installation/auth discovery. A
@@ -1578,7 +1599,9 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	if !liveReconnect && cfg.ProviderHandoff == nil &&
 		owner.Kind != domain.ConversationOwnerReview &&
 		!queuedBeforeFirstController && !preserveUndispatchedQueue {
-		s.settleOrphanedWork(ctx, cfg.SessionID, conversation.ID, resumingActiveBranch && !freshReplacement)
+		if err := s.settleOrphanedWork(ctx, cfg.SessionID, conversation.ID, resumingActiveBranch && !freshReplacement); err != nil {
+			return nil, errors.Join(err, cleanupUnpublishedConversation(conv, false))
+		}
 	} else if switchKeepsQueue {
 		// The queued messages go on to the new agent, but the approvals and
 		// questions the old one left cannot be answered there. A forced switch

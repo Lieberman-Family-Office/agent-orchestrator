@@ -1257,7 +1257,8 @@ func (d *Driver) resumeSession(
 	var configOptions []acpsdk.SessionConfigOption
 	var modes *acpsdk.SessionModeState
 	var historyConversation *refreshableConversation
-	if cfg.AllowResumeWithoutReplay && conv.proc.preferNativeResume && init.AgentCapabilities.SessionCapabilities.Resume != nil {
+	oversized := cfg.AllowResumeWithoutReplay && conv.proc.preferNativeResume && init.AgentCapabilities.SessionCapabilities.Resume != nil
+	if oversized {
 		// This controller will not have a typed replay to import.
 		init.AgentCapabilities.LoadSession = false
 	}
@@ -1302,6 +1303,7 @@ func (d *Driver) resumeSession(
 			conv.discard()
 			return nil, resumeSessionError(end, err)
 		}
+		conv.resumedOversized = oversized
 		configOptions = resp.ConfigOptions
 		modes = resp.Modes
 	}

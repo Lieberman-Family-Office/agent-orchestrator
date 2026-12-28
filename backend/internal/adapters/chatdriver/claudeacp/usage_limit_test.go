@@ -189,10 +189,14 @@ func TestClaudeOversizedHistoryResume(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		size     int64
-		optional bool
+		allow    bool
+		required bool
 		want     string
 	}{
-		{"large saved chat", 512 << 20, true, "session/resume"}, {"below budget", (512 << 20) - 1, true, "session/load"}, {"required history", 512 << 20, false, "session/load"},
+		{"large saved chat", 512 << 20, true, false, "session/resume"},
+		{"cold start", 512 << 20, true, true, "session/resume"},
+		{"below budget", (512 << 20) - 1, true, true, "session/load"},
+		{"required history", 512 << 20, false, true, "session/load"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			work := realDir(t)
@@ -209,7 +213,7 @@ func TestClaudeOversizedHistoryResume(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Setenv("AO_TEST_CLAUDE_RESTORE_METHOD", tc.want)
-			conv, err := New(quotaFixtureClaudePlugin{binary: exe}, nil, nil).Resume(t.Context(), ports.ChatResumeConfig{WorkspacePath: work, DataDir: t.TempDir(), SessionID: "ordinary-session", ProviderConversationID: id, HasPriorTurns: true, AllowResumeWithoutReplay: tc.optional, PrepareEnv: func(context.Context) (map[string]string, error) {
+			conv, err := New(quotaFixtureClaudePlugin{binary: exe}, nil, nil).Resume(t.Context(), ports.ChatResumeConfig{WorkspacePath: work, DataDir: t.TempDir(), SessionID: "ordinary-session", ProviderConversationID: id, HasPriorTurns: true, RequireHistory: tc.required, AllowResumeWithoutReplay: tc.allow, PrepareEnv: func(context.Context) (map[string]string, error) {
 				return map[string]string{"CLAUDE_CONFIG_DIR": profile}, nil
 			}})
 			if err != nil {
@@ -218,6 +222,10 @@ func TestClaudeOversizedHistoryResume(t *testing.T) {
 			defer conv.(ports.ChatProviderTerminator).Terminate()
 			if conv.ProviderConversationID() != id {
 				t.Fatal("provider identity changed")
+			}
+			resumed, ok := conv.(interface{ ResumedOversizedHistory() bool })
+			if !ok || resumed.ResumedOversizedHistory() != (tc.want == "session/resume") {
+				t.Fatalf("oversized resume evidence does not match %s", tc.want)
 			}
 		})
 	}

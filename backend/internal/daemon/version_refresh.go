@@ -36,6 +36,14 @@ func runVersionRefreshSweep(ctx context.Context, cfg config.Config, settings ver
 		select {
 		case <-ctx.Done():
 			return
+		case <-startupReconciled:
+			// Surviving hosts had first refusal. Start missing agents immediately,
+			// without waiting for the first maintenance tick or running it early.
+			startupReconciled = nil
+			if err := sessions.ResumeAfterQuit(ctx); err != nil && ctx.Err() == nil {
+				log.Warn("initial agent recovery failed", "err", err)
+			}
+			continue
 		case <-timer.C:
 			timer.Reset(versionRefreshSweepTick)
 		}
@@ -56,9 +64,9 @@ func runVersionRefreshSweep(ctx context.Context, cfg config.Config, settings ver
 		}
 		// Resuming waits for the startup reconcile: it reattaches the agents
 		// that survived, and a resume racing it could start a second one.
-		if reconciled(startupReconciled) {
+		if startupReconciled == nil {
 			if err := sessions.ResumeAfterQuit(ctx); err != nil && ctx.Err() == nil {
-				log.Warn("resuming interrupted sessions and starting orchestrators failed", "err", err)
+				log.Warn("retrying agent recovery failed", "err", err)
 			}
 		}
 		if installs != nil {
@@ -115,17 +123,4 @@ func managedHarnessRoot(cfg config.Config) string {
 		return ""
 	}
 	return filepath.Join(cfg.DataDir, "harnesses")
-}
-
-// reconciled reports a closed (or absent) startup-reconcile signal.
-func reconciled(done <-chan struct{}) bool {
-	if done == nil {
-		return true
-	}
-	select {
-	case <-done:
-		return true
-	default:
-		return false
-	}
 }

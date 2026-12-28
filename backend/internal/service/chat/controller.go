@@ -68,6 +68,7 @@ type Store interface {
 	ClaimReviewChatController(ctx context.Context, reviewID, providerID, generation string, now time.Time) (bool, error)
 	ConversationBranch(ctx context.Context, conversationID, branchID string) (domain.ConversationBranch, error)
 	HasConversationBranchTurns(ctx context.Context, conversationID, branchID string) (bool, error)
+	HasOwnedProviderTurn(ctx context.Context, conversationID, branchID string, session domain.SessionID) (bool, error)
 	CommitProviderSwitch(ctx context.Context, rec domain.SessionRecord, branch domain.ConversationBranch, generation string, settings domain.ConversationSettings, activity domain.ConversationActivity, request domain.ProviderSwitchRequest) error
 	ListTerminalTurns(ctx context.Context, id domain.SessionID) ([]domain.HandoffTurn, error)
 	LoadSessionHistoryPage(ctx context.Context, id domain.SessionID, offset, limit int) (domain.SessionHistoryPage, error)

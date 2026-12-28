@@ -3620,7 +3620,8 @@ async function confirmAgentQuit(): Promise<boolean> {
 }
 
 function shouldPreserveAgentsOnQuit(): boolean {
-	return preserveAgentsOnQuit || isUpdateRestartRequested();
+	// Let the next launch distinguish a reboot from an intentional agent stop.
+	return systemSessionEnding || preserveAgentsOnQuit || isUpdateRestartRequested();
 }
 
 async function shutdownDaemonForDesktopQuit(): Promise<void> {
