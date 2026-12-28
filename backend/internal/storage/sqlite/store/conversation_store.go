@@ -1292,6 +1292,19 @@ func (s *Store) HasConversationBranchTurns(ctx context.Context, conversationID, 
 	return hasTurns, nil
 }
 
+// HasOwnedProviderTurn verifies native continuity without loading the whole timeline.
+func (s *Store) HasOwnedProviderTurn(ctx context.Context, conversationID, branchID string, session domain.SessionID) (bool, error) {
+	var found bool
+	err := s.readDB.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM conversation_turns WHERE conversation_id = ? AND branch_id = ?
+		AND handled_by_session_id = ? AND provider_turn_id <> '' AND rolled_back_at IS NULL
+	)`, conversationID, branchID, session).Scan(&found)
+	if err != nil {
+		return false, errors.Errorf("check provider turn for %s: %w", session, err)
+	}
+	return found, nil
+}
+
 // LatestConversationTurn reads the latest non-rolled-back turn on the active
 // branch lineage without loading messages or activities.
 func (s *Store) LatestConversationTurn(ctx context.Context, conversationID string) (domain.ConversationTurn, error) {
@@ -2244,6 +2257,38 @@ func (s *Store) SettleOrphanedTurns(ctx context.Context, session domain.SessionI
 			HandledBySessionID: session,
 		}); err != nil {
 		return errors.Errorf("settle orphaned activities for %s: %w", session, err)
+	}
+	if resumedConversationID != "" && ports.IsColdStart(ctx) {
+		return s.inTxDB(ctx, "settle cold start turns", func(q *gen.Queries, db gen.DBTX) error {
+			if err := returnSessionHeldSteers(ctx, q, session, now); err != nil {
+				return err
+			}
+			// A returned steer looks queued again even though the provider accepted it.
+			_, err := db.ExecContext(ctx, `
+UPDATE conversation_turns AS t
+SET state = 'failed', error_message = 'controller ended before the turn completed', completed_at = ?
+WHERE t.handled_by_session_id = ? AND t.state IN ('queued', 'running')
+  AND NOT (t.state = 'queued' AND t.conversation_id = ? AND t.handled_by_review_id IS NULL
+           AND t.promotion_started_at IS NULL AND t.rolled_back_at IS NULL
+           AND t.provider_turn_id = '' AND t.started_at IS NULL AND t.completed_at IS NULL
+           AND t.provider_input_text = '' AND t.promoted_to_turn_id IS NULL AND t.retry_of_turn_id IS NULL
+           AND t.batched_input = 0 AND t.batch_delivery_kind = ''
+           AND EXISTS (SELECT 1 FROM conversations c JOIN conversation_messages m ON m.conversation_id = c.id
+                       WHERE c.id = t.conversation_id AND c.current_session_id = t.handled_by_session_id
+                         AND c.active_branch_id = t.branch_id AND m.branch_id = t.branch_id
+                         AND m.turn_id = t.id AND m.role = 'user'
+                         AND NOT EXISTS (SELECT 1 FROM conversation_edit_deliveries d
+                                         WHERE d.conversation_id = c.id AND d.client_message_id = m.client_message_id
+                                           AND d.state IN ('reserved', 'accepted'))
+                         AND NOT EXISTS (SELECT 1 FROM conversation_steer_deliveries d
+                                         WHERE d.conversation_id = c.id AND d.client_message_id = m.client_message_id
+                                           AND d.state IN ('reserved', 'accepted')))
+           AND t.id NOT IN (SELECT COALESCE(json_extract(detail_json, '$.sourceTurnId'), '')
+                            FROM conversation_activities WHERE conversation_id = ? AND kind = 'system'
+                              AND json_valid(detail_json) AND json_extract(detail_json, '$.event') IN ('steer', 'steer_returned')))`,
+				now, session, resumedConversationID, resumedConversationID)
+			return err
+		})
 	}
 	if err := returnSessionHeldSteers(ctx, q, session, now); err != nil {
 		return err

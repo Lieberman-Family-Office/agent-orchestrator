@@ -2558,6 +2558,67 @@ func TestResumeStartsAnUnansweredSwitchBranchFresh(t *testing.T) {
 	}
 }
 
+type oversizedResume struct{ *nativeHistoryConversation }
+
+func (oversizedResume) ResumedOversizedHistory() bool { return true }
+
+func TestColdStartRequiresOwnedClaudeHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name                                   string
+		cold, oversized, answered, replacement bool
+		wantSuccess                            bool
+	}{
+		{"saved Claude turn", true, true, true, false, true},
+		{"ordinary strict resume", false, true, true, false, false},
+		{"unavailable replay without size proof", true, false, true, false, false},
+		{"unanswered switch", true, true, false, false, false},
+		{"different provider handle", true, true, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, _ := newEditHarness(t, false)
+			ctx := t.Context()
+			completeTurn(t, h, "prior agent", "provider-turn-1")
+			awaitIdleWithMessages(t, h, 2)
+			if err := h.svc.SwitchProvider(ctx, testSession, domain.ProviderSwitchRequest{TargetHarness: domain.HarnessClaudeCode}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.svc.Stop(ctx, testSession); err != nil {
+				t.Fatal(err)
+			}
+			rec, _, err := h.st.GetSession(ctx, testSession)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.answered {
+				if err := h.st.AdoptProviderTurn(ctx, h.ctrl.ConversationID(), testSession, rec.Metadata.ControllerGeneration, "saved", "native-turn", h.clock); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.cold {
+				ctx = ports.WithColdStart(ctx)
+			}
+			conv := &nativeHistoryConversation{fakeConversation: newFakeConversation(), err: ports.ErrChatHistoryUnavailable}
+			if !tc.replacement {
+				conv.providerConversationID = rec.Metadata.ProviderConversationID
+			}
+			var resumed ports.ChatResumeConfig
+			driver := fakeDriver{conv: conv, resumeCfg: &resumed}
+			if tc.oversized {
+				driver.conv = oversizedResume{conv}
+			}
+			restarted := newRestartedEditService(t, h, driver, "cold-resume")
+			_, err = restarted.Start(ctx, chatsvc.StartConfig{
+				SessionID: testSession, ProjectID: testProject, Kind: domain.KindWorker,
+				Harness: domain.HarnessClaudeCode, WorkspacePath: t.TempDir(),
+				ProviderConversationID: rec.Metadata.ProviderConversationID, HistoryMode: ports.ChatHistoryRequired,
+			})
+			if resumed.FreshIfMissing || !resumed.RequireHistory || resumed.AllowResumeWithoutReplay != (tc.cold && tc.answered) || (err == nil) != tc.wantSuccess {
+				t.Fatalf("fresh=%v required=%v allow=%v err=%v", resumed.FreshIfMissing, resumed.RequireHistory, resumed.AllowResumeWithoutReplay, err)
+			}
+		})
+	}
+}
+
 func TestResumeChecksBranchTurnsWithoutLoadingTimeline(t *testing.T) {
 	for _, hasTurn := range []bool{false, true} {
 		t.Run(fmt.Sprintf("hasTurn=%v", hasTurn), func(t *testing.T) {

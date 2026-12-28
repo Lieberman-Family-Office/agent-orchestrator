@@ -70,27 +70,22 @@ func (m *Manager) noteResumeAfterQuit(id domain.SessionID) error {
 // one that stops again in the same launch is not started a second time. The
 // marker keeps its time, so markerExpired still counts from the quit or this
 // launch.
-func (m *Manager) noteResumedAfterQuit(id domain.SessionID) error {
-	path := m.resumeAfterQuitPath(id)
-	if path == "" {
-		return nil
-	}
-	info, err := os.Stat(path)
+func (m *Manager) noteResumedAfterQuit(path string) error {
+	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, []byte(m.clock().UTC().Format(time.RFC3339Nano)), 0o600); err != nil {
+	// Do not recreate a marker removed by a concurrent explicit stop.
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
 		return err
 	}
-	return os.Chtimes(path, info.ModTime(), info.ModTime())
+	_, err = file.WriteString(m.clock().UTC().Format(time.RFC3339Nano))
+	return errors.Join(err, file.Close(), os.Chtimes(path, info.ModTime(), info.ModTime()))
 }
 
 // resumedAfterQuitAt is when the sweep started the session's agent, if it did.
-func (m *Manager) resumedAfterQuitAt(id domain.SessionID) (time.Time, bool) {
-	path := m.resumeAfterQuitPath(id)
-	if path == "" {
-		return time.Time{}, false
-	}
+func resumedAfterQuitAt(path string) (time.Time, bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return time.Time{}, false
@@ -143,9 +138,7 @@ func (m *Manager) markerExpired(written time.Time) bool {
 	return now.Sub(since) > resumeAfterQuitFor
 }
 
-// startAfterRestartDir holds a marker for each orchestrator that was running,
-// idle or working, when the daemon last stopped: coordination resumes on its
-// own instead of waiting for a report or a person to wake it.
+// startAfterRestartDir holds starts that must not send a continuation prompt.
 func (m *Manager) startAfterRestartDir() string {
 	if m.dataDir == "" {
 		return ""
@@ -185,13 +178,9 @@ func (m *Manager) logResume(msg string, args ...any) {
 	}
 }
 
-// NoteInterruptedWork records what the daemon's last run left running, read
-// before anything at this start marks agents exited: a crash or power loss
-// writes none of the markers a desktop quit does. A session mid-turn within
-// interruptedFor is resumed like one a quit stopped, and an orchestrator that
-// was running, idle or working, is started again. A session a person stopped
-// (its agent already exited), or one asleep, is left as it was. Call it once,
-// before the activity observer and the startup reconcile.
+// NoteInterruptedWork runs before startup probes mark missing providers exited.
+// A reboot leaves no processes. A daemon replacement can leave live hosts, so
+// the sweep must wait for reconciliation before it acts on these markers.
 func (m *Manager) NoteInterruptedWork(ctx context.Context) error {
 	recs, err := m.store.ListAllSessions(ctx)
 	if err != nil {
@@ -201,7 +190,7 @@ func (m *Manager) NoteInterruptedWork(ctx context.Context) error {
 	m.launchedAt.Store(now.UnixNano())
 	var errs []error
 	for _, rec := range recs {
-		if rec.IsTerminated || rec.IsTaskPreparation {
+		if !restartEligible(rec) || rec.Activity.State == domain.ActivityExited {
 			continue
 		}
 		if rec.Activity.State == domain.ActivityActive {
@@ -212,46 +201,51 @@ func (m *Manager) NoteInterruptedWork(ctx context.Context) error {
 				m.logResume("interrupted turn found; resuming it once startup finishes", "sessionID", rec.ID)
 			}
 		}
-		if rec.Kind == domain.KindOrchestrator && rec.Activity.State != domain.ActivityExited && rec.HibernatedAt == nil {
+		if rec.Kind == domain.KindOrchestrator || rec.Kind == domain.KindWorker &&
+			(rec.Activity.State == domain.ActivityIdle || rec.Activity.State.NeedsInput()) {
 			errs = append(errs, m.noteStartAfterRestart(rec.ID))
-			m.logResume("orchestrator was running; starting it once startup finishes", "sessionID", rec.ID)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// ResumeAfterQuit brings back each session the last desktop quit stopped
-// mid-turn: an exited agent is started again, and an agent that is back and
-// idle is asked to continue, once. A session someone already got going, or
-// that is waiting on a person, is left to them. A session that cannot be
-// resumed yet keeps its marker for the next sweep, until markerExpired.
+func restartEligible(rec domain.SessionRecord) bool {
+	return !rec.IsTerminated && !rec.IsTaskPreparation && rec.HibernatedAt == nil &&
+		rec.MoveStarted == "" && rec.MovedTo == nil && !rec.NeedsImportResume() &&
+		rec.ProvisionState.WithDefault() == domain.SessionProvisionReady
+}
+
+// ResumeAfterQuit shares the four restart slots with version moves. An
+// interrupted orchestrator can have both markers; schedule each ID once.
 func (m *Manager) ResumeAfterQuit(ctx context.Context) error {
-	dir := m.resumeAfterQuitDir()
-	if dir == "" {
+	if m.dataDir == "" {
 		return nil
 	}
-	// Interrupted turns first: an orchestrator mid-turn has both markers,
-	// and its resume is the one that owes it the ask to continue.
-	var errs []error
-	entries, err := os.ReadDir(dir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		errs = append(errs, errors.Errorf("list sessions to resume after quit: %w", err))
-	}
-	for _, entry := range entries {
-		id := domain.SessionID(entry.Name())
-		if entry.IsDir() || m.resumeAfterQuitPath(id) == "" {
-			continue
+	var ids []domain.SessionID
+	seen := make(map[domain.SessionID]bool)
+	for _, dir := range []string{m.resumeAfterQuitDir(), m.startAfterRestartDir()} {
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errors.Errorf("list restart markers: %w", err)
 		}
-		if info, err := entry.Info(); err == nil && m.markerExpired(info.ModTime()) {
-			m.logResume("skipped: session not resumed within an hour of this launch, or stopped over a day ago", "sessionID", id, "stoppedAt", info.ModTime())
-			m.clearResumeAfterQuit(id)
-			continue
-		}
-		if err := m.resumeAfterQuitSession(ctx, id); err != nil {
-			errs = append(errs, errors.Errorf("resume %s after quit: %w", id, err))
+		for _, entry := range entries {
+			id := domain.SessionID(entry.Name())
+			if !seen[id] && entry.Type().IsRegular() && m.resumeAfterQuitPath(id) != "" {
+				ids = append(ids, id)
+				seen[id] = true
+			}
 		}
 	}
-	return errors.Join(append(errs, m.startOrchestratorsAfterRestart(ctx))...)
+	return m.forEachVersionMove(ctx, ids, m.resumeAfterQuitSession)
+}
+
+func (m *Manager) restartMarker(id domain.SessionID) (os.FileInfo, bool, error) {
+	info, err := os.Lstat(m.resumeAfterQuitPath(id))
+	if !errors.Is(err, os.ErrNotExist) {
+		return info, true, err
+	}
+	info, err = os.Lstat(m.startAfterRestartPath(id))
+	return info, false, err
 }
 
 func (m *Manager) resumeAfterQuitSession(ctx context.Context, id domain.SessionID) error {
@@ -259,147 +253,114 @@ func (m *Manager) resumeAfterQuitSession(ctx context.Context, id domain.SessionI
 	if err != nil {
 		return err
 	}
-	if !ok || rec.IsTerminated {
-		m.clearResumeAfterQuit(id)
-		return nil
+	if !ok || !restartEligible(rec) {
+		return m.cancelRestart(id)
 	}
-	// A chat still reattaching reads as it was before the launch, working or
-	// idle; it may yet turn out gone, so look again once the check settles.
-	if m.statusRecoveryPending(id) {
-		return nil
-	}
-	switch rec.Activity.State {
-	case domain.ActivityExited:
-		// A move to AO Cloud that is still pending is a person's to finish or
-		// roll back; resuming here would end it.
-		if rec.MoveStarted != "" {
-			m.logResume("skipped: interrupted turn not resumed, its move to AO Cloud is pending", "sessionID", id)
-			m.clearResumeAfterQuit(id)
-			return nil
-		}
-		// The sweep started it already this launch and it stopped again: it
-		// did not stay up, or a person quit it from its terminal. Starting it
-		// on every sweep would relaunch it each minute until markerExpired.
-		if resumedAt, ok := m.resumedAfterQuitAt(id); ok && !resumedAt.Before(time.Unix(0, m.launchedAt.Load())) {
-			m.logResume("skipped: agent stopped again after this launch resumed it", "sessionID", id)
-			m.clearResumeAfterQuit(id)
-			return nil
-		}
-		// Start it now; the nudge waits for a later sweep, so a terminal
-		// agent is up before anything is typed into it. Only with its own
-		// conversation: without one the agent would start over from its first
-		// prompt, which nobody asked for, so that session is left to a person.
-		if _, err := m.resumeAgentWithMode(ctx, id, true, nil); err != nil {
-			if errors.Is(err, ports.ErrNativeHistoryUnavailable) || errors.Is(err, ErrNotResumable) || errors.Is(err, ports.ErrChatUsageLimited) {
-				m.logResume("skipped: interrupted turn not resumed", "sessionID", id, "reason", err)
-				m.clearResumeAfterQuit(id)
-				return nil
-			}
-			return err
-		}
-		m.logResume("resumed interrupted turn", "sessionID", id)
-		return m.noteResumedAfterQuit(id)
-	case domain.ActivityIdle:
-		// Only the launch this sweep started is owed the ask. A person who
-		// started the agent, or prompted it since, has taken it over.
-		resumedAt, ok := m.resumedAfterQuitAt(id)
-		if ok && !rec.Metadata.LatestUserPromptAt.After(resumedAt) {
-			// An unconfirmed delivery was written to the agent: sending it
-			// again would ask twice.
-			if err := m.Send(ctx, id, resumeAfterQuitMessage, nil); err != nil && !errors.Is(err, ErrDeliveryUnconfirmed) {
-				return err
-			}
-			m.logResume("asked the resumed agent to pick up where it left off", "sessionID", id)
-		}
-		m.clearResumeAfterQuit(id)
-		return nil
-	case domain.ActivityActive, domain.ActivityWaitingInput, domain.ActivityBlocked:
-		m.clearResumeAfterQuit(id)
-		return nil
-	default:
-		// Not reported since the launch: look again on the next sweep.
-		return nil
-	}
-}
-
-// startOrchestratorsAfterRestart starts each orchestrator the daemon's last
-// run left running and finds stopped now, so coordination resumes on its own.
-// It is not asked anything: it was not mid-turn, or the interrupted-turn
-// marker resumes and asks it. One a person stopped since, one asleep, one
-// moving to AO Cloud, and one a usage limit holds are left alone. One that
-// cannot start yet is tried again on later sweeps, until markerExpired.
-func (m *Manager) startOrchestratorsAfterRestart(ctx context.Context) error {
-	dir := m.startAfterRestartDir()
-	if dir == "" {
-		return nil
-	}
-	entries, err := os.ReadDir(dir)
+	// Re-read after waiting for a slot. An explicit Stop removes both files.
+	info, interrupted, err := m.restartMarker(id)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return errors.Errorf("list orchestrators to start after restart: %w", err)
+		return err
 	}
-	var errs []error
-	for _, entry := range entries {
-		id := domain.SessionID(entry.Name())
-		if entry.IsDir() || m.startAfterRestartPath(id) == "" {
-			continue
+	if !info.Mode().IsRegular() || m.markerExpired(info.ModTime()) ||
+		(!interrupted && rec.Kind != domain.KindWorker && rec.Kind != domain.KindOrchestrator) {
+		return m.cancelRestart(id)
+	}
+	if m.statusRecoveryPending(id) {
+		return nil
+	}
+	if rec.ProjectID != "" {
+		project, found, err := m.store.GetProject(ctx, string(rec.ProjectID))
+		if err != nil {
+			return err
 		}
-		if info, err := entry.Info(); err == nil && m.markerExpired(info.ModTime()) {
-			m.logResume("skipped: orchestrator not started within an hour of this launch, or stopped over a day ago", "sessionID", id, "stoppedAt", info.ModTime())
-			m.clearStartAfterRestart(id)
-			continue
-		}
-		if err := m.startOrchestratorAfterRestart(ctx, id); err != nil {
-			errs = append(errs, errors.Errorf("start orchestrator %s after restart: %w", id, err))
+		if !found || !project.ArchivedAt.IsZero() {
+			return m.cancelRestart(id)
 		}
 	}
-	return errors.Join(errs...)
+	if rec.Activity.State == "" {
+		return nil // Not yet observed. Never infer a dead host from a failed probe.
+	}
+	path := m.startAfterRestartPath(id)
+	if interrupted {
+		path = m.resumeAfterQuitPath(id)
+	}
+	resumedAt, resumed := resumedAfterQuitAt(path)
+	if rec.Activity.State == domain.ActivityExited {
+		if resumed && !resumedAt.Before(time.Unix(0, m.launchedAt.Load())) {
+			return m.cancelRestart(id) // Stopped again after this launch resumed it.
+		}
+		return m.restartAgent(ctx, rec, path, interrupted)
+	}
+	if !resumed || rec.Activity.State != domain.ActivityIdle || rec.Metadata.LatestUserPromptAt.After(resumedAt) {
+		return m.cancelRestart(id) // Already attached, active, or taken over by a person.
+	}
+	return m.finishRestart(ctx, rec, interrupted, info.ModTime())
 }
 
-func (m *Manager) startOrchestratorAfterRestart(ctx context.Context, id domain.SessionID) error {
-	rec, ok, err := m.store.GetSession(ctx, id)
+func (m *Manager) restartAgent(ctx context.Context, rec domain.SessionRecord, path string, interrupted bool) error {
+	id := rec.ID
+	result, err := m.resumeAgentWithMode(ports.WithColdStart(ctx), id, true, nil, domain.NewSessionVersionMove(rec))
+	if err != nil {
+		if errors.Is(err, ports.ErrNativeHistoryUnavailable) || errors.Is(err, ErrNotResumable) || errors.Is(err, ports.ErrChatUsageLimited) {
+			m.logResume("skipped: agent cannot resume", "sessionID", id, "reason", err)
+			return m.cancelRestart(id)
+		}
+		return errors.Errorf("restart %s: %w", id, err)
+	}
+	if result.LiveReconnect {
+		return m.cancelRestart(id)
+	}
+	m.logResume("restarted agent", "sessionID", id, "interrupted", interrupted)
+	if err := m.noteResumedAfterQuit(path); err != nil {
+		return err
+	}
+	return m.finishRestart(ctx, rec, interrupted, time.Time{})
+}
+
+func (m *Manager) finishRestart(ctx context.Context, rec domain.SessionRecord, interrupted bool, markerTime time.Time) error {
+	id := rec.ID
+	queued, err := m.restartQueuePending(ctx, rec)
 	if err != nil {
 		return err
 	}
-	// Its interrupted turn is resumed, and then asked to continue, by the
-	// resume path: starting it here would take that ask away.
-	if _, statErr := os.Stat(m.resumeAfterQuitPath(id)); statErr == nil {
-		return nil
-	}
-	switch {
-	case !ok || rec.IsTerminated || rec.Kind != domain.KindOrchestrator:
-		m.clearStartAfterRestart(id)
-		return nil
-	case m.statusRecoveryPending(id):
-		// Still reattaching: it may yet turn out gone.
-		return nil
-	case rec.Activity.State != domain.ActivityExited:
-		// Running already, or not reported since the launch: nothing to start.
-		if rec.Activity.State != "" {
-			m.logResume("skipped: orchestrator already running", "sessionID", id)
-			m.clearStartAfterRestart(id)
+	if queued {
+		if err := m.chat.DrainChatQueue(ctx, id); err != nil {
+			return errors.Errorf("restart %s: drain queue: %w", id, err)
 		}
-		return nil
-	case rec.MoveStarted != "":
-		m.logResume("skipped: orchestrator not started, its move to AO Cloud is pending", "sessionID", id)
-		m.clearStartAfterRestart(id)
-		return nil
-	case rec.HibernatedAt != nil:
-		m.logResume("skipped: orchestrator asleep; a message wakes it", "sessionID", id)
-		m.clearStartAfterRestart(id)
-		return nil
-	}
-	if _, err := m.resumeAgentWithMode(ctx, id, true, nil); err != nil {
-		if errors.Is(err, ports.ErrNativeHistoryUnavailable) || errors.Is(err, ErrNotResumable) || errors.Is(err, ports.ErrChatUsageLimited) {
-			m.logResume("skipped: orchestrator not started", "sessionID", id, "reason", err)
-			m.clearStartAfterRestart(id)
-			return nil
+	} else if interrupted {
+		if markerTime.IsZero() {
+			return nil // Only the next sweep may send the continuation.
 		}
-		return err
+		// A retry after a lost acknowledgement must name the same durable message.
+		key := "resume-after-quit:" + string(id) + ":" + markerTime.UTC().Format(time.RFC3339Nano)
+		if err := m.SendWithClientMessageID(ctx, id, resumeAfterQuitMessage, key); err != nil && !errors.Is(err, ErrDeliveryUnconfirmed) {
+			return err
+		}
+		m.logResume("asked the resumed agent to pick up where it left off", "sessionID", id)
 	}
-	m.logResume("started orchestrator", "sessionID", id)
-	m.clearStartAfterRestart(id)
-	return nil
+	return m.cancelRestart(id)
+}
+
+// A queued message is already an instruction. Drain it through the normal
+// dispatcher instead of adding a synthetic continuation behind it.
+func (m *Manager) restartQueuePending(ctx context.Context, rec domain.SessionRecord) (bool, error) {
+	store, ok := m.store.(interface {
+		conversationSettingsStore
+		NextQueuedTurn(context.Context, string) (domain.QueuedTurn, error)
+	})
+	if !ok || rec.Mode != domain.SessionModeChat || m.chat == nil {
+		return false, nil
+	}
+	conversation, err := store.ConversationForSession(ctx, rec.ID)
+	if err != nil {
+		return false, err
+	}
+	_, err = store.NextQueuedTurn(ctx, conversation.ID)
+	if errors.Is(err, domain.ErrNoQueuedTurn) {
+		return false, nil
+	}
+	return err == nil, err
 }

@@ -192,6 +192,10 @@ jobs:
             exit 1
           ' _
 
+      - name: Cold boot 24 Chat workers and one orchestrator without surviving providers
+        if: contains(matrix.packages, './internal/session_manager')
+        run: go test -race -count=1 -v -run '^TestColdBootRestarts25ChatsWithoutSurvivingProviders$' ./internal/session_manager
+
       - name: Test storage packages
         env:
           STORAGE_PACKAGES: ${{ matrix.packages }}

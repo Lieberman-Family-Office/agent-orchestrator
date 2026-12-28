@@ -4855,6 +4855,12 @@ func (m *Manager) exitAgent(ctx context.Context, id domain.SessionID, stopTurn, 
 		return domain.SessionRecord{}, ErrTransferAgentBusy
 	}
 	if rec.Activity.State == domain.ActivityExited {
+		// A user can stop an exited agent while a cold-start retry is pending.
+		if cancelRestart {
+			if err := m.cancelRestart(id); err != nil {
+				return domain.SessionRecord{}, errors.Errorf("exit agent %s: cancel restart: %w", id, err)
+			}
+		}
 		return domain.SessionRecord{}, errors.Errorf("exit agent %s: %w", id, ErrAgentExited)
 	}
 	if err := m.releaseTerminalRuntime(ctx, rec); err != nil {
@@ -5153,6 +5159,16 @@ func (m *Manager) resumeAgentGuarded(ctx context.Context, id domain.SessionID, r
 	}
 	if !ok {
 		return RestoreResult{}, errors.Errorf("resume agent %s: %w", id, ErrNotFound)
+	}
+	// Recheck under the operation gate: an exit, move or hibernation may
+	// have won while the restart sweep was waiting for admission.
+	if ports.IsColdStart(ctx) {
+		if !restartEligible(rec) || rec.Activity.State != domain.ActivityExited {
+			return RestoreResult{}, ErrResumeInProgress
+		}
+		if _, _, err := m.restartMarker(id); err != nil {
+			return RestoreResult{}, err
+		}
 	}
 	// A shared retry can only adopt the selected chat. Never let a stale
 	// request fall through to a relaunch, wake or interrupted spawn.

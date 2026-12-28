@@ -2,6 +2,7 @@ package sessionmanager
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -539,6 +540,22 @@ func TestResumeAfterQuitDoesNotResendAnUnconfirmedAsk(t *testing.T) {
 	}
 	if len(messenger.msgs) != 1 || resumeMarked(t, m, "mer-1") {
 		t.Fatalf("msgs = %q, marker = %v; want one ask and the marker gone", messenger.msgs, resumeMarked(t, m, "mer-1"))
+	}
+}
+
+func TestStopCancelsPendingColdRestart(t *testing.T) {
+	m, st, _ := crashedResumeManager(t, func(rec *domain.SessionRecord) {
+		rec.Activity.State = domain.ActivityIdle
+	})
+	if err := m.NoteInterruptedWork(ctx); err != nil {
+		t.Fatal(err)
+	}
+	agentsFoundGone(st)
+	if _, err := m.ExitAgent(ctx, "mer-1"); !errors.Is(err, ErrAgentExited) {
+		t.Fatalf("exit: %v", err)
+	}
+	if err := m.ResumeAfterQuit(ctx); err != nil || st.sessions["mer-1"].Activity.State != domain.ActivityExited || startMarked(t, m, "mer-1") {
+		t.Fatalf("the sweep undid an explicit stop: %v", err)
 	}
 }
 

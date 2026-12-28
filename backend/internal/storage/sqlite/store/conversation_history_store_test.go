@@ -2524,6 +2524,59 @@ func TestCleanupOwnedControllerWorkForQuitIsGenerationFenced(t *testing.T) {
 	}
 }
 
+func TestColdStartKeepsOnlyUndispatchedIntake(t *testing.T) {
+	ctx := t.Context()
+	s, session, conversation, path := guardedConversationFixture(t)
+	unsafe := []string{"running", "unbound", "reserved", "bound", "started", "prepared", "steered", "edit", "steer-handle"}
+	for _, id := range append(unsafe, "first", "second") {
+		created, err := s.AppendUserMessage(ctx, conversation, session, "gen-1", domain.ConversationMessage{
+			ID: "msg-" + id, Text: id, Origin: domain.MessageOriginHuman, ClientMessageID: "client-" + id,
+		}, id, histClock)
+		if err != nil || !created {
+			t.Fatalf("append %s: created=%v err=%v", id, created, err)
+		}
+	}
+	mustNoError(t, s.BindTurnToProvider(ctx, "running", "provider", histClock))
+	mustNoError(t, s.MarkTurnDispatching(ctx, "unbound"))
+	for _, id := range []string{"reserved", "steered"} {
+		_, err := s.ReserveQueuedTurnForPromotion(ctx, conversation, id, histClock)
+		mustNoError(t, err)
+	}
+	mustNoError(t, s.CompleteQueuedTurnPromotion(ctx, conversation, "steered", "provider", domain.ConversationActivity{
+		ID: "steer", Kind: domain.ActivityKindSystem, Status: domain.ActivityStatusCompleted,
+		Detail: []byte(`{"event":"steer","origin":"human","sourceTurnId":"steered","held":1}`),
+	}, histClock))
+	_, _, err := s.ReserveEditDelivery(ctx, conversation, "client-edit", `{}`, histClock)
+	mustNoError(t, err)
+	_, _, err = s.ReserveSteerDelivery(ctx, conversation, "client-steer-handle", `{}`, histClock)
+	mustNoError(t, err)
+	_, err = s.AppendRetryUserMessage(ctx, conversation, session, "gen-1", domain.ConversationMessage{
+		ID: "msg-retry", Text: "retry", Origin: domain.MessageOriginAutomation,
+	}, "retry", "running", histClock)
+	mustNoError(t, err)
+	mustNoError(t, s.MarkQueuedBatchStarted(ctx, conversation, []string{"started"}, histClock))
+	mustNoError(t, s.RecordProviderInput(ctx, "prepared", "prepared"))
+	_, err = openRawDB(t, filepath.Dir(path)).ExecContext(ctx, `UPDATE conversation_turns SET provider_turn_id = 'other' WHERE id = 'bound'`)
+	mustNoError(t, err)
+
+	for range 2 {
+		mustNoError(t, s.SettleOrphanedTurns(ports.WithColdStart(ctx), session, conversation, histClock.Add(time.Minute)))
+		queue, err := s.ListQueuedBatch(ctx, conversation, 0)
+		if err != nil || len(queue) != 2 || queue[0].ClientMessageID != "client-first" || queue[1].ClientMessageID != "client-second" {
+			t.Fatalf("recovered queue = %+v, %v", queue, err)
+		}
+	}
+	for _, id := range append(unsafe, "retry") {
+		if turn, err := s.TurnByID(ctx, id); err != nil || turn.State != domain.TurnStateFailed {
+			t.Errorf("%s = %q, %v, want failed", id, turn.State, err)
+		}
+	}
+	mustNoError(t, s.SettleOrphanedTurns(ctx, session, conversation, histClock.Add(2*time.Minute)))
+	if _, err := s.NextQueuedTurn(ctx, conversation); !errors.Is(err, domain.ErrNoQueuedTurn) {
+		t.Fatalf("manual resume kept unheld intake: %v", err)
+	}
+}
+
 func TestSettleOrphanedTurnsFailsTurnlessCompaction(t *testing.T) {
 	s, session, conversation := conversationFixture(t)
 	ctx := context.Background()
