@@ -29,7 +29,7 @@ import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, us
 import { createPortal } from "react-dom";
 import { hashKey, type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { canResumeAgent } from "../../hooks/useCanResumeAgent";
-import { daemonTurnIds, isHumanSteer } from "./background-turns";
+import { isHumanSteer } from "./background-turns";
 import { useOrchestratorMode } from "../../hooks/useOrchestratorMode";
 import { useSettings } from "../../hooks/useSettings";
 import { useLoopbackReach } from "../../hooks/useHostLoopback";
@@ -77,6 +77,7 @@ import { activeTurn, can, pendingApproval, pendingUserInput } from "../../types/
 import type { ChatSkill, ConversationItem, ConversationSnapshot, McpServer, TurnSettings } from "../../types/conversation";
 
 const NO_MCP_SERVERS: readonly McpServer[] = [];
+type WorkspaceSend = NonNullable<ChatWorkspaceProps["onSend"]>;
 const BTW_SKILL: ChatSkill = { name: "btw", displayName: "btw", description: "Open a new side chat", source: "AO" };
 import type { TerminalTarget } from "../../types/terminal";
 import { isOrchestratorSession, STANDALONE_WORKSPACE_ID, sessionIsActive, workerSessions, type WorkspaceSession, type WorkspaceSummary } from "../../types/workspace";
@@ -96,17 +97,18 @@ import { savedRemoteHosts, subscribeSavedRemoteHosts } from "../../lib/saved-rem
 import { useTranscriptTiming } from "../../lib/performance-telemetry";
 import { ReportChatSetUp, STALLED_SETUP_MS } from "./ChatTimelineItems";
 import { CONTINUE_STOPPED_TURN_PROMPT, ChatWorkspace, SENT_OUTSIDE_TRANSCRIPT, continuableTurnId, type ChatFindRequest, type ChatWorkspaceProps } from "./ChatWorkspace";
-import { HiddenWorkerReportsContext, useWorkerUpdateIndex } from "./WorkerUpdates";
+import { HiddenWorkerReportsContext } from "./WorkerUpdates";
 import { ChatGoalBar } from "./ChatGoalBar";
-import { stagedAttachmentParts } from "./messageAttachments";
+import { pendingAttachmentPath, stagedAttachmentParts, withAttachmentReferences } from "./messageAttachments";
 import { useConversationGoal } from "../../hooks/useConversationGoal";
-import { chatSinceMove } from "../../lib/bot-chat";
+import { useShownConversation } from "../../hooks/useShownConversation";
+import type { PreparedSend } from "../../lib/cloud-sent-messages";
+import { rememberSentAttachments } from "../../lib/sent-attachment-previews";
 import { startingConversationSnapshot } from "./OrchestratorStartingChat";
 import { hasProviderPermissionMode, withUltracode } from "./TurnSettingsBar";
 import { useComposerReferences } from "./useComposerReferences";
 import { useComposerBots } from "./useComposerBots";
 import type { SubagentTabsHost } from "./SubagentPanel";
-import { withoutRemoteControlNotices } from "../../lib/remote-control-notice";
 import { isWindowsPlatform } from "../../lib/platform";
 import { isWindowsFileSystemPlatform, isWindowsWorkspacePath } from "../../lib/workspace-file-path";
 
@@ -907,19 +909,25 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 		(renderShellFallback
 			? unavailableConversationSnapshot(session)
 			: undefined);
-	const renderItems = renderSnapshot?.items;
-	const sinceMove = useMemo(() => (movedAt && renderItems ? chatSinceMove(renderItems, movedAt) : undefined), [movedAt, renderItems]);
+	const { shownItems, sinceMove, wakeTurnIds, hiddenWorkerReports } = useShownConversation(renderSnapshot, { itemFilter, movedAt, orchestratorV2: orchestratorMode === "v2" });
 	const shownSnapshot = useMemo(() => {
-		if (!renderSnapshot) return renderSnapshot;
-		const visible = withoutRemoteControlNotices(sinceMove ?? renderSnapshot.items);
-		const items = itemFilter ? itemFilter(visible) : visible;
+		if (!renderSnapshot || !shownItems) return renderSnapshot;
 		const switchingTurnId = commands.switchingTurnId;
-		return items === renderSnapshot.items && !switchingTurnId ? renderSnapshot : { ...renderSnapshot, items, switchingTurnId };
-	}, [commands.switchingTurnId, itemFilter, renderSnapshot, sinceMove]);
-	// A filtered view can drop the messages that open AO's turns, so they are read before it.
-	const wakeTurnIds = useMemo(() => (itemFilter && renderSnapshot ? daemonTurnIds(renderSnapshot, orchestratorMode === "v2") : undefined), [itemFilter, orchestratorMode, renderSnapshot]);
-	const hiddenWorkerReports = useWorkerUpdateIndex(itemFilter ? renderSnapshot?.items : undefined);
+		return shownItems === renderSnapshot.items && !switchingTurnId ? renderSnapshot : { ...renderSnapshot, items: shownItems, switchingTurnId };
+	}, [commands.switchingTurnId, renderSnapshot, shownItems]);
 	const startupHold = statusReadiness === "checking" && sessionIsActive(session) && renderSnapshot?.controller.state === "stopped";
+	const previewedSends = useRef(new Set<string>());
+	const dropPreviewOnFailure = (send: WorkspaceSend) => async (...args: Parameters<WorkspaceSend>): Promise<unknown> => {
+		const clientMessageId = args[2];
+		try {
+			return await send(...args);
+		} catch (error) {
+			if (clientMessageId && previewedSends.current.has(clientMessageId)) commands.dropEcho(clientMessageId);
+			throw error;
+		} finally {
+			if (clientMessageId) previewedSends.current.delete(clientMessageId);
+		}
+	};
 	const sendWhenReady = async (input: Parameters<typeof commands.send>[0]) => {
 		const selection = queueSelection.current;
 		const sent = await (arrival
@@ -1029,6 +1037,25 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 			void queryClient.invalidateQueries({ queryKey: conversationQueryKey(session.id, hostId) });
 			throw error;
 		}
+	};
+	const outgoingText = (text: string) => (displayedSwitch?.harness ?? currentHarness) === "claude-code" && (displayedSwitch ? displayedSwitch.ultracode : ultracode.on) ? withUltracode(text) : text;
+	const prepareSend = (clientMessageId: string, preview: PreparedSend) => {
+		const switchesBack = Boolean(currentHarness && queueEndHarness && queueEndHarness !== currentHarness);
+		if (preview.steer || pendingSwitch || switchesBack || preview.text.startsWith("/") || preview.mentions?.some((mention) => mention.kind === "bot")) return undefined;
+		const names: Record<string, string> = {};
+		const paths = preview.files.map((file) => {
+			if (file.stagedPath) return file.stagedPath;
+			const path = pendingAttachmentPath(file.id, file.mimeType);
+			names[path] = file.name;
+			return path;
+		});
+		rememberSentAttachments(preview.files.map((file, index) => ({ path: paths[index], mimeType: file.mimeType, bytes: file.bytes ?? file.file?.size ?? 0, file: file.file, data: file.data })));
+		previewedSends.current.add(clientMessageId);
+		commands.previewSend(clientMessageId, outgoingText(withAttachmentReferences(preview.text, paths, names)).trim(), Boolean(arrival || startupHold));
+		return () => {
+			previewedSends.current.delete(clientMessageId);
+			commands.dropEcho(clientMessageId);
+		};
 	};
 	// Resume after a usage limit goes to the agent picked in the composer, as a message would.
 	// The old agent is out of quota, so replaying the failed prompt on it would only fail again.
@@ -1538,15 +1565,15 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 				loadingOlder={isLoadingOlder}
 				onLoadOlder={loadOlder}
 				busy={commands.busy}
-				onInterruptSend={can(renderSnapshot, "interrupt_send") ? async (text, attachments, clientMessageId, excerpts, fileReferences) => {
+				onInterruptSend={can(renderSnapshot, "interrupt_send") ? dropPreviewOnFailure(async (text, attachments, clientMessageId, excerpts, fileReferences) => {
 					const side = await sendToSide(text, attachments, clientMessageId, excerpts, fileReferences);
 					if (side === SENT_OUTSIDE_TRANSCRIPT) return side;
 					return commands.send({ text, attachments, clientMessageId, interruptAndSend: true, fileReferences, excerpts: wireExcerpts(excerpts) });
-				} : undefined}
+				}) : undefined}
 				excerptsEnabled
 				fileReferencesEnabled={Boolean(renderSnapshot.supportsFileReferences)}
 				freshSessionEnabled
-				onSend={async (text, attachments, clientMessageId, excerpts, fileReferences, displayText, mentions, resetContext) => {
+				onSend={dropPreviewOnFailure(async (text, attachments, clientMessageId, excerpts, fileReferences, displayText, mentions, resetContext) => {
 					const side = await sendToSide(text, attachments, clientMessageId, excerpts, fileReferences, displayText, mentions, resetContext);
 					if (side === SENT_OUTSIDE_TRANSCRIPT) return side;
 					const botMentions = (mentions ?? []).filter((mention) => mention.kind === "bot").map((mention) => ({ projectId: mention.id, name: mention.name, ...(mention.hostId ? { host: mention.host || mention.hostId } : {}) }));
@@ -1565,9 +1592,8 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 					if (isOrchestratorSession(session)) {
 						useSidebarViewStore.getState().touchOrchestrator(sessionUiKey(session.workspaceId, hostId), Date.now(), { ensureListed: orchestratorMode === "v2" });
 					}
-					const viaClaude = (displayedSwitch?.harness ?? currentHarness) === "claude-code";
 					const message = {
-						text: viaClaude && (displayedSwitch ? displayedSwitch.ultracode : ultracode.on) ? withUltracode(text) : text,
+						text: outgoingText(text),
 						attachments,
 						...(resetContext ? { resetContext: true } : {}),
 						...(botMentions.length ? { botMentions } : {}),
@@ -1588,7 +1614,7 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 						});
 					}
 					return sent;
-				}}
+				})}
 				commandError={commands.error}
 				agentSwitch={agentSwitchWithActive}
 				composerNotice={composerNotice}
@@ -1674,6 +1700,7 @@ export const SessionChatSurface = memo(function SessionChatSurface({
 				localEchos={localEchos}
 				onStageAttachments={sessionIsActive(session) || commands.resumingAgent ? stageAttachments : undefined}
 				onUpdateAttachmentLeases={updateAttachmentLeases}
+				onPrepareSend={prepareSend}
 				nativeImages={can(renderSnapshot, "images")}
 				// Gated on what the daemon advertises, so the control is never drawn for a
 				// harness that cannot steer. The refusal check stays as a backstop: it

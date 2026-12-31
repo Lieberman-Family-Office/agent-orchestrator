@@ -1,3 +1,4 @@
+import type { PreparedSend } from "../../lib/cloud-sent-messages";
 import type { ChatDraftExcerptReference } from "../../lib/chat-drafts";
 import type { ChatFileReference } from "../../../shared/chat-file-reference";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
@@ -68,6 +69,7 @@ const {
 		pendingAcceptedTurnId: undefined as string | undefined,
 		acknowledgeAcceptedTurn: vi.fn(),
 		echoBeforeSend: vi.fn(),
+		previewSend: vi.fn(),
 		dropEcho: vi.fn(),
 		rollback: vi.fn(),
 		switchAndContinue: vi.fn().mockResolvedValue({ status: "ok" }),
@@ -127,6 +129,7 @@ const sideMocks = vi.hoisted(() => ({
 	workspaceInterruptSend: undefined as
 		| undefined
 		| ((text: string, attachments: undefined, clientMessageId: string, excerpts?: ChatDraftExcerptReference[], fileReferences?: ChatFileReference[]) => Promise<unknown>),
+	prepareSend: undefined as undefined | ((clientMessageId: string, preview: PreparedSend) => (() => void) | undefined),
 	sentOutsideTranscript: Symbol("chat.sentOutsideTranscript"),
 }));
 const stageAttachmentsMock = vi.hoisted(() => vi.fn());
@@ -236,6 +239,7 @@ vi.mock("./ChatWorkspace", async () => {
 			onAddToSideChat,
 			onSend,
 			onInterruptSend,
+			onPrepareSend,
 			onStageAttachments,
 			settingsReady,
 			connectorDock,
@@ -260,6 +264,7 @@ vi.mock("./ChatWorkspace", async () => {
 			importBlock?: string;
 			onSend: typeof sideMocks.workspaceSend;
 			onInterruptSend?: typeof sideMocks.workspaceInterruptSend;
+			onPrepareSend?: typeof sideMocks.prepareSend;
 			onStageAttachments?: unknown;
 			settingsReady?: boolean;
 			onAddToSideChat?: typeof sideMocks.attach;
@@ -287,6 +292,7 @@ vi.mock("./ChatWorkspace", async () => {
 		}) => {
 			sideMocks.workspaceSend = onSend;
 			sideMocks.workspaceInterruptSend = onInterruptSend;
+			sideMocks.prepareSend = onPrepareSend;
 			sideMocks.stageAttachments = onStageAttachments;
 			sideMocks.settingsReady = settingsReady;
 			sideMocks.connectorRestart = connectorDock?.props.restart;
@@ -429,6 +435,7 @@ beforeEach(() => {
 	conversationCommandState.pendingAcceptedTurnId = undefined;
 	conversationCommandState.acknowledgeAcceptedTurn.mockReset();
 	conversationCommandState.echoBeforeSend.mockReset();
+	conversationCommandState.previewSend.mockReset();
 	conversationCommandState.dropEcho.mockReset();
 	conversationCommandArgs.length = 0;
 	goalState.supported = false;
@@ -1236,6 +1243,29 @@ describe("SessionChatSurface pending switch effort", () => {
 		}));
 		expect(providerSwitchMock).not.toHaveBeenCalled();
 		expect(conversationCommandState.echoBeforeSend).not.toHaveBeenCalled();
+	});
+
+	it("shows a message with files at once, and takes it back when its send fails", async () => {
+		render(<Wrapper client={new QueryClient()}><SessionChatSurface session={session} /></Wrapper>);
+		const drop = sideMocks.prepareSend?.("prepared-message", {
+			text: "Look at these",
+			files: [
+				{ id: "upload-1", name: "shot.png", mimeType: "image/png", file: new File(["png"], "shot.png", { type: "image/png" }) },
+				{ id: "staged-1", name: "notes.txt", mimeType: "text/plain", bytes: 5, stagedPath: ".ao/attachments/attachment-notes01.txt" },
+			],
+			steer: false,
+		});
+		expect(drop).toBeTypeOf("function");
+		expect(conversationCommandState.previewSend).toHaveBeenCalledWith(
+			"prepared-message",
+			"Look at these\n\nAttached files (read these files in the workspace):\n- .ao/attachments/attachment-pending-upload-1.png (name \"shot.png\")\n- .ao/attachments/attachment-notes01.txt",
+			false,
+		);
+		conversationCommandState.send.mockRejectedValueOnce(new Error("The daemon is not answering."));
+		await act(async () => {
+			await expect(sideMocks.workspaceSend?.("Look at these", undefined, "prepared-message")).rejects.toThrow("The daemon is not answering.");
+		});
+		expect(conversationCommandState.dropEcho).toHaveBeenCalledWith("prepared-message");
 	});
 
 	it("omits switchDisplay when switching before any message has been sent", async () => {
