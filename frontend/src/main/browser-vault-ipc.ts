@@ -12,6 +12,7 @@ export function registerBrowserVaultIpc(options: {
   shellWebContents: WebContents;
   store: VaultStore;
   keychainAvailable: () => boolean;
+  onSaved?: () => void;
 }): { dispose: () => void } {
   const channels: string[] = [];
   const trusted = (event: IpcMainInvokeEvent) => event.sender === options.shellWebContents;
@@ -38,7 +39,9 @@ export function registerBrowserVaultIpc(options: {
   });
   handle("vault:save", async (event, input) => {
     requireTrusted(event);
-    return options.store.save(parseItemInput(input));
+    const saved = await options.store.save(parseItemInput(input));
+    options.onSaved?.();
+    return saved;
   });
   handle("vault:delete", async (event, input) => {
     requireTrusted(event);

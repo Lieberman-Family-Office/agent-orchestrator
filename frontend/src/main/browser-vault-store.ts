@@ -60,7 +60,14 @@ type StoredItem = Omit<VaultItemSummary, "hasPassword" | "hasTotp"> & {
   totpSeed?: string;
 };
 
-type Contents = { items: StoredItem[] };
+/** `removed`: LastPass items the user deleted here, which a sync must not bring back. */
+type Contents = { items: StoredItem[]; removed?: string[] };
+
+/** A web login as `lpass show --json` gives it. */
+export type LastPassLogin = { id: string; name: string; url: string; username: string; password: string };
+
+const LASTPASS_ID = "lastpass-";
+const isLastPassSite = (origin: string) => /(^|\.)lastpass\.com$/.test(new URL(origin).hostname);
 
 const AUDIT_READ_LIMIT = 500;
 
@@ -141,7 +148,56 @@ export class VaultStore {
 
   delete(id: string): Promise<void> {
     return this.mutate((contents) => {
+      if (id.startsWith(LASTPASS_ID)) contents.removed = [...new Set([...(contents.removed ?? []), id])];
       contents.items = contents.items.filter((item) => item.id !== id);
+    });
+  }
+
+  /** The saved password for lastpass.com, for the sync to sign in with. Never return, log or persist it. */
+  async lastPassAccount(): Promise<{ username: string; password: string; code?: string; updatedAt: string } | undefined> {
+    const item = (await this.read()).items.find((candidate) => candidate.origins.some(isLastPassSite));
+    if (!item) return undefined;
+    const { username, password, totpSeed, updatedAt } = item;
+    return { username, password, updatedAt, ...(totpSeed ? { code: totpCode(totpSeed, this.now()) } : {}) };
+  }
+
+  /**
+   * Makes the LastPass items match `logins`, in one write. An item saved by hand wins over a login for the same
+   * site and username, and the projects, extra sites and TOTP seed set here are kept.
+   */
+  syncLastPass(logins: LastPassLogin[]): Promise<{ saved: number; skipped: number }> {
+    return this.mutate((contents) => {
+      const time = new Date(this.now()).toISOString();
+      const byHand = contents.items.filter((item) => !item.id.startsWith(LASTPASS_ID));
+      const before = new Map(contents.items.map((item) => [item.id, item]));
+      const synced: StoredItem[] = [];
+      for (const login of logins) {
+        const id = LASTPASS_ID + login.id;
+        let origin: string;
+        try {
+          // LastPass keeps many sites as http. The password is only ever filled over https.
+          origin = normalizeVaultOrigin(login.url.replace(/^http:/i, "https:"));
+        } catch {
+          continue;
+        }
+        if (!login.password || !secureCredentialOrigin(origin) || isLastPassSite(origin) || contents.removed?.includes(id)) continue;
+        if (byHand.some((item) => item.username === login.username && item.origins.includes(origin))) continue;
+        const existing = before.get(id);
+        const unchanged = existing?.password === login.password && existing.username === login.username && existing.origins.includes(origin);
+        synced.push({
+          id,
+          label: login.name.trim() || new URL(origin).host,
+          origins: existing?.origins.includes(origin) ? existing.origins : [origin],
+          username: login.username,
+          password: login.password,
+          ...(existing?.totpSeed ? { totpSeed: existing.totpSeed } : {}),
+          allowedProjects: existing?.allowedProjects ?? [],
+          createdAt: existing?.createdAt ?? time,
+          updatedAt: unchanged ? existing.updatedAt : time,
+        });
+      }
+      contents.items = [...byHand, ...synced];
+      return { saved: synced.length, skipped: logins.length - synced.length };
     });
   }
 
@@ -309,6 +365,8 @@ function summarize(item: StoredItem): VaultItemSummary {
 }
 
 function projectAllowed(item: StoredItem, projectId: string): boolean {
+  // The LastPass login opens every other password, so no agent may fill it.
+  if (item.origins.some(isLastPassSite)) return false;
   return item.allowedProjects.length === 0 || item.allowedProjects.includes(projectId);
 }
 
