@@ -31,7 +31,8 @@ describe("AppLink", () => {
 			}
 			// Drain jsdom's zero-delay selectionchange events, not the 150/300 ms preview timers.
 			act(() => vi.advanceTimersByTime(0));
-			expect(vi.getTimerCount()).toBe(1);
+			// A pointer still on the link also holds the 100 ms rest timer.
+			expect(vi.getTimerCount()).toBe(close ? 1 : 2);
 			view.unmount();
 			expect(vi.getTimerCount()).toBe(0);
 		} finally {
