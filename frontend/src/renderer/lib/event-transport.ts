@@ -599,6 +599,7 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 							// A chat the daemon stopped following goes back to notices on this stream.
 							if (frame.mode === "error") stream.pushed.delete(frame.sessionId);
 							applyConversationRows(queryClient, hostId, frame);
+							invalidateOpenDecisions(hostId, frame.sessionId); // Its frames replace the notices that did this.
 							// A frame that could not be applied reads the chat; until a later
 							// frame applies cleanly, its cache is not known to be current.
 							const clean = queryClient.getQueryData(conversationQueryKey(frame.sessionId, hostId)) !== undefined && !remoteConversationReading(queryClient, frame.sessionId, hostId);
@@ -1271,6 +1272,7 @@ export function createEventTransport(queryClient: QueryClient): EventTransport {
 						// A chat the daemon stopped following goes back to notices on this stream.
 						if (frame.mode === "error") stream.pushed.delete(frame.sessionId);
 						applyConversationRows(queryClient, undefined, frame, () => refreshLocalChat(frame.sessionId));
+						invalidateOpenDecisions("local", frame.sessionId); // Its frames replace the notices that did this.
 					});
 					// EventSource auto-reconnects and resumes via Last-Event-ID while
 					// CONNECTING; scheduleRetry only covers the terminal CLOSED state.

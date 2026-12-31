@@ -1676,13 +1676,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	controller.queuedDeliveryCheck = &s.queuedDeliveryCheck
 	var commitProviderHistory func(context.Context) error
 	if liveReconnect {
-		// A reconnect never loads the chat, so read only the questions still open in it.
-		questions, readErr := s.store.OpenConversationQuestions(ctx, conversation.ID)
-		if readErr != nil {
-			s.log.Warn("open questions not restored", "session", cfg.SessionID, "error", readErr)
-		}
-		controller.restoreAskQuestions(questions)
-		s.restoreObjectiveQuestions(controller, cfg.ProjectID)
+		s.restoreOpenQuestions(ctx, controller, cfg.ProjectID)
 	}
 	if liveTurnID != "" {
 		controller.reconnectAt = time.Now()
@@ -1728,8 +1722,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 			// Independent context: retain only the current Terminal hook proof.
 			existing = ConversationRows{}
 		} else {
-			controller.restoreAskQuestions(existing.Activities)
-			s.restoreObjectiveQuestions(controller, cfg.ProjectID)
+			s.restoreOpenQuestions(ctx, controller, cfg.ProjectID)
 			existing, err = s.nativeReplayRows(ctx, activeBranch, existing)
 			if err != nil {
 				_ = cleanupUnpublishedConversation(conv, false)

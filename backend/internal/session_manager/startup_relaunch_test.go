@@ -110,7 +110,7 @@ func TestStartupStopsASessionFromTheRemovedCloudSandbox(t *testing.T) {
 	m, st, _ := newChatManager(t, launcher)
 	rec := domain.SessionRecord{
 		ID: "mer-1", ProjectID: chatTestProject, Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeChat,
-		Metadata: domain.SessionMetadata{WorkspacePath: "/data/worktrees/.orchestrator-sandbox/mer/mer-1", Branch: "ao/mer-1/root", ProviderConversationID: "thread-1"},
+		Metadata: domain.SessionMetadata{WorkspacePath: "/data/worktrees/.orchestrator-sandbox/mer/mer-1", Branch: "ao/mer-1/root", ProviderConversationID: "thread-1", ControllerGeneration: "before-restart"},
 		Activity: domain.Activity{State: domain.ActivityIdle},
 	}
 	st.sessions["mer-1"] = rec

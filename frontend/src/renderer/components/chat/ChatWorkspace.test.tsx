@@ -3315,6 +3315,7 @@ describe("ChatWorkspace timeline", () => {
 	});
 
 	it("keeps a quoted steer's id through a refused fallback send when Retry finds the turn gone", async () => {
+		useUiStore.setState({ chatFollowUpMode: "queue" }); // Ctrl+Enter steers.
 		const snapshot = { ...chatFixtureEmpty, sessionId: "steer-reply-recover", supportsSteerExcerpts: true, latestSequence: 1, turns: [{ id: "t", state: "running" as const, requestedAt: "2026-08-11T10:01:00Z", startedAt: "2026-08-11T10:01:00Z" }], items: [] };
 		writeChatExcerptReferences(snapshot.sessionId, [{ id: "bot-reply:assistant:1", conversationId: snapshot.conversationId, messageId: "source", revision: 1, role: "assistant", text: "use the cache" }]);
 		const onSteer = vi.fn().mockRejectedValue(new TypeError("fetch failed"));

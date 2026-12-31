@@ -113,7 +113,8 @@ func TestProvisionWorkspaceSkipsWorktreeIncludesInsideGitlinks(t *testing.T) {
 	commit := strings.TrimSpace(runManagerGit(t, workspace, "rev-parse", "HEAD"))
 	runManagerGit(t, workspace, "update-index", "--add", "--cacheinfo", "160000,"+commit+",vendor/sub")
 
-	m := &Manager{workspace: adapter}
+	m, _, _, _ := newManager()
+	m.workspace = adapter
 	if err := m.provisionWorkspace(context.Background(), domain.ProjectRecord{Path: project}, domain.SessionRecord{}, ports.WorkspaceInfo{Path: workspace}); err != nil {
 		t.Fatalf("provisionWorkspace: %v", err)
 	}

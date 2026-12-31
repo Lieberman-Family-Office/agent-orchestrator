@@ -4869,7 +4869,8 @@ func (s *Store) DetachQuestion(ctx context.Context, conversationID, requestID st
 	return rows > 0, err
 }
 
-// OpenConversationQuestions lists the newest questions still open in the chat.
+// OpenConversationQuestions lists the newest questions still open in the chat,
+// without those a replaced orchestrator left, which the chat hides.
 func (s *Store) OpenConversationQuestions(ctx context.Context, conversationID string) ([]domain.ConversationActivity, error) {
 	rows, err := s.qr.SelectOpenConversationQuestions(ctx, gen.SelectOpenConversationQuestionsParams{
 		ConversationID: conversationID, BeforeSequence: math.MaxInt64,
@@ -4877,11 +4878,19 @@ func (s *Store) OpenConversationQuestions(ctx context.Context, conversationID st
 	if err != nil {
 		return nil, errors.Errorf("select open questions: %w", err)
 	}
-	questions := make([]domain.ConversationActivity, 0, len(rows))
-	for _, row := range rows {
-		questions = append(questions, activityToDomain(row))
+	if len(rows) == 0 {
+		return nil, nil
 	}
-	return questions, nil
+	conv, err := s.qr.SelectConversationByID(ctx, conversationID)
+	if err != nil {
+		return nil, errors.Errorf("select conversation %s: %w", conversationID, err)
+	}
+	var open ConversationSnapshot
+	for _, row := range rows {
+		open.OpenQuestions = append(open.OpenQuestions, activityToDomain(row))
+	}
+	open, err = s.filterPriorOwnerInputs(ctx, conv, open)
+	return open.OpenQuestions, err
 }
 
 // UpdatePendingInput rewrites a question that is still open, and reports false once it is answered or closed.

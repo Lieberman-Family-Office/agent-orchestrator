@@ -2783,7 +2783,7 @@ WITH RECURSIVE active_path(branch_id, max_sequence) AS (
     JOIN conversation_branches AS branch ON branch.id = path.branch_id
     WHERE branch.parent_branch_id IS NOT NULL
 )
-SELECT conversation_activities.* FROM conversation_activities
+SELECT conversation_activities.* FROM conversation_activities INDEXED BY idx_conversation_activities_pending
 JOIN active_path AS path ON path.branch_id = conversation_activities.branch_id
 WHERE conversation_activities.conversation_id = sqlc.arg(conversation_id)
   AND conversation_activities.kind = 'user_input'

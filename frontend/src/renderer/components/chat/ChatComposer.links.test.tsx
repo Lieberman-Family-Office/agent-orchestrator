@@ -86,7 +86,7 @@ describe("composer inline links", () => {
 		act(() => field.focus());
 		await userEvent.keyboard("{Enter}");
 		await waitFor(() => expect(onSend).toHaveBeenCalled());
-		expect(onSend.mock.calls[0]![0]).toBe(url);
+		expect(onSend.mock.calls[0]![0]).toBe(`${url} `);
 	});
 
 	it.each([

@@ -2063,6 +2063,29 @@ describe("pushed local chat rows", () => {
 	const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 	const queries = () => remoteGetMock.mock.calls.map((call) => call[1].params.query);
 
+	it("reads a pushed chat's open decisions again when a frame arrives", async () => {
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		remoteGetMock.mockReset().mockResolvedValue(livePage);
+		const readDecisions = vi.fn().mockResolvedValue([]);
+		const unsubscribes = [
+			new InfiniteQueryObserver(client, conversationQueryOptions("local-chat")).subscribe(() => undefined),
+			new QueryObserver(client, { queryKey: ["pending-interactions", "local", "local-chat"], queryFn: readDecisions }).subscribe(() => undefined),
+		];
+		await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+		const disconnect = createEventTransport(client).connect();
+		try {
+			local()[0].emit("chat_rows_ready", ready(["local-chat"]), "5");
+			await settle();
+			readDecisions.mockClear();
+			local()[0].emit("chat_rows", JSON.stringify({ v: 1, sessionId: "local-chat", mode: "rows", from: 1, messages: [wireMessage("m3", "t2", 3)] }), "6");
+			await vi.waitFor(() => expect(readDecisions).toHaveBeenCalledOnce());
+		} finally {
+			disconnect();
+			for (const unsubscribe of unsubscribes) unsubscribe();
+			client.clear();
+		}
+	});
+
 	it("asks for the open local chats' rows and applies pushed frames instead of reading the tail", async () => {
 		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 		remoteGetMock.mockReset().mockResolvedValue(livePage);

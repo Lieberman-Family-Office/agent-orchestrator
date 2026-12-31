@@ -234,7 +234,7 @@ it("keeps current decisions separate from notifications across colliding hosts",
 	const { createEventTransport } = await import("../lib/event-transport");
 	const disconnect = createEventTransport(client).connect();
 	try {
-		const a = sources.get("http://127.0.0.1:48990/host-a/api/v1/events?after=latest")!;
+		const a = [...sources].find(([url]) => url.startsWith("http://127.0.0.1:48990/host-a/api/v1/events?after=latest"))![1];
 		await act(async () => { a.dispatchEvent(new Event("cursor")); });
 		await waitFor(() => expect(older).toBeEnabled());
 		resolved = true;

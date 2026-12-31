@@ -90,7 +90,7 @@ func TestForceStopWorkersForShutdownTerminatesTreeWritesReceiptAndMarksExited(t 
 	st.sessions["demo-1"] = domain.SessionRecord{
 		ID: "demo-1", ProjectID: "demo", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
 		Activity: domain.Activity{State: domain.ActivityActive},
-		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/demo-1", Branch: "ao/demo-1"},
+		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/demo-1", Branch: "ao/demo-1", ControllerGeneration: "gen-1"},
 	}
 	st.sessions["demo-orch"] = domain.SessionRecord{
 		ID: "demo-orch", ProjectID: "demo", Kind: domain.KindOrchestrator, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
@@ -174,7 +174,7 @@ func TestRepeatedStopServeCyclesLeaveNoOrphanedChatHosts(t *testing.T) {
 		st.sessions[sessionID] = domain.SessionRecord{
 			ID: sessionID, ProjectID: "demo", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
 			Activity: domain.Activity{State: domain.ActivityActive},
-			Metadata: domain.SessionMetadata{WorkspacePath: "/ws/" + string(sessionID), Branch: "ao/" + string(sessionID)},
+			Metadata: domain.SessionMetadata{WorkspacePath: "/ws/" + string(sessionID), Branch: "ao/" + string(sessionID), ControllerGeneration: "gen-1"},
 		}
 		chat := &treeStopChatLauncher{cmdByID: map[domain.SessionID]*exec.Cmd{sessionID: cmd}}
 		manager := New(Deps{

@@ -182,7 +182,7 @@ func TestStopOrchestratorsForQuitSkipsWorkers(t *testing.T) {
 	st.sessions["mer-orch"] = domain.SessionRecord{
 		ID: "mer-orch", ProjectID: "mer", Kind: domain.KindOrchestrator, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
 		Activity: domain.Activity{State: domain.ActivityActive},
-		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-orch", Branch: "ao/mer-orch"},
+		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/mer-orch", Branch: "ao/mer-orch", ControllerGeneration: "gen-1"},
 	}
 	chat := &recordingLauncher{}
 	manager := New(Deps{

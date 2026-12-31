@@ -147,6 +147,17 @@ func (c *Controller) showAskQuestion(ctx context.Context, requestID string, ques
 	return nil
 }
 
+// restoreOpenQuestions reads only the questions still open in the chat: neither
+// a reconnect nor a targeted history replay loads the rest of it.
+func (s *Service) restoreOpenQuestions(ctx context.Context, controller *Controller, project domain.ProjectID) {
+	questions, err := s.store.OpenConversationQuestions(ctx, controller.conversation.ID)
+	if err != nil {
+		s.log.Warn("open questions not restored", "session", controller.sessionID, "error", err)
+	}
+	controller.restoreAskQuestions(questions)
+	s.restoreObjectiveQuestions(controller, project)
+}
+
 // restoreAskQuestions takes over the ask_user questions left open by an earlier
 // daemon. The calls that asked them are gone, so an answer goes out as the
 // user's next message.
