@@ -1223,6 +1223,9 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
 	connectorSvc := connectors.New(cfg.DataDir, fmt.Sprintf("http://%s:%d", config.LoopbackHost, cfg.Port))
 	needsYou := orchestratorevent.NewNeedsYou(store, settingsSvc.OrchestratorMode, nil)
 	needsYou.SetConnectorRequests(connectorSvc.OpenProposals)
+	if !autoReports {
+		needsYou.ReportsStoredOnly()
+	}
 	chatSvc.SetOrchestratorUserMessage(joinUserMessageNotes(wakeOutcomes.UserMessage, botMentions.UserMessage, needsYou.UserMessage))
 	workerQuestions := orchestratorevent.NewWorkerQuestions(orchestratorevent.WorkerQuestionDeps{
 		Store: store, NeedsYou: needsYou, Report: reportSvc.FileForSubagent, Notify: notificationWriter.Notify, AskReport: chatSvc.AskReport, Poke: healthLoop.Poke,

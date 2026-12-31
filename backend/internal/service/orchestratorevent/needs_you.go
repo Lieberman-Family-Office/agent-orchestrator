@@ -46,7 +46,12 @@ type NeedsYou struct {
 	now   func() time.Time
 	// connectors are the connectors agents ask the user to add, which no chat stores.
 	connectors func(context.Context) []domain.OpenInteraction
+	// storedOnly is set when reports wake no orchestrator, so nothing waits for one.
+	storedOnly bool
 }
+
+// ReportsStoredOnly says that no report wakes an orchestrator, so the user is asked at once. Call it before the first List.
+func (n *NeedsYou) ReportsStoredOnly() { n.storedOnly = true }
 
 // SetConnectorRequests adds the connectors agents ask the user to add. Call it before the first List.
 func (n *NeedsYou) SetConnectorRequests(list func(context.Context) []domain.OpenInteraction) {
@@ -173,7 +178,7 @@ func (n *NeedsYou) open(ctx context.Context, projectID domain.ProjectID) ([]need
 	if err != nil {
 		return nil, needsyou.Chat{}, err
 	}
-	failures, err := n.failures(ctx, workers, asking, reports, followUps, hasOrchestrator && !project.Config.Paused)
+	failures, err := n.failures(ctx, workers, asking, reports, followUps, hasOrchestrator && !project.Config.Paused && !n.storedOnly)
 	if err != nil {
 		return nil, needsyou.Chat{}, err
 	}

@@ -36,7 +36,7 @@ func asksOrchestrator(worker, orchestrator domain.SessionRecord) bool {
 // asks for work of theirs or whether to review a pull request, or they wrote to it since, and once the wait is over, the wake failed, or the woken turn ended with
 // the question open.
 func (n *NeedsYou) withOrchestrator(ctx context.Context, project domain.ProjectRecord, orchestrator, worker domain.SessionRecord, ask domain.OpenInteraction) (bool, error) {
-	if !n.v2(ctx) || project.Config.Paused || !asksOrchestrator(worker, orchestrator) || ask.Kind != domain.ActivityKindUserInput ||
+	if n.storedOnly || !n.v2(ctx) || project.Config.Paused || !asksOrchestrator(worker, orchestrator) || ask.Kind != domain.ActivityKindUserInput ||
 		strings.HasPrefix(ask.RequestID, domain.ReportQuestionPrefix) || ask.AsksForReview() || !n.now().Before(ask.CreatedAt.Add(needsyou.QuestionWait)) {
 		return false, nil
 	}

@@ -23,6 +23,7 @@ const workerPRLink = "https://github.com/acme/web/pull/7"
 
 // needsRig is a worker with a PR, and an orchestrator whose chat the test writes.
 type needsRig struct {
+	storedOnly bool
 	*prRig
 	home string
 	mode domain.OrchestratorMode
@@ -184,6 +185,9 @@ func (r *needsRig) asks(conversation string, kind domain.ActivityKind, questions
 func (r *needsRig) needsYou() *NeedsYou {
 	n := NewNeedsYou(r.store, func(context.Context) domain.OrchestratorMode { return r.mode }, func() time.Time { return r.now })
 	n.SetConnectorRequests(func(context.Context) []domain.OpenInteraction { return r.connectors })
+	if r.storedOnly {
+		n.ReportsStoredOnly()
+	}
 	return n
 }
 
@@ -522,6 +526,15 @@ func (r *questionRig) wakes(when string, want int) {
 	if len(r.delivery.sent) != want {
 		r.t.Fatalf("%s: %d wakes, want %d: %+v", when, len(r.delivery.sent), want, r.delivery.sent)
 	}
+}
+
+func TestWorkerQuestionGoesToTheUserWhenReportsWakeNobody(t *testing.T) {
+	r := newQuestionRig(t)
+	r.storedOnly = true
+	r.restart()
+	r.question("Which region?")
+	r.userSees("asked", 1, 1)
+	r.wakes("asked", 0)
 }
 
 func TestWorkerQuestionGoesToItsOrchestratorFirst(t *testing.T) {
