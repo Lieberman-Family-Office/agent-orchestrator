@@ -3620,7 +3620,9 @@ function ChatWorkspaceContent({
 										autoFocusKey={draftScope.sessionId}
 										// Steering is only meaningful into a turn that is running. A queued turn
 										// has not reached the provider, so there is nothing to steer.
-										onSteer={newWorkDisabled || !onSteer ? undefined : steer}
+										// It stays after the turn ends: Retry then sends an unanswered steer as a message.
+										onSteer={newWorkDisabled ? undefined : steer}
+										steerOffered={Boolean(onSteer)}
 										steerTakesExcerpts={Boolean(snapshot.supportsSteerExcerpts)}
 										canSteer={Boolean(onSteer) && !(quietWork && !session?.cloud) && turn?.state === "running" && !stoppingTurn}
 										sendPending={sendPending || agentResuming}

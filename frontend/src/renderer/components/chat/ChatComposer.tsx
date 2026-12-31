@@ -567,6 +567,7 @@ export const ChatComposer = memo(function ChatComposer({
 	nativeImages,
 	onSteer,
 	steerTakesExcerpts = false,
+	steerOffered = Boolean(onSteer),
 	onInterruptSend,
 	onInterrupt,
 	stopping,
@@ -773,6 +774,8 @@ export const ChatComposer = memo(function ChatComposer({
 	onSteer?: (text: string, attachments?: FileAttachmentPayload[], clientMessageId?: string, recoverOnly?: boolean, mentions?: ComposerMention[], excerpts?: ChatDraftExcerptReference[]) => Promise<ChatSteerOutcome | void>;
 	/** onSteer delivers chat excerpts (a reply or quote), so a draft holding them steers instead of queueing. */
 	steerTakesExcerpts?: boolean;
+	/** The send-mode picker offers Steer. False where onSteer only recovers an earlier steer. */
+	steerOffered?: boolean;
 	/** Stop the current turn, submit this prompt next, and preserve older queued messages. */
 	onInterruptSend?: (text: string, attachments?: FileAttachmentPayload[], clientMessageId?: string, excerpts?: ChatDraftExcerptReference[], fileReferences?: ChatFileReference[]) => Promise<unknown>;
 	/** Stop the turn already running when there is no draft to send. */
@@ -4914,7 +4917,7 @@ export const ChatComposer = memo(function ChatComposer({
 					</div>
 
 					<div role="group" aria-label="Send message controls" className={cn("flex h-7 shrink-0 items-center", dictating ? "gap-1" : "gap-2")}>
-						{!sendsDirectly && !quietWork && (onSteer || onInterruptSend) && !savingQueuedEdit ? (
+						{!sendsDirectly && !quietWork && (steerOffered || onInterruptSend) && !savingQueuedEdit ? (
 							<select
 								aria-label="Send while agent is working"
 								value={interruptMode ? "interrupt" : chatFollowUpMode}
@@ -4927,7 +4930,7 @@ export const ChatComposer = memo(function ChatComposer({
 								className="h-7 rounded-md border border-border bg-transparent px-1.5 text-xs text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2"
 							>
 								<option value="queue">Queue</option>
-								<option value="steer" disabled={!onSteer}>Steer</option>
+								<option value="steer" disabled={!steerOffered}>Steer</option>
 								<option value="interrupt" disabled={!onInterruptSend}>Interrupt</option>
 							</select>
 						) : null}
