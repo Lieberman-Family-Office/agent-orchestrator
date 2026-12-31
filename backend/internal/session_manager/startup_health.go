@@ -88,6 +88,12 @@ func (m *Manager) checkHealthWithGeneration(ctx context.Context, rec domain.Sess
 		if errors.Is(err, persistenthost.ErrIncompatible) || errors.Is(err, ports.ErrChatLaunchChanged) {
 			return err // A different launch policy is not evidence of provider death.
 		}
+		if errors.Is(err, ports.ErrCloudSandboxRemoved) {
+			if err := persistenthost.Shutdown(ctx, m.dataDir, string(rec.ID)); err != nil {
+				return errors.Errorf("stop session %s of the removed Cloud sandbox: %w", rec.ID, err)
+			}
+			return m.recordAgentExited(ctx, rec)
+		}
 		if errors.Is(err, ports.ErrChatHostNotRunning) {
 			return m.recordAgentExited(ctx, rec)
 		}

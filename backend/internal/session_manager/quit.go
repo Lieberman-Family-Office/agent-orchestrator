@@ -18,6 +18,18 @@ func (m *Manager) StopAgentsForQuit(ctx context.Context) error {
 
 // StopAgentsForQuitObserved releases session processes on quit and reports teardown outcomes without removing worktrees.
 func (m *Manager) StopAgentsForQuitObserved(ctx context.Context, report func(string, string, string)) error {
+	return m.stopAgentsForQuit(ctx, nil, report)
+}
+
+// StopOrchestratorsForQuit is StopAgentsForQuit restricted to orchestrator
+// sessions, used by forced daemon stop after workers have been torn down.
+func (m *Manager) StopOrchestratorsForQuit(ctx context.Context) error {
+	return m.stopAgentsForQuit(ctx, func(rec domain.SessionRecord) bool {
+		return rec.Kind == domain.KindOrchestrator
+	}, func(string, string, string) {})
+}
+
+func (m *Manager) stopAgentsForQuit(ctx context.Context, keep func(domain.SessionRecord) bool, report func(string, string, string)) error {
 	ctx = shutdownreceipt.WithObserver(ctx, report)
 	records, err := m.store.ListAllSessions(ctx)
 	if err != nil {
@@ -27,6 +39,9 @@ func (m *Manager) StopAgentsForQuitObserved(ctx context.Context, report func(str
 	var workers sync.WaitGroup
 	for _, rec := range records {
 		if rec.IsTerminated || rec.IsTaskPreparation {
+			continue
+		}
+		if keep != nil && !keep(rec) {
 			continue
 		}
 		workers.Go(func() {

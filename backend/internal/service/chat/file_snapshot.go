@@ -236,7 +236,7 @@ func (c *Controller) snapshotFiles(ctx context.Context, turnIDs []string, emptyA
 			if emptyArtifacts && fastEmptyTurnArtifacts.Load() {
 				keptAt := c.now()
 				for _, turnID := range turnIDs {
-					if err := sessionartifacts.WriteTurnArtifacts(c.artifactDir, turnID, map[string]string{}, keptAt); err != nil {
+					if err := sessionartifacts.WriteTurnArtifacts(c.artifactDir, turnID, map[string]string{}, []string{}, keptAt); err != nil {
 						c.log.Debug("session fork: keep empty artifacts at turn start", "session", id, "turn", turnID, "err", err)
 					}
 				}

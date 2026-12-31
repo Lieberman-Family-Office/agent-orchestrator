@@ -912,7 +912,7 @@ func TestEndedQuestionCallbackDetachesWithoutResolving(t *testing.T) {
 	if err := s.UpsertActivity(ctx, conversation, "", domain.ConversationActivity{ID: "ended-question", Kind: domain.ActivityKindUserInput, Status: domain.ActivityStatusPending, RequestID: "ended-request", Detail: []byte(`{"persistentQuestion":true,"providerPending":true}`)}, histClock); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.FailPendingInputs(ctx, conversation, histClock.Add(time.Second)); err != nil {
+	if err := s.FailPendingInputs(ctx, conversation, "", histClock.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	activity, err := s.ConversationInput(ctx, conversation, "ended-request")
@@ -1079,7 +1079,7 @@ func TestConversationSnapshotKeepsHumanPromptFactOutsidePage(t *testing.T) {
 	}{{"turn-human", domain.MessageOriginHuman}, {"turn-automation", domain.MessageOriginAutomation}, {"turn-automation-2", domain.MessageOriginAutomation}}
 	for _, turn := range turns {
 		created, err := s.AppendUserMessage(ctx, conversation, session, "gen-1", domain.ConversationMessage{
-			ID: "message-" + turn.id, Text: "finish the task", Origin: turn.origin,
+			ID: "message-" + turn.id, Text: "finish the task", Origin: turn.origin, AuthoredByUser: turn.id == "turn-automation-2",
 		}, turn.id, histClock)
 		if err != nil || !created {
 			t.Fatalf("append %s: created=%v err=%v", turn.id, created, err)
@@ -1135,6 +1135,9 @@ func TestConversationSnapshotKeepsHumanPromptFactOutsidePage(t *testing.T) {
 			}
 			if turn.HasEventPrompt == wantHuman {
 				t.Errorf("%s turn=%s hasEventPrompt=%v, want %v", name, turn.ID, turn.HasEventPrompt, !wantHuman)
+			}
+			if wrote := turn.ID != "turn-automation"; turn.UserPrompted != wrote {
+				t.Errorf("%s turn=%s userPrompted=%v, want %v", name, turn.ID, turn.UserPrompted, wrote)
 			}
 		}
 	}
@@ -2382,7 +2385,7 @@ func TestFailPendingInputsDoesNotTouchApprovals(t *testing.T) {
 			t.Fatalf("UpsertActivity(%s): %v", activity.ID, err)
 		}
 	}
-	if err := s.FailPendingInputs(ctx, conversation, histClock.Add(time.Minute)); err != nil {
+	if err := s.FailPendingInputs(ctx, conversation, "", histClock.Add(time.Minute)); err != nil {
 		t.Fatalf("FailPendingInputs: %v", err)
 	}
 	snapshot, err := s.LoadConversationSnapshot(ctx, conversation)
@@ -2837,7 +2840,7 @@ func TestUpsertActivityReplayDoesNotReopenAFailedQuestion(t *testing.T) {
 	if err := s.UpsertActivity(ctx, conversation, "", activity, histClock); err != nil {
 		t.Fatalf("UpsertActivity: %v", err)
 	}
-	if err := s.FailPendingInputs(ctx, conversation, histClock.Add(time.Minute)); err != nil {
+	if err := s.FailPendingInputs(ctx, conversation, "", histClock.Add(time.Minute)); err != nil {
 		t.Fatalf("FailPendingInputs: %v", err)
 	}
 

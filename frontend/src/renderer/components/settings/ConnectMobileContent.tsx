@@ -283,6 +283,7 @@ interface MobileStatus {
 	port: number;
 	password: string;
 	requireDeviceCredentials?: boolean;
+	viewOnly?: boolean;
 	warning: string;
 	securePairing: {
 		enabled: boolean;
