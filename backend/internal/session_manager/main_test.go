@@ -12,6 +12,9 @@ import (
 // canonical. On macOS the default TMPDIR is under the /var -> /private/var
 // symlink, and import fixtures compare paths the code canonicalizes.
 func TestMain(m *testing.M) {
+	if code, handled := runPerplexityTestProcess(os.Args); handled {
+		os.Exit(code)
+	}
 	// The setup probe must inspect the environment supplied to the real child.
 	if os.Getenv("POSTCREATE_STORE_PROBE") != "1" {
 		testenv.ClearSession()
