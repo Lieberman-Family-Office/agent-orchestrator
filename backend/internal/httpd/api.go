@@ -368,7 +368,7 @@ func newAPIControllers(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 		cues:          &controllers.CuesController{Svc: deps.Cues},
 		repoSetup:     &controllers.RepoSetupController{Svc: deps.RepoSetup},
 		connectors:    &controllers.ConnectorsController{Svc: deps.Connectors},
-		conversations: &controllers.ConversationsController{Svc: deps.Conversations, BotMentions: deps.BotMentions, Renders: attachmentstore.New(cfg.DataDir), Search: deps.ConversationSearch, UserMessages: userMessageRecorder(deps.Sessions), Models: deps.Agents, Tasks: deps.TaskStatus},
+		conversations: &controllers.ConversationsController{Svc: deps.Conversations, BotMentions: deps.BotMentions, Renders: attachmentstore.New(cfg.DataDir), Search: deps.ConversationSearch, UserMessages: userMessageRecorder(deps.Sessions), Models: deps.Agents, Tasks: deps.TaskStatus, HidesAutomation: phoneHidesAutomation(deps.AccessDevices, deps.OrchestratorMode)},
 		settings:      &controllers.SettingsController{Svc: deps.Settings, ClaudeInChrome: deps.ClaudeInChrome, DataDir: cfg.DataDir, Orchestrators: orchestratorModeMarker(deps.Sessions), BrowserScriptsAvailable: deps.ScriptsAvailable},
 		received:      &controllers.ReceivedSkillsController{Store: receivedskills.NewStore(cfg.DataDir)},
 		access:        &controllers.AccessController{Registry: deps.Access},
@@ -872,6 +872,29 @@ func accessDeviceName(devices *mobilebridge.AccessDevices) func(id string) (stri
 			}
 		}
 		return "", false
+	}
+}
+
+// phoneHidesAutomation reports whether a request comes from a paired phone, whose
+// app has no "Hide automation messages" of its own. In V2 the phone already hides
+// these, and reads them to decide which replies to show, so it keeps them.
+// ponytail: always on for phones; add a setting if one ever needs to see them.
+func phoneHidesAutomation(devices *mobilebridge.AccessDevices, mode func(context.Context) domain.OrchestratorMode) func(context.Context) bool {
+	if devices == nil {
+		return nil
+	}
+	return func(ctx context.Context) bool {
+		credential := requestscope.CredentialFrom(ctx)
+		if credential.Kind != requestscope.CredentialDevice {
+			return false
+		}
+		for _, device := range devices.List() {
+			if device.ID == credential.DeviceID {
+				return (device.Platform == "ios" || device.Platform == "android") &&
+					(mode == nil || mode(ctx) != domain.OrchestratorModeV2)
+			}
+		}
+		return false
 	}
 }
 
