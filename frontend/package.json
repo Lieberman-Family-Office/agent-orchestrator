@@ -185,7 +185,7 @@
 			"unzipper": "0.12.5",
 			"uuid": "11.1.1"
 		},
-		"js-yaml@4.1.1": "4.3.2",
+		"js-yaml@4.1.1": "4.3.3",
 		"katex": "$katex"
 	},
 	"allowScripts": {
