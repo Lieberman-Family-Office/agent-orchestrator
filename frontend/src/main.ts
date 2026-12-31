@@ -294,6 +294,7 @@ import {
 import { createCredentialFiller } from "./main/browser-vault-fill";
 import { registerBrowserVaultIpc } from "./main/browser-vault-ipc";
 import { VaultStore } from "./main/browser-vault-store";
+import { cloudRequester, createCredentialSync, scheduleCredentialSync, toolRunner } from "./main/credential-sync";
 import { vaultPlatformSupported } from "./main/browser-vault";
 import { createWindowComposition, type WindowComposition } from "./main/window-composition";
 import {
@@ -1820,6 +1821,7 @@ async function createWindowInternal(): Promise<void> {
 		shellWebContents,
 		store: browserVaultStore,
 		keychainAvailable: browserVaultAvailable,
+		onSaved: () => void syncCredentials(),
 	});
 	browserProfileIpc = registerBrowserProfileIpc({
 		ipcMain,
@@ -5501,6 +5503,21 @@ function signInLinkPromptShowing(): boolean {
 // CP calls go through main so the WorkOS bearer token never reaches a renderer.
 const cloudCpProxy = installCloudCpProxy(cloudDataDir, cloudControlPlaneUrl);
 
+const runCredentialTool = toolRunner(() => daemonEnv());
+const syncCredentials = createCredentialSync({
+	dataDir: desktopDataDir,
+	// aws and lpass are on the login shell's PATH, which the app does not start with.
+	run: async (...call) => {
+		await ensureShellEnv();
+		return runCredentialTool(...call);
+	},
+	cloud: cloudRequester(cloudCpProxy, cloudControlPlaneUrl),
+	vault: browserVaultStore,
+	notify: (body) => {
+		if (ElectronNotification.isSupported()) new ElectronNotification({ title: "Orchestrator", body }).show();
+	},
+});
+
 // A local folder added to a cloud workspace is uploaded from here, into the
 // empty repository the control plane made for it, so the token stays in main.
 const folderImportDir = path.join(desktopDataDir, "tmp", "folder-imports");
@@ -5895,6 +5912,7 @@ void app.whenReady().then(async () => {
 		powerMonitor,
 		onChange: (attended) => getShellWebContents()?.send("attention:changed", attended),
 	});
+	scheduleCredentialSync(syncCredentials);
 	powerMonitor.on("suspend", () => recordUpdateDiagnostic("power-suspend"));
 	powerMonitor.on("resume", () => recordUpdateDiagnostic("power-resume"));
 	// Nothing says when secure storage comes back (a keychain unlocked, say), so
