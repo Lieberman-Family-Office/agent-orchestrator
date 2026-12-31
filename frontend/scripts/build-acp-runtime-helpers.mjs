@@ -6,7 +6,7 @@ const BIN_BUILD_TOOLS = ["corepack", "npm", "npx"];
 const BUILD_ONLY_CONTENT = ["include", "lib", "node_modules", "share", "CHANGELOG.md", "README.md"];
 
 export function runtimeSourceFiles() {
-	return ["package.json", "package-lock.json", "claude-host.mjs", "sandbox-launcher.mjs", "sandbox-policy.mjs"];
+	return ["package.json", "package-lock.json", "claude-host.mjs"];
 }
 
 export function patchClaudeSharedHost(adapterPath) {
@@ -46,26 +46,6 @@ export function patchClaudeHistoryReplay(adapterPath) {
 	}
 	const limited = source.replace(replay, `: !this.aoTransport ? ${read} : current.some(aoStartsTurn) ? current : aoFromLatestPrompt(${read});`);
 	writeFileSync(adapterPath, `${[aoStartsTurn, aoFromLatestPrompt].map(String).join("\n")}\n${limited}`);
-}
-
-export function patchClaudePlaceholderTurn(adapterPath) {
-	const source = readFileSync(adapterPath, "utf8");
-	const tasks = readFileSync(join(dirname(adapterPath), "..", "async-tasks.js"), "utf8");
-	const result = "const endsOwnCycle = isAutonomousResult || noTurnOwnsCycle();";
-	const idle = 'if (message.state === "idle") {';
-	const output = "this.startAutonomousCycle(params.sessionId, session, message);";
-	if ([result, idle, output].some(marker => source.split(marker).length !== 2) ||
-		["    autonomousTurn;", "async autonomousTurnEnded(state) {"].some(marker => tasks.split(marker).length !== 2)) {
-		throw new Error("claude-agent-acp no longer matches Orchestrator's placeholder turn patch");
-	}
-	writeFileSync(adapterPath, source
-		.replace(result, `${result}
-                        session.aoPlaceholderTurn = endsOwnCycle && !(message.num_turns > 0 || message.is_error) ? asyncTasks.autonomousTurn : undefined;`)
-		.replace(idle, `${idle}
-                                    if (session.aoPlaceholderTurn && session.aoPlaceholderTurn === asyncTasks.autonomousTurn) await asyncTasks.autonomousTurnEnded("completed");
-                                    session.aoPlaceholderTurn = undefined;`)
-		.replace(output, `if ((message.type === "assistant" || message.type === "stream_event") && message.parent_tool_use_id === null) session.aoPlaceholderTurn = undefined;
-                ${output}`));
 }
 
 export function createWorkDirectory(outputRoot) {
@@ -553,14 +533,14 @@ export function patchClaudeHibernationCheck(adapterPath) {
 	return true;
 }
 
-// SDK 0.3.347 sends cancelQueued natively. Validate before its receipt filters
+// SDK 0.3.355 sends cancelQueued natively. Validate before its receipt filters
 // discard malformed entries, and fence both immediate and held input writes.
 export function patchClaudeQueuedStop(sdkPath) {
 	const source = readFileSync(sdkPath, "utf8");
 	if (source.includes("/* AO queued Stop v3 */")) return false;
 	const interrupt = '...e?.cancelQueued===!0&&{cancel_queued:!0},...e?.cancelLoopWakeups===!0&&{cancel_loop_wakeups:!0}},void 0,e?.interruptedBy),n=t.response?.still_queued;';
 	const input = 'if(this.promptHold===void 0)await Promise.resolve(this.writeStreamMessage(a));else r.push(this.writeBehindPromptHold(this.promptHold,()=>this.writeStreamMessage(a)))';
-	for (const marker of [interrupt, input, 'let s=ie(this.verbatimPrompts?{...o,client_composed:!0}:o)']) {
+	for (const marker of [interrupt, input, '(this.verbatimPrompts?{...o,client_composed:!0}:o)']) {
 		if (source.split(marker).length !== 2) throw new Error("Claude SDK no longer matches AO's queued Stop patch");
 	}
 	writeFileSync(sdkPath, source

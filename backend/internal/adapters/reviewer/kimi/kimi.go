@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/agentbase"
 	workerkimi "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/kimi"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
@@ -72,8 +73,10 @@ func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation
 		return ports.ReviewCommandSpec{}, errors.Errorf("kimi reviewer: create empty skills directory: %w", err)
 	}
 	message := "Read and follow the Orchestrator reviewer role in `" + filepath.ToSlash(inv.SystemPromptFile) + "`, then " + strings.TrimSpace(inv.Prompt)
+	argv := []string{binary, "--plan", "--auto", "--skills-dir", skillsDir}
+	agentbase.AppendModelFlag(&argv, inv.Config, "--model")
 	return ports.ReviewCommandSpec{
-		Argv:           []string{binary, "--plan", "--auto", "--skills-dir", skillsDir},
+		Argv:           argv,
 		InitialMessage: message,
 	}, nil
 }

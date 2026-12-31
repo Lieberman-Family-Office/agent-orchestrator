@@ -20,7 +20,6 @@ import {
 	patchClaudeMcpServers,
 	patchClaudeBackgroundTasks,
 	patchClaudeHistoryReplay,
-	patchClaudePlaceholderTurn,
 	patchClaudeSharedHost,
 	patchClaudeThinkingProgress,
 	patchClaudeWorkerSteering,
@@ -101,7 +100,6 @@ patchClaudeMcpServers(claudeAdapter);
 patchClaudeBackgroundTasks(claudeAdapter);
 patchClaudeSharedHost(claudeAdapter);
 patchClaudeHistoryReplay(claudeAdapter);
-patchClaudePlaceholderTurn(claudeAdapter);
 patchClaudePermissionFallback(join(dirname(claudeAdapter), "..", "session-mode.js"), claudeAdapter);
 patchClaudeDenyReason(claudeAdapter);
 

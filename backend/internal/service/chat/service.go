@@ -31,7 +31,7 @@ var ErrNoController = errors.New("no live chat controller for session")
 // ErrNotChatMode reports a Chat command against a session whose committed
 // controller is currently TUI. An explicit interface transition may change that
 // fact later, but callers must route from the persisted mode they read now.
-var ErrNotChatMode = errors.New("session is not in chat mode")
+var ErrNotChatMode = ports.ErrNotChatMode
 
 var (
 	// ErrExcerptInvalid reports malformed or unauthorized excerpt references.
@@ -60,12 +60,14 @@ type SessionReader interface {
 
 // Service owns the live Chat controllers.
 type Service struct {
+	objectiveSuggestions   ObjectiveSuggestions
 	findMu                 sync.Mutex
 	findCache              map[string]cachedFind
 	store                  Store
 	reader                 SnapshotReader
 	pageReader             SnapshotPageReader
 	sessions               SessionReader
+	reviews                ReviewUse
 	drivers                ports.ChatDriverRegistry
 	activity               ActivityRecorder
 	log                    *slog.Logger
@@ -74,6 +76,7 @@ type Service struct {
 	onAccountChanged       func(domain.SessionID, string, domain.AgentHarness)
 	recheckAccount         func(domain.SessionID, domain.AgentHarness)
 	prChanged              func(domain.SessionID)
+	onInterrupt            func(domain.SessionID)
 	prCreated              func(domain.SessionID, []string)
 	notify                 func(context.Context, ports.NotificationIntent) error
 	resolveNotification    func(context.Context, ports.NotificationResolution) error
@@ -130,12 +133,12 @@ type Service struct {
 	draftCleared       func(domain.SessionID)
 	wakeMu             sync.Mutex
 	waking             map[domain.SessionID]int
-	sendHoldMu         sync.Mutex
 	sendHolds          map[domain.SessionID]*sendHold
+	hibernatedAppends  map[domain.SessionID]int
 	wakeRuns           map[domain.SessionID]*wakeRun
 	backgroundWakes    map[domain.SessionID]*backgroundWake
 	autoResumeMu       sync.Mutex
-	autoResumeRetryAt  map[string]time.Time
+	autoResumeRetry    map[string]usageLimitRetry
 	autoResumeInFlight map[string]bool
 	autoResumeScanning bool
 	// autoResumeIdle is set when the last scan found no armed turn; the daemon's
@@ -345,7 +348,9 @@ type Options struct {
 	Reader     SnapshotReader
 	PageReader SnapshotPageReader
 	Sessions   SessionReader
-	Drivers    ports.ChatDriverRegistry
+	// Reviews decides whether an agent may ask about a review. Nil never asks.
+	Reviews ReviewUse
+	Drivers ports.ChatDriverRegistry
 	// Activity feeds derived session status from turn events. Nil leaves a chat
 	// session reading as idle while it works, so production always wires it.
 	Activity ActivityRecorder
@@ -388,6 +393,10 @@ type Options struct {
 	// session's pull request (`gh pr merge`, `git push`), so the SCM observer
 	// can re-read it early. Nil leaves it to the regular poll.
 	PRChanged func(domain.SessionID)
+	// OnInterrupt is called when a confirmed Stop cancels an active session
+	// turn (never on stale/rejected Stop clicks), allowing daemon-owned
+	// per-session work such as in-flight browser commands to cancel immediately.
+	OnInterrupt func(domain.SessionID)
 	// PRCreated is told the pull requests a finished agent command opened
 	// (`gh pr create`, `glab mr create`), so they are attached to the session
 	// without the agent claiming them. It must not block. Nil leaves them to
@@ -444,6 +453,7 @@ func New(opts Options) *Service {
 		reader:                 opts.Reader,
 		pageReader:             opts.PageReader,
 		sessions:               opts.Sessions,
+		reviews:                opts.Reviews,
 		drivers:                opts.Drivers,
 		activity:               opts.Activity,
 		log:                    log,
@@ -452,6 +462,7 @@ func New(opts Options) *Service {
 		onAccountChanged:       opts.OnAccountChanged,
 		recheckAccount:         opts.RecheckAccount,
 		prChanged:              opts.PRChanged,
+		onInterrupt:            opts.OnInterrupt,
 		prCreated:              opts.PRCreated,
 		notify:                 opts.Notify,
 		resolveNotification:    opts.ResolveNotification,
@@ -480,6 +491,7 @@ func New(opts Options) *Service {
 		probed:                 make(map[domain.AgentHarness]ports.ChatCapabilities),
 		waking:                 make(map[domain.SessionID]int),
 		sendHolds:              make(map[domain.SessionID]*sendHold),
+		hibernatedAppends:      map[domain.SessionID]int{},
 		wakeRuns:               make(map[domain.SessionID]*wakeRun),
 		backgroundWakes:        make(map[domain.SessionID]*backgroundWake),
 		promptSuggestionSlots:  make(chan struct{}, 2),
@@ -743,19 +755,24 @@ func (s *Service) settleOrphanedWork(ctx context.Context, session domain.Session
 		}
 		s.log.Error("chat start: settle orphaned turns", "session", session, "error", err)
 	}
-	s.failOrphanedRequests(ctx, session, conversationID, now)
+	keptPrefix := ""
+	if sameProviderBranch {
+		keptPrefix = askRequestPrefix
+	}
+	s.failOrphanedRequests(ctx, session, conversationID, keptPrefix, now)
 	return nil
 }
 
 // failOrphanedRequests closes the approvals and questions a previous controller
-// left pending. Best-effort, like settleOrphanedWork.
-func (s *Service) failOrphanedRequests(ctx context.Context, session domain.SessionID, conversationID string, now time.Time) {
+// left pending, except requests whose id starts with keptPrefix. Best-effort,
+// like settleOrphanedWork.
+func (s *Service) failOrphanedRequests(ctx context.Context, session domain.SessionID, conversationID, keptPrefix string, now time.Time) {
 	// An approval left pending can never be answered: the provider call it was
 	// blocking died with the process that was holding it.
 	if err := s.store.FailPendingApprovals(ctx, conversationID, now); err != nil {
 		s.log.Error("chat start: close pending approvals", "session", session, "error", err)
 	}
-	if err := s.store.FailPendingInputs(ctx, conversationID, now); err != nil {
+	if err := s.store.FailPendingInputs(ctx, conversationID, keptPrefix, now); err != nil {
 		s.log.Error("chat start: close pending input requests", "session", session, "error", err)
 	}
 }
@@ -1605,11 +1622,11 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		if err := s.settleOrphanedWork(ctx, cfg.SessionID, conversation.ID, resumingActiveBranch && !freshReplacement); err != nil {
 			return nil, errors.Join(err, cleanupUnpublishedConversation(conv, false))
 		}
-	} else if switchKeepsQueue {
+	} else if switchKeepsQueue || queuedBeforeFirstController {
 		// The queued messages go on to the new agent, but the approvals and
 		// questions the old one left cannot be answered there. A forced switch
 		// reports them as failed, so they must not stay open.
-		s.failOrphanedRequests(ctx, cfg.SessionID, conversation.ID, s.now())
+		s.failOrphanedRequests(ctx, cfg.SessionID, conversation.ID, "", s.now())
 	}
 	var finishRepair func(context.Context) error
 	if liveReconnect {
@@ -1627,7 +1644,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	// A fresh generation per launch, so events from the controller this one
 	// replaced can be told apart from the current one's.
 	controller := newController(
-		cfg.SessionID, owner, conversation, generation, cfg.Harness, cfg.WorkspacePath, conv, s.store, s.activity, s.log, s.newID, s.now, s.onAccountChanged, s.recheckAccount, s.prChanged, s.prCreated, s.onCodexCapacityChanged, s.runQueuedSwitch, s.reader)
+		cfg.SessionID, owner, conversation, generation, cfg.Harness, cfg.WorkspacePath, conv, s.store, s.activity, s.log, s.newID, s.now, s.onAccountChanged, s.recheckAccount, s.prChanged, s.onInterrupt, s.prCreated, s.onCodexCapacityChanged, s.runQueuedSwitch, s.reader)
 	if switchKeepsQueue {
 		controller.pendingResume, _ = ctx.Value(resumeSwitchKey{}).(*switchResume)
 	}
@@ -1647,6 +1664,8 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		controller.endpointRefresh = s.requestEndpointRefresh
 		s.watchBackgroundTasks(controller)
 		controller.artifactDir = s.sessionArtifactDir(ctx, cfg.SessionID)
+		controller.artifactTurns = s.sides.sessionArtifactTurns(cfg.SessionID)
+		controller.artifactTurns.endMain()
 		controller.workspaceDir = cfg.WorkspacePath
 		controller.dataDir = s.dataDir
 		controller.skillSharing = s.skillSharing
@@ -1656,6 +1675,9 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 	}
 	controller.queuedDeliveryCheck = &s.queuedDeliveryCheck
 	var commitProviderHistory func(context.Context) error
+	if liveReconnect {
+		s.restoreOpenQuestions(ctx, controller, cfg.ProjectID)
+	}
 	if liveTurnID != "" {
 		controller.reconnectAt = time.Now()
 		controller.pendingTurnID = liveTurnID
@@ -1700,6 +1722,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 			// Independent context: retain only the current Terminal hook proof.
 			existing = ConversationRows{}
 		} else {
+			s.restoreOpenQuestions(ctx, controller, cfg.ProjectID)
 			existing, err = s.nativeReplayRows(ctx, activeBranch, existing)
 			if err != nil {
 				_ = cleanupUnpublishedConversation(conv, false)
@@ -1780,7 +1803,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 					if err := s.store.FailPendingApprovals(commitCtx, conversation.ID, s.now()); err != nil {
 						return err
 					}
-					if err := s.store.FailPendingInputs(commitCtx, conversation.ID, s.now()); err != nil {
+					if err := s.store.FailPendingInputs(commitCtx, conversation.ID, "", s.now()); err != nil {
 						return err
 					}
 				}
@@ -1893,6 +1916,9 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
 		cfg.ExpectedControllerOwner.RuntimeLaunchID = ""
 		cfg.ExpectedControllerOwner.ProviderConversationID = controller.ProviderConversationID()
 		cfg.ExpectedControllerOwner.ControllerGeneration = controller.Generation()
+	}
+	if !controller.busy() && controller.settleAskQuestionsAtTurnEnd() {
+		controller.reportActivity(ctx, domain.ActivityWaitingInput, "chat.input.requested", s.now())
 	}
 	s.mu.Lock()
 	if !liveReconnect {
@@ -2114,7 +2140,13 @@ func (s *Service) Send(
 					return domain.ConversationTurn{}, err
 				}
 				msg.ClientPayloadHash = existing.ClientPayloadHash
-				return controller.Send(ctx, msg)
+				admitted, release, admitErr := s.workingController(ctx, id)
+				if admitErr != nil {
+					return domain.ConversationTurn{}, admitErr
+				}
+				turn, sendErr := admitted.Send(ctx, msg)
+				release()
+				return turn, sendErr
 			}
 		}
 	}
@@ -2913,6 +2945,8 @@ type Snapshot struct {
 	AfterSequence int64
 	// BatchedDeliveries links queued turns AO batched into another turn's input.
 	BatchedDeliveries []domain.ConversationBatchedDelivery
+	// OpenQuestions are pending questions older than a page's oldest row.
+	OpenQuestions []domain.ConversationActivity
 	// Usage and RateLimits are current state carried on the snapshot the client
 	// already polls, rather than timeline entries or a second request. Both are nil
 	// until the provider has reported, so a client can tell "not known yet" from a
@@ -2961,6 +2995,8 @@ type ConversationRows struct {
 	AfterSequence                    int64
 	// BatchedDeliveries links queued turns AO batched into another turn's input.
 	BatchedDeliveries []domain.ConversationBatchedDelivery
+	// OpenQuestions are pending questions older than the page's oldest row.
+	OpenQuestions []domain.ConversationActivity
 }
 
 // idleControllerState is what a session with no live controller reports. A
@@ -3201,6 +3237,7 @@ func (s *Service) SnapshotPage(ctx context.Context, id domain.SessionID, beforeS
 		HasMoreBefore:                    rows.HasMoreBefore,
 		AfterSequence:                    rows.AfterSequence,
 		BatchedDeliveries:                rows.BatchedDeliveries,
+		OpenQuestions:                    rows.OpenQuestions,
 		Capabilities:                     caps,
 		Usage:                            rows.Conversation.Usage,
 		RateLimits:                       rows.Conversation.RateLimits,
@@ -3587,6 +3624,7 @@ func (s *Service) StartChatTurn(ctx context.Context, id domain.SessionID, text s
 	}
 	turn, err := controller.Send(ctx, s.resolveSteerSender(ctx, ports.ChatUserMessage{
 		Text:               text,
+		Content:            sender.Content,
 		SenderSessionID:    string(sender.SessionID),
 		SenderDisplayName:  sender.AutomationName,
 		ClientMessageID:    string(sender.AutomationRunID),
@@ -3972,18 +4010,18 @@ func (s *Service) RetryTurn(
 	id domain.SessionID,
 	turnID string,
 ) (domain.ConversationTurn, error) {
-	return s.retryTurn(ctx, id, turnID, false)
+	return s.retryTurn(ctx, id, turnID, nil)
 }
 
-func (s *Service) retryTurn(ctx context.Context, id domain.SessionID, turnID string, autoResume bool) (domain.ConversationTurn, error) {
+func (s *Service) retryTurn(ctx context.Context, id domain.SessionID, turnID string, armVersion *int64) (domain.ConversationTurn, error) {
 	controller, release, err := s.workingController(ctx, id)
 	if err != nil {
 		return domain.ConversationTurn{}, err
 	}
 	defer release()
 	var result domain.ConversationTurn
-	if autoResume {
-		result, err = controller.retryUsageLimitTurn(ctx, turnID)
+	if armVersion != nil {
+		result, err = controller.retryUsageLimitTurn(ctx, turnID, *armVersion)
 	} else {
 		result, err = controller.RetryTurn(ctx, turnID)
 	}
@@ -4326,7 +4364,7 @@ func (s *Service) relayChatTurn(
 	options ports.MessageDeliveryOptions,
 ) (domain.ConversationTurn, error) {
 	msg := s.resolveSteerSender(ctx, ports.ChatUserMessage{
-		Text: text, ClientMessageID: clientMessageID, ExpectedOwnerID: options.ExpectedOwnerID,
+		Text: text, Content: options.Content, ClientMessageID: clientMessageID, ExpectedOwnerID: options.ExpectedOwnerID,
 		SenderSessionID: options.SenderSessionID, InteractionAt: options.InteractionAt,
 		SenderDisplayName: options.SenderName,
 		SenderHost:        options.SenderHost,
@@ -4443,6 +4481,17 @@ func relayedTurnID(turn domain.ConversationTurn, err error) (string, error) {
 
 // StopChat releases a session's controller.
 func (s *Service) StopChat(ctx context.Context, id domain.SessionID) error {
+	return s.Stop(ctx, id)
+}
+
+// ExitChat is StopChat for a session that stays: what an account move left
+// queued behind a usage-limited request is still there when its agent starts again.
+func (s *Service) ExitChat(ctx context.Context, id domain.SessionID) error {
+	if controller, err := s.Controller(id); err == nil {
+		controller.mu.Lock()
+		controller.agentExit = true
+		controller.mu.Unlock()
+	}
 	return s.Stop(ctx, id)
 }
 

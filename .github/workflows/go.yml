@@ -216,7 +216,7 @@ jobs:
         working-directory: backend
         run: >-
           go test -count=1 -run '^(TestServiceLiveReconnectKeepsDurableRunningTurnBusy|TestCodexReconnectWaitsBeforeConsumingHostReplay|TestReconnectRetainsCompletionUntilConsumerDrains|TestStrandedRepair.*|TestLiveClaimRepairsLegacyAuthenticationAtomicallyAcrossPages|TestRecovery.*|TestUnavailableChatResumeGetsFreshReconnectOnlyWindow|TestQueuedRecovery.*|TestOnlyTheUsersResumeGreets)$'
-          ./internal/service/chat ./internal/adapters/chatdriver/codexappserver ./internal/storage/sqlite/store ./internal/session_manager ./internal/service/session
+          ./internal/service/chat ./pkg/chatdriver/codexappserver ./internal/storage/sqlite/store ./internal/session_manager ./internal/service/session
       - name: Check session performance at two history sizes
         working-directory: backend
         shell: bash
@@ -382,7 +382,7 @@ jobs:
         run: go test -race -count=1 -run '^(TestHostExecutable|TestCommandConfigRoundTrip|TestCommandConfigRejectsIncompleteLaunch|TestWindowsProviderJobReapsGrandchild|TestWindowsHostDescriptorReadAndRemovalDoNotBlockEachOther|TestWindowsHostDescriptorReadsPastMaxPath|TestExtendedLengthPathMatchesOS)$' ./internal/adapters/chatdriver/persistenthost/
 
       - name: Test Windows Chat hibernate and native resume
-        run: go test -race -count=1 -run '^(TestPersistentClaudeACPHibernateAndNativeResume|TestCodexHibernateStopsAppServerAndNativeResumesThread)$' ./internal/adapters/chatdriver/acp/ ./internal/adapters/chatdriver/codexappserver/
+        run: go test -race -count=1 -run '^(TestPersistentClaudeACPHibernateAndNativeResume|TestCodexHibernateStopsAppServerAndNativeResumesThread)$' ./pkg/chatdriver/acp/ ./pkg/chatdriver/codexappserver/
 
       - name: Test Windows background agent commands have no console
         run: go test -race -count=1 -run '^TestBackgroundCommandHasNoConsole$' ./internal/adapters/agent/pi ./internal/adapters/agent/omp ./internal/adapters/agent/primeagent

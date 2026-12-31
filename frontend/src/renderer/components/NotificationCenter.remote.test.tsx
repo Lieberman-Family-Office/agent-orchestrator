@@ -66,7 +66,7 @@ const query = (item: NotificationDTO) => ({
 
 // Reporting attention to daemons is covered by desktop-attention-reporter.test.ts.
 vi.mock("../hooks/useDesktopAttentionReporter", () => ({ useDesktopAttentionReporter: () => undefined }));
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => mocks.navigate, useParams: () => ({}) }));
+vi.mock("@tanstack/react-router", () => ({ useNavigate: () => mocks.navigate, useParams: () => ({}), useSearch: () => ({}) }));
 vi.mock("../hooks/useNotificationsQuery", () => ({
 	useNotificationsQuery: (_status: NotificationListStatus) => query(local),
 	useMarkAllNotificationsReadMutation: () => ({ isPending: false, mutateAsync: mocks.markLocal }),
@@ -234,7 +234,7 @@ it("keeps current decisions separate from notifications across colliding hosts",
 	const { createEventTransport } = await import("../lib/event-transport");
 	const disconnect = createEventTransport(client).connect();
 	try {
-		const a = sources.get("http://127.0.0.1:48990/host-a/api/v1/events?after=latest")!;
+		const a = [...sources].find(([url]) => url.startsWith("http://127.0.0.1:48990/host-a/api/v1/events?after=latest"))![1];
 		await act(async () => { a.dispatchEvent(new Event("cursor")); });
 		await waitFor(() => expect(older).toBeEnabled());
 		resolved = true;

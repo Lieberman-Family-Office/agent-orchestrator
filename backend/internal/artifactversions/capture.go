@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,8 @@ var ErrUnsettled = errors.New("artifact file changed during capture")
 // nothing was saved.
 var ErrScanFailed = errors.New("scan artifacts")
 
+var errRegisterSaved = errors.New("register saved artifacts")
+
 type versionStore interface {
 	ListLatestSessionArtifactVersions(ctx context.Context, id domain.SessionID) ([]domain.SessionArtifactVersion, error)
 	AppendSessionArtifactVersion(ctx context.Context, v domain.SessionArtifactVersion, keep int) (domain.SessionArtifactVersion, []string, error)
@@ -52,8 +55,10 @@ type versionStore interface {
 	CountSessionArtifactVersionsBySHA(ctx context.Context, id domain.SessionID, sha string) (int64, error)
 	ClearSessionArtifacts(ctx context.Context, id domain.SessionID) error
 	DeleteSessionArtifactWithVersions(ctx context.Context, id domain.SessionID, path string) ([]string, error)
+	DeleteSessionArtifactsWithVersions(ctx context.Context, id domain.SessionID, expected map[string]domain.SessionArtifactRecord, replaced func(domain.SessionArtifactRecord) bool) ([]string, error)
 	ListSessionArtifacts(ctx context.Context, id domain.SessionID) ([]domain.SessionArtifactRecord, error)
 	ApplySessionArtifactChanges(ctx context.Context, id domain.SessionID, changes domain.SessionArtifactChanges) error
+	RegisterSavedSessionArtifacts(ctx context.Context, id domain.SessionID, registeredAt time.Time) error
 }
 
 // writer says who a captured version is attributed to.
@@ -195,7 +200,8 @@ func (c *Capturer) CaptureSession(ctx context.Context, sess domain.SessionRecord
 // artifact rows. A file renamed since the last call keeps its row, so its ID,
 // registration and version history move to its new path; a file seen for the
 // first time gets a row. Changes that race another writer are left for the
-// next call, and the files are listed from rows as they were.
+// next call, and the files are listed from rows as they were. So is a failure to
+// register saved files.
 func (c *Capturer) Track(ctx context.Context, sess domain.SessionRecord, rows []domain.SessionArtifactRecord) ([]domain.SessionArtifactFile, error) {
 	return c.TrackAtRevision(ctx, sess, rows, c.ArtifactRevision())
 }
@@ -205,6 +211,10 @@ func (c *Capturer) Track(ctx context.Context, sess domain.SessionRecord, rows []
 func (c *Capturer) TrackAtRevision(ctx context.Context, sess domain.SessionRecord, rows []domain.SessionArtifactRecord, revision uint64) ([]domain.SessionArtifactFile, error) {
 	files, err := c.track(ctx, sess, rows, revision)
 	if errors.Is(err, domain.ErrSessionArtifactsChanged) {
+		err = nil
+	}
+	if errors.Is(err, errRegisterSaved) {
+		c.logger.Warn("artifact versions: register saved files failed", "session", sess.ID, "err", err)
 		err = nil
 	}
 	return files, err
@@ -217,7 +227,7 @@ const maxScans = 3
 // scan lists the session's artifact files as Track does, before a version is
 // saved: saving a renamed file at its new path first would start a new artifact
 // there, and the file would lose its ID, registration and history. So a scan
-// that cannot finish is ErrScanFailed here. The caller holds mu.
+// that cannot finish is ErrScanFailed here.
 func (c *Capturer) scan(ctx context.Context, sess domain.SessionRecord) ([]domain.SessionArtifactFile, error) {
 	for attempt := 1; ; attempt++ {
 		revision := c.ArtifactRevision()
@@ -236,6 +246,13 @@ func (c *Capturer) scan(ctx context.Context, sess domain.SessionRecord) ([]domai
 	}
 }
 
+// Scan brings the session's artifact rows up to date with its files, for a
+// caller that must not act on rows that miss a rename.
+func (c *Capturer) Scan(ctx context.Context, sess domain.SessionRecord) error {
+	_, err := c.scan(ctx, sess)
+	return err
+}
+
 // scanAll is scan for a caller that then saves each file on its own.
 func (c *Capturer) scanAll(ctx context.Context, sess domain.SessionRecord) ([]domain.SessionArtifactFile, error) {
 	c.mu.Lock()
@@ -249,25 +266,65 @@ func (c *Capturer) track(ctx context.Context, sess domain.SessionRecord, rows []
 	dir := cmp.Or(sess.Metadata.ArtifactDir, sessionartifacts.Dir(c.dataDir, sess.ID))
 	entry := fileInventory{dir: dir, created: sess.CreatedAt, scanned: c.now()}
 	entry.root, _ = os.Lstat(dir)
-	defer func() { c.remember(sess, entry, revision) }()
+	files, current, err := c.trackLocked(ctx, sess, dir, rows)
+	if current {
+		entry.files = files
+	}
+	c.remember(sess, entry, revision)
+	return files, err
+}
+
+// trackLocked also reports whether files carry the identities now stored: a
+// list built from older rows is still shown, but never cached.
+func (c *Capturer) trackLocked(ctx context.Context, sess domain.SessionRecord, dir string, rows []domain.SessionArtifactRecord) (files []domain.SessionArtifactFile, current bool, err error) {
 	observation, err := sessionartifacts.Observe(ctx, dir, sessionartifacts.RegisteredPaths(rows))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	changes := observation.Changes(rows, c.now().UTC(), uuid.NewString)
-	if changes.Empty() {
-		entry.files = observation.Apply(rows)
-		return entry.files, nil
+	keepUnconfirmedFiles(ctx, dir, &changes)
+	if !changes.Empty() {
+		if err := c.store.ApplySessionArtifactChanges(ctx, sess.ID, changes); err != nil {
+			return observation.Apply(rows), false, err
+		}
+		updated, err := c.store.ListSessionArtifacts(ctx, sess.ID)
+		if err != nil {
+			return observation.Apply(rows), false, nil //nolint:nilerr // saved; the next read lists them so
+		}
+		rows = updated
 	}
-	if err := c.store.ApplySessionArtifactChanges(ctx, sess.ID, changes); err != nil {
-		return observation.Apply(rows), err
+	files = observation.Apply(rows)
+	if !savedFilesUnlisted(files, rows) {
+		return files, true, nil
+	}
+	if err := c.store.RegisterSavedSessionArtifacts(ctx, sess.ID, c.now().UTC()); err != nil {
+		return files, false, errors.Errorf("%w: %w", errRegisterSaved, err)
 	}
 	updated, err := c.store.ListSessionArtifacts(ctx, sess.ID)
 	if err != nil {
-		return observation.Apply(rows), nil //nolint:nilerr // preserve the best-effort read, but never cache stale identities
+		return files, false, nil //nolint:nilerr // registered; the next read lists them so
 	}
-	entry.files = observation.Apply(updated)
-	return entry.files, nil
+	return c.trackLocked(ctx, sess, dir, updated)
+}
+
+// Registering a saved file while nothing else is registered would hide every other file.
+func savedFilesUnlisted(files []domain.SessionArtifactFile, rows []domain.SessionArtifactRecord) bool {
+	return slices.ContainsFunc(rows, func(row domain.SessionArtifactRecord) bool { return row.SavedAt != nil && row.RegisteredAt == nil }) &&
+		slices.ContainsFunc(files, func(file domain.SessionArtifactFile) bool { return file.Registered })
+}
+
+// keepUnconfirmedFiles leaves gone files' rows as they are while a folder in
+// dir cannot be read: a file moved there must still match its artifact later.
+func keepUnconfirmedFiles(ctx context.Context, dir string, changes *domain.SessionArtifactChanges) {
+	cleared := func(update domain.SessionArtifactFileUpdate) bool { return update.File == domain.FileIdentity{} }
+	if len(changes.Forget) == 0 && !slices.ContainsFunc(changes.SetFile, cleared) {
+		return
+	}
+	if sessionartifacts.CheckReadable(ctx, dir) == nil {
+		return
+	}
+	changes.Forget = nil
+	changes.SetFile = slices.DeleteFunc(changes.SetFile, cleared)
 }
 
 // capture snapshots one file and returns the sha256 of the content it read. It

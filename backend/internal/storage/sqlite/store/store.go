@@ -34,6 +34,7 @@ type Store struct {
 	qw                     *gen.Queries // bound to the single writer connection
 	qr                     *gen.Queries // bound to the reader pool
 	writeMu                *contextMutex
+	autoResumeProbes       map[autoResumeProbe]int
 	usageTelemetryAllowed  func() bool
 	autoReportDelivery     bool
 	stopCheckpoints        func() error
@@ -289,6 +290,7 @@ func NewStore(writeDB, readDB *sql.DB) *Store {
 		qr:                     gen.New(utcTimes{readDB}),
 		writeMu:                newContextMutex(),
 		authenticationSearches: new(sync.Map),
+		autoResumeProbes:       make(map[autoResumeProbe]int),
 	}
 }
 
