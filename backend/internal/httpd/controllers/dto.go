@@ -5237,6 +5237,9 @@ type ConversationSnapshotResponse struct {
 	// SettledThrough echoes settledThrough when the rows after the floor up to it were left out
 	// because settledDigest matched. Absent means none were; hasMoreBefore still marks a cut tail.
 	SettledThrough int64 `json:"settledThrough,omitempty"`
+	// HiddenOpenSequence is the oldest row left out of a turn still running, or
+	// zero. The event stream keeps reading from it: the row shows if the turn fails.
+	HiddenOpenSequence int64 `json:"-"`
 	// NativeForkAvailableAfterSequence is the first provider-backed human prompt
 	// in the active provider scope. It keeps edit gating exact across bounded pages.
 	NativeForkAvailableAfterSequence int64                          `json:"nativeForkAvailableAfterSequence"`

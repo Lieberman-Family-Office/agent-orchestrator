@@ -128,6 +128,9 @@ type ConversationsController struct {
 	// Tasks serves task status through Root. Nil answers the route 501.
 	Tasks TaskStatusFunc
 	Root  http.Handler
+	// HidesAutomation reports whether the caller's pages leave out routine
+	// automation messages. Nil keeps them for everyone.
+	HidesAutomation func(context.Context) bool
 }
 
 // SwitchModelCatalog reads an agent's cached model catalog.
@@ -1220,7 +1223,7 @@ func (c *ConversationsController) snapshot(w http.ResponseWriter, r *http.Reques
 	limit := int64(200)
 	if raw := query.Get("limit"); raw != "" {
 		limit, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || limit < 1 || limit > 500 {
+		if err != nil || limit < 1 || limit > maxConversationPage {
 			envelope.WriteAPIError(w, r, http.StatusBadRequest, "validation", "CONVERSATION_LIMIT_INVALID", "limit must be between 1 and 500", nil)
 			return
 		}
@@ -1280,7 +1283,59 @@ func (c *ConversationsController) readPage(ctx context.Context, session domain.S
 	response.SupportsExcerpts = true
 	response.SupportsFileReferences = true
 	response.SupportsSteerExcerpts = true
+	if c.HidesAutomation != nil && c.HidesAutomation(ctx) {
+		dropRoutineAutomation(&response)
+		// A page of nothing but automation would open the chat blank: read further back.
+		if after == 0 && response.HasMoreBefore && limit < maxConversationPage && drawsNothing(response) {
+			return c.readPage(ctx, session, before, after, min(limit*4, maxConversationPage), outputLimit, settledThrough, settledDigest)
+		}
+	}
 	return response, nil
+}
+
+// maxConversationPage is the most messages a client may ask one page for.
+const maxConversationPage = 500
+
+func drawsNothing(page ConversationSnapshotResponse) bool {
+	return !slices.ContainsFunc(page.Messages, func(m ConversationMessageResponse) bool {
+		return m.Role == string(domain.MessageRoleUser) || strings.TrimSpace(m.Text) != ""
+	}) && !slices.ContainsFunc(page.Activities, func(a ConversationActivityResponse) bool {
+		return a.ActivityKind != string(domain.ActivityKindUsage) && a.ActivityKind != string(domain.ActivityKindReasoning)
+	})
+}
+
+// dropRoutineAutomation leaves out what the desktop's "Hide automation messages"
+// hides (canHideAutomationMessage in ChatWorkspace.tsx; keep the two in step).
+// Queued messages, the user's own words and turns that did not finish cleanly
+// stay. The page's cursors stay too, so paging still walks the whole chat.
+func dropRoutineAutomation(page *ConversationSnapshotResponse) {
+	states := make(map[string]domain.TurnState, len(page.Turns))
+	for _, turn := range page.Turns {
+		states[turn.ID] = domain.TurnState(turn.State)
+	}
+	hide := func(turnID string, sequence int64) bool {
+		switch states[turnID] {
+		case domain.TurnStateQueued, domain.TurnStateFailed, domain.TurnStateInterrupted, domain.TurnStateCancelled, domain.TurnStateRecovered:
+			return false
+		case domain.TurnStateRunning:
+			if page.HiddenOpenSequence == 0 || sequence < page.HiddenOpenSequence {
+				page.HiddenOpenSequence = sequence
+			}
+		}
+		return true
+	}
+	automation := string(domain.MessageOriginAutomation)
+	page.Messages = slices.DeleteFunc(page.Messages, func(m ConversationMessageResponse) bool {
+		return m.Role == string(domain.MessageRoleUser) && m.Origin == automation && !m.AuthoredByUser && !m.Streaming &&
+			hide(m.TurnID, m.Sequence)
+	})
+	page.Activities = slices.DeleteFunc(page.Activities, func(a ConversationActivityResponse) bool {
+		d := a.Detail
+		return a.ActivityKind == string(domain.ActivityKindSystem) && d["event"] == "steer" && d["origin"] == automation &&
+			d["authoredByUser"] != true && a.Status == string(domain.ActivityStatusCompleted) && a.RequestID == "" &&
+			d["severity"] == nil && (d["error"] == nil || d["error"] == "") && d["success"] != false &&
+			hide(a.TurnID, a.Sequence)
+	})
 }
 
 // activityOutput serves the whole output of the activity at one sequence, for

@@ -204,6 +204,7 @@ type chatRowsChat struct {
 	compactedAt    string
 	nativeFork     string
 	latestSequence int64
+	hiddenOpen     int64
 	floor          int64
 	envelope       map[string]json.RawMessage
 	rows           map[string]chatRowsRow
@@ -543,6 +544,7 @@ func (c *chatRowsChat) adopt(read chatRowsRead) {
 	c.conversationID, c.activeBranchID = read.conversationID, read.activeBranchID
 	c.compactedAt, c.nativeFork = read.compactedAt, read.nativeFork
 	c.latestSequence = read.latestSequence
+	c.hiddenOpen = read.hiddenOpen
 	c.envelope = read.envelope
 	c.rows = read.rows
 	c.turns = read.turns
@@ -568,6 +570,9 @@ func (c *chatRowsChat) advanceFloor() {
 		live[newest.turnID] = true
 	}
 	floor := c.latestSequence
+	if c.hiddenOpen > 0 {
+		floor = min(floor, c.hiddenOpen-1)
+	}
 	for _, row := range c.rows {
 		if row.unsettled || (row.turnID != "" && live[row.turnID]) {
 			floor = min(floor, row.sequence-1)
@@ -648,6 +653,7 @@ type chatRowsRead struct {
 	compactedAt    string
 	nativeFork     string
 	latestSequence int64
+	hiddenOpen     int64
 	envelope       map[string]json.RawMessage
 	rows           map[string]chatRowsRow
 	raw            map[string]json.RawMessage
@@ -677,6 +683,7 @@ func decodeChatRowsPage(page controllers.ConversationSnapshotResponse) (chatRows
 		activeBranchID: page.ActiveBranchID,
 		nativeFork:     strconv.FormatInt(page.NativeForkAvailableAfterSequence, 10),
 		latestSequence: page.LatestSequence,
+		hiddenOpen:     page.HiddenOpenSequence,
 		envelope:       map[string]json.RawMessage{},
 		rows:           map[string]chatRowsRow{},
 		raw:            map[string]json.RawMessage{},
