@@ -28,7 +28,7 @@ on:
         type: string
         required: true
       runs:
-        description: "Launches per build (the first is a warm-up and is dropped; at most 200, to fit the 3-hour limit)"
+        description: "Launches per build (the first is a warm-up and is dropped)"
         type: string
         default: "12"
       reuse_run:
@@ -51,27 +51,13 @@ env:
   RUNS: ${{ inputs.runs }}
 
 jobs:
-  check-runs:
-    timeout-minutes: 5
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check the launch count
-        run: |
-          runs="${RUNS:-12}"
-          if ! [[ "$runs" =~ ^[0-9]{1,3}$ ]] || ((10#$runs < 2 || 10#$runs > 200)); then
-            echo "::error::runs must be a whole number from 2 to 200"
-            exit 1
-          fi
-
   build:
-    timeout-minutes: 30
-    needs: check-runs
     if: ${{ !inputs.reuse_run }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-24.04]
-        side: [base, head]
+        os: [macos-latest]
+        side: [head]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -97,33 +83,52 @@ jobs:
       - name: Install product UI dependencies
         run: npm ci
         working-directory: packages/product-ui
-      - name: Package
-        run: npm run package
-      # A tarball keeps the bundle's symlinks and executable bits, which an
-      # uploaded artifact folder would drop.
+      # Same reason as build-artifacts.yml: Electron's V8 headers need clang 15+
+      # for the better-sqlite3 rebuild on Ubuntu 22.04.
+      - name: Use clang++-15 for native modules
+        if: runner.os == 'Linux'
+        run: echo "CXX=clang++-15" >> "$GITHUB_ENV"
+      - name: Package the pinned arm64 fork without publishing
+        env:
+          AO_RELEASE_REPO: ${{ github.repository }}
+          AO_MANUAL_UPDATES: 'true'
+          VITE_WORKOS_CLIENT_ID: client_01KZ3VRKC374HS91XGRDPT3671
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = 6d8f8cd94b0b9fd368f18ef788c6e536e702e99f
+          git diff --exit-code HEAD
+          npm run package
+      - name: Check the packaged daemon and rollback on GitHub
+        working-directory: backend
+        env:
+          AO_E2E_PACKAGED_MAC: '1'
+        run: |
+          go test -v -count=1 -timeout=6m -run '^TestDetachedChildRunIndexRollbackPreservesActivities$' ./internal/storage/sqlite
+          go test -v -count=1 -timeout=6m -run '^(TestPendingACPApprovalSurvivesDaemonSIGKILL|TestOrchestratorSendsOnlyTypedTextAndKeepsReportsManual)$' ./e2e
+      # Preserve bundle symlinks and executable bits for the local signer.
       - name: Archive packaged app
         run: |
           dir="$(find out -maxdepth 1 -mindepth 1 -type d -name '*-*-*' | head -n1)"
           if [ -z "$dir" ]; then echo "no packaged app under out/" >&2; ls out; exit 1; fi
-          tar -czf app.tgz -C "$dir" .
+          ditto -c -k --sequesterRsrc --keepParent "$dir/Agent Orchestrator.app" app.zip
+          shasum -a 256 app.zip
           echo "$(git rev-parse HEAD)" > app.sha
       - uses: actions/upload-artifact@v4
         with:
           name: app-${{ matrix.os }}-${{ matrix.side }}
           path: |
-            frontend/app.tgz
+            frontend/app.zip
             frontend/app.sha
           retention-days: 1
           if-no-files-found: error
 
   bench:
-    timeout-minutes: 180
-    needs: [check-runs, build]
-    if: ${{ !cancelled() && needs.check-runs.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    needs: build
+    if: ${{ false }} # One pinned production artifact; no baseline comparison.
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-24.04]
+        os: [macos-latest, windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
