@@ -4125,8 +4125,9 @@ function AutomationMessagesToggle() {
 	);
 }
 
-function canHideAutomationMessage(item: ConversationItem, protectedTurns: ReadonlySet<string>): boolean {
+function canHideAutomationMessage(item: ConversationItem, protectedTurns: ReadonlySet<string>, stoppedTurns: ReadonlySet<string>): boolean {
 	if (item.turnId && protectedTurns.has(item.turnId)) return false;
+	if (item.turnId && stoppedTurns.has(item.turnId) && (item.kind !== "message" || !item.senderSessionId || item.continuation)) return false;
 	if (item.kind === "activity") {
 		return item.activityKind === "system" && isSteer(item) && item.detail?.origin === "automation" &&
 			item.status === "completed" && item.detail.severity === undefined && !item.detail.error &&
@@ -6119,16 +6120,22 @@ export function Timeline({
 					.filter(stillDraws);
 			}
 		}
-		const protectedTurns = new Set(snapshot.turns.filter((entry) =>
-			entry.state === "failed" || entry.state === "interrupted" || entry.state === "cancelled" || entry.state === "recovered",
-		).map((entry) => entry.id));
+		const protectedTurns = new Set<string>();
+		const stoppedTurns = new Set<string>();
+		for (const turn of snapshot.turns) {
+			if (turn.state === "interrupted" && !turn.errorMessage && !turn.notRun && !turn.sessionEnded && !turn.stoppedBy && !turn.failureCode) {
+				stoppedTurns.add(turn.id);
+			} else if (turn.state === "failed" || turn.state === "interrupted" || turn.state === "cancelled" || turn.state === "recovered") {
+				protectedTurns.add(turn.id);
+			}
+		}
 		// Displayed outcomes include unknown turns the daemon still records as running.
 		for (const group of cleaned) {
-			if (group.turnId && group.outcome && group.outcome.state !== "completed") protectedTurns.add(group.turnId);
+			if (group.turnId && group.outcome && group.outcome.state !== "completed" && group.outcome.state !== "interrupted") protectedTurns.add(group.turnId);
 		}
 		let hiddenAutomationCount = 0;
 		const grouped = !hideAutomationMessages ? cleaned : cleaned.flatMap((group) => {
-			const visibleItems = group.items.filter((item) => !canHideAutomationMessage(item, protectedTurns));
+			const visibleItems = group.items.filter((item) => !canHideAutomationMessage(item, protectedTurns, stoppedTurns));
 			if (visibleItems.length === group.items.length) return [group];
 			hiddenAutomationCount += group.items.length - visibleItems.length;
 			if (!visibleItems.length && !group.live && !group.blocked && !group.plan && !group.diff &&
