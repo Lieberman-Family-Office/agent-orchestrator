@@ -36,12 +36,12 @@ var ErrContinuationUnavailable = errors.New("the interrupted task is no longer a
 // Persisting internal content makes queue recovery and retries send the same context rather
 // than reconstructing it from a conversation that may have changed meanwhile.
 func (c *Controller) prepareContinuation(ctx context.Context, msg ports.ChatUserMessage) (ports.ChatUserMessage, error) {
-	return prepareContinuation(ctx, c.store, c.continuationReader, c.conversation.ID, msg)
+	return prepareContinuation(ctx, c.store, c.continuationReader, c.pageReader, c.conversation.ID, msg)
 }
 
-func prepareContinuation(ctx context.Context, store Store, reader SnapshotReader, conversationID string, msg ports.ChatUserMessage) (ports.ChatUserMessage, error) {
+func prepareContinuation(ctx context.Context, store Store, reader SnapshotReader, pages SnapshotPageReader, conversationID string, msg ports.ChatUserMessage) (ports.ChatUserMessage, error) {
 	if !msg.Continuation {
-		return withUnansweredRequest(ctx, store, reader, conversationID, msg), nil
+		return withUnansweredRequest(ctx, store, pages, conversationID, msg), nil
 	}
 	if msg.ClientMessageID != "" {
 		_, found, err := store.ConversationMessageByClientID(ctx, conversationID, msg.ClientMessageID)
@@ -381,9 +381,14 @@ const unansweredRequestNote = "For reference only: your previous turn was interr
 // was interrupted after it started but before any reply. Any failure to read
 // the turn leaves msg unchanged: the note is a safeguard, never a reason to
 // refuse a send.
-func withUnansweredRequest(ctx context.Context, store Store, reader SnapshotReader, conversationID string, msg ports.ChatUserMessage) ports.ChatUserMessage {
+func withUnansweredRequest(ctx context.Context, store Store, pages SnapshotPageReader, conversationID string, msg ports.ChatUserMessage) ports.ChatUserMessage {
 	latest, ok := store.(promptSuggestionTurnReader)
-	if !ok || reader == nil || msg.ClientMessageID != "" && messageAlreadyRecorded(ctx, store, conversationID, msg.ClientMessageID) {
+	if !ok || pages == nil {
+		return msg
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if msg.ClientMessageID != "" && messageAlreadyRecorded(ctx, store, conversationID, msg.ClientMessageID) {
 		return msg
 	}
 	turn, err := latest.LatestConversationTurn(ctx, conversationID)
@@ -392,7 +397,8 @@ func withUnansweredRequest(ctx context.Context, store Store, reader SnapshotRead
 	if err != nil || turn.State != domain.TurnStateInterrupted {
 		return msg
 	}
-	rows, err := reader.LoadConversationSnapshot(ctx, conversationID)
+	// ponytail: omit an off-page reminder rather than block sends; use a turn-scoped query if needed.
+	rows, err := pages.LoadConversationSnapshotPage(ctx, conversationID, 0, 0, 0)
 	if err != nil {
 		return msg
 	}
@@ -400,10 +406,9 @@ func withUnansweredRequest(ctx context.Context, store Store, reader SnapshotRead
 	if stoppedID == "" {
 		return msg
 	}
-	turn.ID = stoppedID
 	var request string
 	for _, message := range rows.Messages {
-		if message.TurnID != turn.ID {
+		if message.TurnID != stoppedID {
 			continue
 		}
 		if message.Role == domain.MessageRoleAssistant && strings.TrimSpace(message.Text) != "" {

@@ -9226,6 +9226,34 @@ describe("automation visibility in chat", () => {
 		},
 	);
 
+	it("keeps worker reports hidden after Stop without hiding the reply or interruption", async () => {
+		const user = userEvent.setup();
+		const at = "2027-01-01T08:45:25Z";
+		const report = { ...humanMessage("Worker checkpoint"), origin: "automation" as const, senderSessionId: "worker-67", senderDisplayName: "Worker 67" };
+		const snapshot: ConversationSnapshot = {
+			...idleSnapshot(), latestSequence: 3,
+			turns: [
+				{ id: "started", state: "interrupted", requestedAt: at, startedAt: at, completedAt: at },
+				{ id: "swept", state: "interrupted", requestedAt: at, completedAt: at },
+			],
+			items: [
+				{ ...report, id: "first", turnId: "started", sequence: 1 },
+				{ ...report, id: "queued", turnId: "swept", sequence: 2, text: "Queued checkpoint", senderSessionId: "worker-43" },
+				{ ...humanMessage("Partial answer"), id: "answer", turnId: "started", sequence: 3, role: "assistant", origin: "provider" },
+			],
+		};
+		render(<ChatWorkspace snapshot={snapshot} sessionRole="orchestrator" />);
+		await user.click(screen.getByRole("button", { name: "Hide automation messages" }));
+		expect(screen.getByText("2 automation messages hidden")).toBeInTheDocument();
+		expect(document.querySelector(".cursor-chat-origin-message")).toBeNull();
+		expect(screen.getByText("Partial answer")).toBeInTheDocument();
+		expect(screen.getByText("The agent was interrupted by you")).toBeInTheDocument();
+		await user.click(screen.getByRole("button", { name: "Show" }));
+		openAutomationRows();
+		expect(screen.getByText("Worker checkpoint")).toBeInTheDocument();
+		expect(screen.getByText("Queued checkpoint")).toBeInTheDocument();
+	});
+
 	it("re-shows automation when its turn fails without changing the hide preference", async () => {
 		const user = userEvent.setup();
 		const snapshot: ConversationSnapshot = {

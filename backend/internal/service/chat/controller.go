@@ -304,6 +304,7 @@ type Controller struct {
 	backgroundRuns     uint64
 	store              Store
 	continuationReader SnapshotReader
+	pageReader         SnapshotPageReader
 	activity           ActivityRecorder
 	log                *slog.Logger
 	newID              IDFactory
@@ -691,6 +692,7 @@ func newController(
 	onCodexCapacityChanged func(domain.SessionID, string, ports.CodexCapacityObservation),
 	queuedSwitch func(domain.SessionID),
 	reader SnapshotReader,
+	pageReader SnapshotPageReader,
 ) *Controller {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	c := &Controller{
@@ -704,6 +706,7 @@ func newController(
 		conv:                   conv,
 		store:                  store,
 		continuationReader:     reader,
+		pageReader:             pageReader,
 		activity:               activity,
 		log:                    log,
 		newID:                  newID,

@@ -132,6 +132,47 @@ func TestContinuationDeliveryRepeatedStopKeepsTaskAndNewestResponse(t *testing.T
 	}
 }
 
+func TestSendAfterStopDoesNotNeedFullHistory(t *testing.T) {
+	st := openStore(t)
+	provider := newFakeConversation()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	svc := chatsvc.New(chatsvc.Options{
+		Store: st, Sessions: st, PageReader: boundedSnapshotReader(st),
+		Reader: chatsvc.SnapshotReaderFunc(func(context.Context, string) (chatsvc.ConversationRows, error) {
+			cancel() // A full read exhausts the send deadline on large conversations.
+			return chatsvc.ConversationRows{}, ctx.Err()
+		}),
+		Drivers: fakeRegistry{driver: fakeDriver{conv: provider}}, NewID: uuid.NewString,
+	})
+	ctrl, err := svc.Start(t.Context(), chatsvc.StartConfig{
+		SessionID: testSession, ProjectID: testProject, Harness: domain.HarnessCodex, WorkspacePath: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Stop(context.Background(), testSession) })
+	h := &harness{st: st, conv: provider, ctrl: ctrl, svc: svc}
+	first, err := svc.Send(ctx, testSession, ports.ChatUserMessage{Text: "Original task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Send(ctx, testSession, ports.ChatUserMessage{Text: "Swept report", Origin: domain.MessageOriginAutomation}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Interrupt(ctx, testSession); err != nil {
+		t.Fatal(err)
+	}
+	settleContinuationTestTurn(t, h, first, "", domain.TurnStateInterrupted)
+	if _, err := svc.Send(ctx, testSession, ports.ChatUserMessage{Text: "New instruction", ClientMessageID: "post-stop"}); err != nil {
+		t.Fatalf("send after stop: %v", err)
+	}
+	got := continuationProviderContext(provider.sentMessages()[1])
+	if !strings.Contains(got, "New instruction") || !strings.Contains(got, "Original task") || strings.Contains(got, "Swept report") {
+		t.Fatalf("wrong interrupted request: %q", got)
+	}
+}
+
 func TestContinuationDeliveryNewQuestionRemainsUnchanged(t *testing.T) {
 	h := newHarness(t)
 	seedContinuationTask(t, h)
