@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { VaultStore } from "./browser-vault-store";
-import { createCredentialSync, syncSecrets, type CloudRequest, type RunTool, type SecretRule } from "./credential-sync";
+import { createCredentialSync, syncSecrets, syncWorkerLogins, type CloudRequest, type RunTool, type SecretRule } from "./credential-sync";
 
 const MASTER = "Master-Horse-9!";
 const SIGNED_OUT = "Could not find decryption key. Perhaps you need to login with `lpass login`.";
@@ -97,6 +97,29 @@ describe("LastPass sync", () => {
 		await saveMaster("wrong-2");
 		await sync();
 		expect(signIns).toBe(2);
+	});
+
+	it("copies changed logins for Coder workers through stdin, without the LastPass or project-only ones", async () => {
+		await saveMaster(MASTER);
+		await vault.save({ origins: ["https://only.example.com"], username: "me", password: "one-project", allowedProjects: ["proj-a"] });
+		const login = (id: string, password: string) => ({ id, name: `Site ${id}`, url: `https://s${id}.example.com:8443`, username: "me", password });
+		await vault.syncLastPass([login("1", "new-pass-é"), login("2", "same-pass")]);
+		const calls: string[][] = [];
+		const inputs: string[] = [];
+		const run: RunTool = async (_file, args, options) => {
+			calls.push(args);
+			if (options?.input) inputs.push(options.input);
+			return args.includes("get-parameters-by-path")
+				? JSON.stringify([["/lfo/logins/s2.example.com_8443/lastpass-2", "2030-01-01T00:00:00Z"], ["/lfo/logins/old.example.com/lastpass-9", "2030-01-01T00:00:00Z"]])
+				: "";
+		};
+		await expect(syncWorkerLogins(run, vault, "alias/test")).resolves.toEqual({ sent: 1, removed: 1 });
+		expect(calls[1]).toEqual(["ssm", "delete-parameters", "--names", "/lfo/logins/old.example.com/lastpass-9"]);
+		expect(calls[2]).toContain("/lfo/logins/s1.example.com_8443/lastpass-1");
+		expect(JSON.stringify(calls)).not.toContain("new-pass");
+		expect(inputs).toHaveLength(1);
+		expect(inputs[0]).toMatch(/^[\x20-\x7e]+$/);
+		expect(JSON.parse(inputs[0])).toMatchObject({ origin: "https://s1.example.com:8443", username: "me", password: "new-pass-é" });
 	});
 
 	it("keeps project limits and deletions made here, and drops logins LastPass no longer has", async () => {

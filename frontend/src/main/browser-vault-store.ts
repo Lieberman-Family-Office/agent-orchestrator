@@ -162,6 +162,16 @@ export class VaultStore {
   }
 
   /**
+   * Every login that any project may use, with its password, for the sync to encrypt for Coder workers. The LastPass
+   * login is never among them. Never log or persist it.
+   */
+  async workerLogins(): Promise<Pick<StoredItem, "id" | "label" | "origins" | "username" | "password" | "updatedAt">[]> {
+    return (await this.read()).items
+      .filter((item) => projectAllowed(item, ""))
+      .map(({ id, label, origins, username, password, updatedAt }) => ({ id, label, origins, username, password, updatedAt }));
+  }
+
+  /**
    * Makes the LastPass items match `logins`, in one write. An item saved by hand wins over a login for the same
    * site and username, and the projects, extra sites and TOTP seed set here are kept.
    */
