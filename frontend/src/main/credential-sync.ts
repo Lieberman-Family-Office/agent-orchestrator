@@ -15,10 +15,12 @@ import type { CloudCpProxy } from "./cloud-cp-proxy";
 const SYNC_EVERY_MS = 60 * 60_000;
 const FIRST_SYNC_MS = 60_000;
 const SSM_NAMES_PER_CALL = 10;
+const WORKER_LOGINS = "/lfo/logins";
 
 export type RunTool = (file: string, args: string[], options?: { input?: string; env?: NodeJS.ProcessEnv }) => Promise<string>;
 export type SecretRule = Omit<CloudCpCreateSecretRequest, "value"> & { parameter: string };
-type Config = { secrets?: SecretRule[]; lastpass?: boolean };
+/** workerLogins is the KMS key that encrypts the saved logins for Coder workers. Without it they are not copied. */
+type Config = { secrets?: SecretRule[]; lastpass?: boolean; workerLogins?: string };
 type Parameter = { Name: string; Value: string; LastModifiedDate: string };
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -129,11 +131,48 @@ export async function readLastPass(run: RunTool, home: string, account: LastPass
 	return show(ids);
 }
 
+/**
+ * Makes the Parameter Store copy match the saved logins, for Coder workers to look up. This Mac's AWS user may encrypt
+ * with the key but not decrypt, so a changed login is found by its date.
+ */
+export async function syncWorkerLogins(run: RunTool, vault: Pick<VaultStore, "workerLogins">, key: string): Promise<{ sent: number; removed: number }> {
+	const read = async () => new Map<string, { origin: string; updatedAt: string }>((await vault.workerLogins()).flatMap(({ id, origins, ...login }) =>
+		origins.map((origin) => [`${WORKER_LOGINS}/${new URL(origin).host.replace(/[^\w.-]/g, "_")}/${id}`, { origin, ...login }] as const)));
+	const wanted = await read();
+	if (wanted.size === 0) throw new AoError("CREDENTIAL_SYNC_NO_LOGINS", "there are no saved passwords, so nothing was changed");
+	const listed = JSON.parse(await run("aws", ["ssm", "get-parameters-by-path", "--path", WORKER_LOGINS, "--recursive", "--output", "json", "--query", "Parameters[].[Name,LastModifiedDate]"])) as [string, string][];
+	const copied = new Map(listed.map(([name, modified]) => [name, Date.parse(modified)]));
+	// Removed logins go first, so a login that cannot be sent never keeps an old one readable.
+	const gone = [...copied.keys()].filter((name) => !wanted.has(name));
+	for (let at = 0; at < gone.length; at += SSM_NAMES_PER_CALL) {
+		await run("aws", ["ssm", "delete-parameters", "--names", ...gone.slice(at, at + SSM_NAMES_PER_CALL)]);
+	}
+	let sent = 0;
+	const failed: string[] = [];
+	for (const [name, { updatedAt }] of wanted) {
+		if ((copied.get(name) ?? 0) > Date.parse(updatedAt)) continue;
+		// The first copy takes minutes. Read again, so a login saved meanwhile is not sent with its old password.
+		const login = (await read()).get(name);
+		if (!login) continue;
+		// ASCII only, because aws reads the value in whatever encoding the app's environment names.
+		const input = JSON.stringify(login).replace(/[\u0080-\uffff]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+		try {
+			// The password goes through stdin, never an argument. Node's stdin is a socket, which aws cannot open by path, so cat makes it a pipe.
+			await run("sh", ["-c", 'cat | aws "$@"', "sh", "ssm", "put-parameter", "--name", name, "--type", "SecureString", "--key-id", key, "--overwrite", "--value", "file:///dev/stdin"], { input });
+			sent += 1;
+		} catch (error) {
+			failed.push(`${name}: ${messageOf(error)}`);
+		}
+	}
+	if (failed.length) throw new AoError("CREDENTIAL_SYNC_INCOMPLETE", `${failed.length} not sent, first ${failed[0]}`);
+	return { sent, removed: gone.length };
+}
+
 export type CredentialSyncDeps = {
 	dataDir: string;
 	run: RunTool;
 	cloud: CloudRequest;
-	vault: Pick<VaultStore, "lastPassAccount" | "syncLastPass">;
+	vault: Pick<VaultStore, "lastPassAccount" | "syncLastPass" | "workerLogins">;
 	/** Told once per launch about each distinct failure. */
 	notify: (message: string) => void;
 };
@@ -188,6 +227,12 @@ export function createCredentialSync(deps: CredentialSyncDeps): () => Promise<vo
 			);
 		}
 		if (config.lastpass) await syncPasswords().catch((error: unknown) => report("Saved passwords", error));
+		if (config.workerLogins) {
+			await syncWorkerLogins(deps.run, deps.vault, config.workerLogins).then(
+				({ sent, removed }) => console.info(`credential sync: ${sent} logins sent for Coder workers, ${removed} removed`),
+				(error: unknown) => report("Logins for Coder workers", error),
+			);
+		}
 	};
 
 	return () => (running ??= once().finally(() => { running = undefined; }));
